@@ -178,6 +178,7 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
                 // Capture one technique only. Filename need not be the canonical X36 name.
                 char effect[1024]={};size_t len=sizeof(effect);
                 rt->get_technique_effect_name(tech,effect,&len);
+                if(!s->control.session.empty()&&std::string(effect)!="EOTF_Boost_X36.fx")return false;
                 s->effectName=effect;s->target=tech;
                 for(size_t i=0;i<SettingCount;++i)
                     s->handles[i]=rt->find_uniform_variable(effect,settings[i].name);

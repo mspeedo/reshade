@@ -295,7 +295,7 @@ class Session:
     def lease(self,cleanup=False):
         if not cleanup and time.monotonic()>=self.end:
             raise BridgeError("Session expired")
-        expiry=min(self.expiry,int(time.time())+30) if not cleanup else int(time.time())+30
+        expiry=min(self.expiry+30,int(time.time())+30) if not cleanup else int(time.time())+30
         with self.lease_lock:
             atomic_write(self.root/"lease.txt",f"{self.session} {self.pid} {expiry}\n".encode())
     def heartbeat(self):
@@ -335,8 +335,14 @@ class Session:
         atomic_write(self.dir/"command.txt",f"{self.seq} {command}\n".encode("ascii"))
         result=self.dir/(str(self.seq)+".result")
         deadline=time.monotonic()+timeout
+        next_cleanup_lease=time.monotonic()+3
         while time.monotonic()<deadline:
-            self.lease(cleanup)
+            now=time.monotonic()
+            if not cleanup and now>=self.end:
+                raise BridgeError("Session expired")
+            if cleanup and now>=next_cleanup_lease:
+                self.lease(True)
+                next_cleanup_lease=now+3
             if result.exists():
                 raw=bounded_read(result,32768).decode("utf-8",errors="strict").splitlines()
                 if len(raw)<2 or raw[0]!="ok":
@@ -371,6 +377,7 @@ class Session:
         commit=job.get("shader_commit")
         if commit:
             data=fetch_shader(commit)
+            if time.monotonic()>=self.end:raise BridgeError("Session expired")
             if sha(data)!=self.current_hash:
                 self.replace(data)
                 try:self.local("reload")
@@ -379,6 +386,7 @@ class Session:
                     self.restore()
                     raise BridgeError("Candidate failed reload; original restored")
         settings=job.get("settings",{})
+        if time.monotonic()>=self.end:raise BridgeError("Session expired")
         if settings:
             command="set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
             self.local(command,timeout=10)

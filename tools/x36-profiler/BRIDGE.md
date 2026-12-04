@@ -66,8 +66,9 @@ shader_sha256 and settings. Do not submit a new job until previous finishes.
 ## Limits
 
 A manually started session lasts 1-60 minutes; local lease renews for <=30s,
-bounded by the session deadline, except explicit local cleanup. The bridge
-only accepts requests for the active random session. Jobs are not automatically
+bounded by the session deadline plus a short cleanup allowance. The bridge
+only accepts requests for the active random session. The local lease may survive
+up to 30 seconds after the remote deadline solely for cleanup. Jobs are not automatically
 executed after the session closes. No credentials in files or requests.
 Anyone able to write to the dedicated private mailbox during the session
 can issue the allowed shader jobs, so restrict repository access. Shader
