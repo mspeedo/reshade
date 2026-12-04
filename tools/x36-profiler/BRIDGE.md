@@ -4,6 +4,8 @@ Run only while you want a profiling session. It is not a remote desktop agent:
 it has no listener, shell, arbitrary commands, directory browsing, screenshot
 upload, executable download or general PC access. It only operates on the
 canonical X36 shader and approved settings in a selected game's ReShade runtime.
+An optional locally authorized benchmark mode additionally controls only the selected
+installed BenchmarkHost executable; normal game sessions cannot launch or close processes.
 
 ## One-time setup
 
@@ -75,8 +77,9 @@ can issue the allowed shader jobs, so restrict repository access. Shader
 experiments can still cause visual corruption, compilation failure, GPU
 hangs, or game crashes. Use offline/supported games and don't run other
 profilers simultaneously. ReShade timestamps are not hardware counters.
-No automatic user input, camera movement, or game process control.
-The user must keep the game rendering and position the test scene.
+Normal game sessions have no automatic user input, camera movement, or game process control.
+The user must keep the game rendering and position the test scene. Benchmark mode is the
+explicit, narrowly scoped exception described below.
 
 ## Compiler diagnostics and recovery
 
@@ -215,3 +218,70 @@ No automatic camera control or screenshots.
 
 Effective preprocessor definitions are checked both before and after the
 initial discovery reload; files are hash-checked again after the last window.
+
+
+## Benchmark mode (bridge protocol 3)
+
+Install the current BenchmarkHost12.exe from the QD-OLED-APL-FIXER
+`tools/shader-benchmark` branch, with the X36 profiler add-on and appropriate
+ReShade proxy in the benchmark executable directory. Place X36Bridge.exe
+beside the actual EOTF_Boost_X36.fx used by that installation. Start the bridge
+manually once, while the benchmark is stopped, using a local absolute path:
+
+    X36Bridge.exe --repo mspeedo/x36-bridge-mailbox --benchmark "D:\Benchmark\BenchmarkHost12.exe" --minutes 60 --token-file tkn.txt --yes
+
+The mailbox stays ready with no benchmark process running. It never adopts or
+kills a process it did not launch. No remote file paths, executable names,
+raw command-line arguments, shell, image uploads or arbitrary keyboard events
+are accepted. Session expiry, Q, Ctrl+C and finish close the bridge-owned
+benchmark after attempting shader/settings restoration. Close gracefully first;
+terminate only the bridge-owned process if it does not exit. The bridge removes
+old IPC commands and ready markers before relaunch and binds the local lease
+to the new PID. ReShade log defaults to ReShade.log beside the selected exe.
+
+### Agent protocol
+
+Read status.json and check benchmark_control=true. Use the same session and
+monotonically increasing job IDs for ALL jobs. Wait for ready and inspect the
+result.json of each operation before issuing another. Examples (replace SESSION):
+
+    {"session":"SESSION","id":1,"op":"benchmark_status"}
+    {"session":"SESSION","id":2,"op":"benchmark_start","config":{"mode":"pq","width":3440,"height":1440,"fps":60,"dlss":"quality","framegen":2,"camera":"pan"}}
+    {"session":"SESSION","id":3,"op":"benchmark_reset"}
+    {"session":"SESSION","id":4,"op":"compare","shader_commit":"FULL_SHA","rounds":5,"seconds":5,"warmup_ms":3000}
+    {"session":"SESSION","id":5,"op":"benchmark_restart","config":{"dlss":"off","framegen":1,"fps":120}}
+    {"session":"SESSION","id":6,"op":"benchmark_set","config":{"paused":true,"camera":"static","lighting":"daylight","artifact_stress":true}}
+    {"session":"SESSION","id":7,"op":"benchmark_close"}
+    {"session":"SESSION","id":8,"op":"finish"}
+
+benchmark_start launches only if stopped. benchmark_restart closes and relaunches
+with the previous configuration plus supplied overrides. benchmark_close leaves the
+mailbox running. benchmark_status reports running, PID, requested configuration,
+actual runtime scene flags when supported and add-on connection status. Launch waits
+up to 45 seconds for the profiler, then returns the observed connection status;
+if not connected, inspect diagnostics and status before running compare/test.
+A reported launch configuration is requested, not proof of DLSS/FG activation.
+benchmark_reset restarts the live scene timeline and frame index, invalidates
+TAA/DLSS history and shadow/frozen-frame caches without restarting the process;
+it confirms consumption of the reset by the render loop, not a completed GPU frame.
+Wait for warmup before measurement. For exact equal workload across shader windows,
+use the same configuration, a static scene, and A-B-A comparison; moving-scene
+windows are not automatically phase synchronized by compare.
+
+Start/restart config fields (omitted fields retain the previous configuration):
+
+- mode: pq, scrgb, sdr; width: 640–7680; height: 480–4320; fps: 0–1000 (0 uncapped);
+  peak_nits: 100–10000; camera: pan, static; lighting: sunset, daylight, night.
+- dlss: off, dlaa, quality, balanced, performance, ultraperformance; framegen: 1–6
+  (1 off; hardware and runtime support determine which modes actually work).
+- Boolean: taa, ao, bloom, balloons, artifact_stress, patterns, hdr_stats,
+  gpu_profile, paused, flush_l2.
+
+Defaults: PQ, 3440x1440, 120 FPS, 1300 nits, static daylight, DLSS off, FG off,
+TAA/AO/bloom/balloons on; other flags off. Runtime benchmark_set accepts explicit
+boolean values for paused, taa, ao, bloom, balloons, artifact_stress, patterns,
+gpu_profile, hdr_stats, fullscreen and camera/lighting enums. Fixed-scene
+Streamline builds require benchmark_restart to change startup options; runtime
+reset is still supported. Reference-test and image replay are not part of this
+protocol; it controls the landscape host. The benchmark build and Windows
+runtime are required for native control; older builds still support lifecycle.
