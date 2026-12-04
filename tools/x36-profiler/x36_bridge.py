@@ -152,7 +152,7 @@ def validate_job(obj, session, last):
     if type(jid) is not int or jid <= last or jid > 1000000000:
         return None
     op = obj.get("op")
-    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "batch"):
+    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "batch", "compiler_stats"):
         raise BridgeError("Unsupported operation")
     if op == "batch":
         allowed = {"session","id","op","baseline","candidates","settings","seconds","warmup_ms","raw","repeat_promising","target_metric"}
@@ -570,6 +570,36 @@ class Session:
             self.replace(self.original)
             if self.ready:self.local("reload",cleanup=cleanup)
         if self.ready:self.local("restore",timeout=10,cleanup=cleanup)
+    def compiler_stats(self):
+        try:
+            self.local("compiler_stats",timeout=12)
+            raw=bounded_read(self.dir/(str(self.seq)+".compiler.csv"),128*1024)
+            rows=list(csv.DictReader(io.StringIO(raw.decode("ascii"))))
+            if not rows or len(rows)>192:
+                raise BridgeError("Invalid compiler statistics count")
+            fields=("bytecode_bytes","reflection_available","instructions","temp_registers","temp_arrays",
+                    "texture_samples","texture_loads","static_flow","dynamic_flow","barriers","interlocked",
+                    "texture_stores","threads_x","threads_y","threads_z","shared_bytes")
+            cleaned=[]
+            for row in rows:
+                if set(row)!={"pass","stage",*fields} or not re.fullmatch(r"[A-Za-z0-9_]{1,128}",row["pass"]) or row["stage"] not in ("vs","ps","cs"):
+                    raise BridgeError("Invalid compiler statistics record")
+                values={}
+                for k in fields:
+                    v=row[k]
+                    if v=="" or v is None:
+                        values[k]=None
+                    elif re.fullmatch(r"[0-9]{1,12}",v):
+                        values[k]=int(v)
+                    else:raise BridgeError("Invalid compiler statistic")
+                if values["reflection_available"] not in (0,1):
+                    raise BridgeError("Invalid reflection flag")
+                cleaned.append({"pass":row["pass"],"stage":row["stage"],**values})
+            return {"available":any(r["reflection_available"] for r in cleaned),
+                    "kind":"D3D bytecode reflection; not hardware counters",
+                    "shader_sha256":self.current_hash,"passes":cleaned}
+        except (BridgeError,OSError,UnicodeError,ValueError,TypeError):
+            return {"available":False,"reason":"Compiler reflection unavailable on this runtime"}
     def execute(self,job):
         self.check_stop()
         op=job["op"]
@@ -578,6 +608,8 @@ class Session:
             self.recovery_reload=False
         if op=="diagnostics":
             return {"status":"ok",**self.diagnostics()}
+        if op=="compiler_stats":
+            return {"status":"ok","compiled_shader_stats":self.compiler_stats()}
         if op=="status":
             try:
                 status=self.local("status",timeout=10)
@@ -626,6 +658,7 @@ class Session:
         if settings:
             command="set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
             self.local(command,timeout=10)
+        compiled=self.compiler_stats()
         seconds=job.get("seconds",10);warm=job.get("warmup_ms",1000)
         folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
         report,compact,raw,analysis=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
@@ -633,7 +666,8 @@ class Session:
             raise BridgeError("No valid gameplay timing samples")
         # Write summary first, so it remains accessible even if optional raw transfer fails.
         report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
-                       "requested_settings":settings,"seconds":seconds,"warmup_ms":warm})
+                       "requested_settings":settings,"seconds":seconds,"warmup_ms":warm,
+                       "compiled_shader_stats":compiled})
         self.box.put(base+"summary.json",json_bytes(report))
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
         if job.get("raw",False):
@@ -830,6 +864,7 @@ def self_test():
     assert "X3000" in diag and "X4000" in diag and "unrelated" not in diag
     assert validate_job({"session":sid,"id":2,"op":"reload","shader_commit":"b"*40},sid,1)
     assert validate_job({"session":sid,"id":2,"op":"diagnostics"},sid,1)
+    assert validate_job({"session":sid,"id":2,"op":"compiler_stats"},sid,1)
     sample='"Game.exe","42","Console","1","1 K"\n"game.EXE","43","Console","1","1 K"\n"OtherGame.exe","99","Console","1","1 K"\n"Game.exe","invalid"'
     assert parse_processes(sample,"Game.exe")==[42,43]
     assert parse_processes(sample,"OtherGame.exe")==[99]
