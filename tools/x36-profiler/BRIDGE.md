@@ -81,3 +81,27 @@ The user must keep the game rendering and position the test scene.
 ## Compiler diagnostics and recovery
 
 The mailbox opens even if the add-on is disconnected or no shader compiled. Select the local ReShade log at startup (auto-detected if possible). Compiler error records and warnings, including continuation lines, are uploaded initially and whenever the diagnostics change. The latest pointer is `x36-bridge/diagnostics.json`. A `diagnostics` job requests an immediate scan. A `reload` job optionally accepts `shader_commit` to install a revision and reload without profiling. If the technique is missing, ReShade reloads all effects without modifying any other shader files. Failed reloads remain installed until restore or another revision so their errors can be examined. The original file is backed up as before. Logs are bounded to the last 16 MiB and local path redaction is best effort. Use the private mailbox only.
+
+
+## Batch / unattended prompts
+
+Manually run Start-X36Bridge.bat alongside X36Bridge.exe in the shader folder.
+Edit GAME to the exact executable image name in Task Manager (Details tab),
+MAILBOX to your dedicated private repository, and MINUTES to 1-60.
+Provide the token via X36_BRIDGE_TOKEN in the parent environment, or a local
+token.txt file beside the batch. The token file is plaintext; restrict access
+and do not share, sync or commit it. The bridge never takes a token as a
+command-line argument, so it is not shown in the process command line.
+
+Example:
+
+    X36Bridge.exe --repo mspeedo/x36-bridge-mailbox --game CrimsonDesert.exe --minutes 30 --wait-game 120 --token-file token.txt --yes
+
+--game finds the exact Windows executable image name; if there are multiple
+matches, the bridge stops and requests an explicit --pid instead. --wait-game
+waits for a process (up to 300 seconds); it does not start the game. --log
+optionally selects the local ReShade log, otherwise it is auto-detected.
+--yes is the explicit authorization supplied by the user running the batch;
+missing required input is an error, not a hidden prompt. Normal interactive
+startup is unchanged. Ctrl+C or expiry still restores the original shader
+and closes the session; no startup task or persistent service is installed.

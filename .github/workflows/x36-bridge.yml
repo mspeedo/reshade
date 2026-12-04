@@ -41,6 +41,8 @@ jobs:
         run: |
           python tools/x36-profiler/x36_bridge.py --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/x36-profiler/x36_bridge.py --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install pyinstaller==6.11.1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m PyInstaller --onefile --name X36Bridge --distpath dist tools/x36-profiler/x36_bridge.py
@@ -50,6 +52,7 @@ jobs:
           Copy-Item tools/x36-profiler/BRIDGE.md dist/README-BRIDGE.md
           Copy-Item tools/x36-profiler/analyze_profile.py dist/
           Copy-Item tools/x36-profiler/x36_bridge.py dist/
+          Copy-Item tools/x36-profiler/Start-X36Bridge.bat dist/
           Remove-Item dist/*.exp,dist/*.lib -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:

@@ -14,6 +14,7 @@ import re
 import secrets
 import stat
 import statistics
+import subprocess
 import sys
 import time
 import threading
@@ -553,32 +554,98 @@ def self_test():
     assert "X3000" in diag and "X4000" in diag and "unrelated" not in diag
     assert validate_job({"session":sid,"id":2,"op":"reload","shader_commit":"b"*40},sid,1)
     assert validate_job({"session":sid,"id":2,"op":"diagnostics"},sid,1)
+    sample='"Game.exe","42","Console","1","1 K"\n"game.EXE","43","Console","1","1 K"\n"OtherGame.exe","99","Console","1","1 K"\n"Game.exe","invalid"'
+    assert parse_processes(sample,"Game.exe")==[42,43]
+    assert parse_processes(sample,"OtherGame.exe")==[99]
+    assert parse_processes("INFO: No tasks are running","Game.exe")==[]
     print("Bridge self-test passed")
+
+def parse_processes(text, name):
+    """Match exact executable image names, not substrings or localized status text."""
+    matches=[]
+    for row in csv.reader(io.StringIO(text)):
+        if len(row)>=2 and row[0].casefold()==name.casefold():
+            try:
+                pid=int(row[1])
+                if 1<=pid<=0xffffffff:matches.append(pid)
+            except ValueError:
+                pass
+    return sorted(set(matches))
+
+def find_game(name, wait_seconds):
+    if not re.fullmatch(r"[A-Za-z0-9_. -]+\.exe",name,re.I):
+        raise BridgeError("Use the exact executable image name, e.g. Game.exe, not a path")
+    deadline=time.monotonic()+wait_seconds
+    tasklist=Path(os.environ["SystemRoot"])/"System32"/"tasklist.exe"
+    while True:
+        proc=subprocess.run([str(tasklist),"/FO","CSV","/NH","/FI","IMAGENAME eq "+name],
+                            capture_output=True,text=True,encoding="mbcs",errors="replace",
+                            timeout=10,creationflags=subprocess.CREATE_NO_WINDOW)
+        if proc.returncode:
+            raise BridgeError("Windows process enumeration failed")
+        matches=parse_processes(proc.stdout,name)
+        if len(matches)==1:
+            return matches[0]
+        if len(matches)>1:
+            raise BridgeError("Multiple matching game processes; select one using --pid")
+        if time.monotonic()>=deadline:
+            raise BridgeError("Game process not found: "+name)
+        time.sleep(min(2,max(0,deadline-time.monotonic())))
 
 def main():
     parser=argparse.ArgumentParser(description="Manual X36 shader profiling bridge")
     parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--repo",help="Dedicated private GitHub mailbox (mspeedo/name)")
+    target=parser.add_mutually_exclusive_group()
+    target.add_argument("--game",help="Exact running Windows executable name, e.g. Game.exe")
+    target.add_argument("--pid",type=int,help="Explicit running game process ID")
+    parser.add_argument("--wait-game",type=int,default=0,metavar="SECONDS",help="Wait up to this many seconds for --game (0-300)")
+    parser.add_argument("--minutes",type=int,help="Session duration, 1-60 minutes (default 20)")
+    parser.add_argument("--log",type=Path,help="Local ReShade log path; auto-detected if omitted")
+    parser.add_argument("--token-file",type=Path,help="Local file containing mailbox-only GitHub token; otherwise X36_BRIDGE_TOKEN or prompt")
+    parser.add_argument("--yes",action="store_true",help="Authorize this manually launched session without interactive prompts")
     args=parser.parse_args()
     if args.self_test:
         self_test();return
     if os.name!="nt":raise BridgeError("Windows only")
+    if not 0<=args.wait_game<=300:raise BridgeError("Wait must be 0-300 seconds")
+    if args.wait_game and not args.game:raise BridgeError("--wait-game requires --game")
     folder=Path(sys.executable if getattr(sys,"frozen",False) else __file__).absolute().parent
     shader=check_local(folder/SHADER)
     if not shader.is_file():
         raise BridgeError("Place the bridge beside EOTF_Boost_X36.fx")
     print("X36 Bridge: only this shader and its supported ReShade settings can be changed.")
-    print("Private mailbox receives profile timing data. No screen captures, other files or shell access.")
-    repo=input("Private mailbox repository (mspeedo/name): ").strip()
-    token=getpass.getpass("Fine-grained GitHub token (mailbox Contents read/write): ").strip()
-    pid=int(input("Game process ID (Task Manager > Details): ").strip())
-    minutes=int(input("Session minutes (1-60, default 20): ").strip() or "20")
-    if not 1<=minutes<=60 or not 1<=pid<=0xffffffff or not token:
+    print("Private mailbox receives profile timing data and compiler diagnostics. No screen captures, other files or shell access.")
+    repo=args.repo
+    if not repo:
+        if args.yes:raise BridgeError("--yes requires --repo")
+        repo=input("Private mailbox repository (mspeedo/name): ").strip()
+    if args.token_file:
+        token=bounded_read(args.token_file.expanduser().absolute(),8192).decode("utf-8-sig").strip()
+    else:
+        token=os.environ.get("X36_BRIDGE_TOKEN","").strip()
+    if not token:
+        if args.yes:raise BridgeError("Set X36_BRIDGE_TOKEN or use --token-file")
+        token=getpass.getpass("Fine-grained GitHub token (mailbox Contents read/write): ").strip()
+    if not token or any(c.isspace() for c in token):raise BridgeError("Invalid token")
+    if args.pid is not None:
+        pid=args.pid
+    elif args.game:
+        print("Looking for game:",args.game,flush=True)
+        pid=find_game(args.game,args.wait_game)
+        print("Selected game PID:",pid,flush=True)
+    else:
+        if args.yes:raise BridgeError("--yes requires --game or --pid")
+        pid=int(input("Game process ID (Task Manager > Details): ").strip())
+    minutes=args.minutes if args.minutes is not None else (20 if args.yes else int(input("Session minutes (1-60, default 20): ").strip() or "20"))
+    if not 1<=minutes<=60 or not 1<=pid<=0xffffffff:
         raise BridgeError("Invalid session settings")
-    log=discover_log(shader)
-    chosen=input("ReShade log path (Enter = "+(str(log) if log else "no log") + "): ").strip().strip('"')
-    if chosen:log=check_local(Path(chosen).expanduser().absolute())
+    log=check_local(args.log.expanduser().absolute()) if args.log else discover_log(shader)
+    if not args.yes and args.log is None:
+        chosen=input("ReShade log path (Enter = "+(str(log) if log else "no log") + "): ").strip().strip('"')
+        if chosen:log=check_local(Path(chosen).expanduser().absolute())
     print("Compiler errors and warnings from the selected log will be sent to the private mailbox.")
-    if input("Type START to authorize this temporary session: ").strip()!="START":
+    if not args.yes and input("Type START to authorize this temporary session: ").strip()!="START":
         return
     box=Mailbox(repo,token)
     session=Session(box,shader,pid,minutes,log)
@@ -590,10 +657,13 @@ def main():
         session.close()
 
 if __name__=="__main__":
+    exit_code=0
     try: main()
     except Exception as e:
         print("Bridge error:",str(e))
-        if not getattr(sys,"frozen",False) or "--self-test" in sys.argv:
-            raise SystemExit(1)
-    if getattr(sys,"frozen",False) and "--self-test" not in sys.argv:
+        exit_code=1
+    except KeyboardInterrupt:
+        exit_code=130
+    if getattr(sys,"frozen",False) and "--self-test" not in sys.argv and "--yes" not in sys.argv:
         input("Press Enter to close.")
+    raise SystemExit(exit_code)
