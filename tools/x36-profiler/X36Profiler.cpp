@@ -313,7 +313,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         releaseControl(rt,s);return;
     }
     if(c.session.empty()) {
-        if(sid==c.retired||s.recording||s.draining||!rt->find_technique(TargetEffect,TargetTechnique).handle)return;
+        if(sid==c.retired||s.recording||s.draining)return;
         effect_runtime* expected=nullptr;
         if(!localOwner.compare_exchange_strong(expected,rt))return;
         c.session=sid;c.dir=root/sid;c.last=0;c.originalSeconds=s.seconds;
@@ -328,7 +328,13 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             respond(c,false,"Local operation timed out");return;
         }
         if(c.action=="reload") {
-            if(c.reloadSeen&&c.renderSeen)respond(c,true,"Target reloaded and rendered");
+            if(c.reloadSeen&&c.renderSeen){respond(c,true,"Target reloaded and rendered");return;}
+            if(c.reloadSeen&&now>=c.warmup) {
+                auto tech=rt->find_technique(TargetEffect,TargetTechnique);
+                if(!tech.handle||!rt->get_technique_state(tech)||!rt->get_effects_state()){
+                    respond(c,false,"Reload finished but target missing or disabled; inspect compiler diagnostics");return;
+                }
+            }
             return;
         }
         if(c.action=="warmup") {
@@ -360,16 +366,17 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     if(s.recording||s.draining){respond(c,false,"Profiler is busy");return;}
     if(op=="status") {
         auto tech=rt->find_technique(TargetEffect,TargetTechnique);
-        respond(c,tech.handle&&rt->get_technique_state(tech)&&rt->get_effects_state(),
-            "X36 technique status");return;
+        std::string status=tech.handle?"technique_found":"technique_missing";
+        status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
+        if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
+        respond(c,true,status);return;
     }
     if(op=="reload") {
-        if(!rt->find_technique(TargetEffect,TargetTechnique).handle) {
-            // Recover from a compile failure where the technique handle disappeared.
-            // Still request only the named effect, never an arbitrary reload.
-        }
+        // A missing technique can indicate a parser failure; full effect reload
+        // lets ReShade rediscover it. No other effect files are changed.
+        const bool found=rt->find_technique(TargetEffect,TargetTechnique).handle!=0;
         c.reloadSeen=false;c.renderSeen=false;
-        rt->reload_effect_next_frame(TargetEffect);return;
+        rt->reload_effect_next_frame(found?TargetEffect:nullptr);return;
     }
     if(op=="restore") {
         restoreSettings(rt,c);respond(c,true,"Original settings restored");return;
@@ -429,7 +436,10 @@ static void reload(effect_runtime* rt) {
     auto* s=rt->get_private_data<State>();if(!s)return;
     try {if(s->recording||s->draining)save(rt,*s,"effect reloaded");}catch(...){s->recording=s->draining=false;}
     s->target={};s->handles={};
-    if(s->control.action=="reload")s->control.reloadSeen=true;
+    if(s->control.action=="reload"){
+        s->control.reloadSeen=true;
+        s->control.warmup=Clock::now()+std::chrono::seconds(3);
+    }
 }
 static bool overlay(effect_runtime* rt,bool open,input_source) {
     if(auto* s=rt->get_private_data<State>())s->overlay=open;

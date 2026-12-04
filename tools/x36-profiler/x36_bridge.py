@@ -95,13 +95,20 @@ def validate_job(obj, session, last):
     if type(jid) is not int or jid <= last or jid > 1000000000:
         return None
     op = obj.get("op")
-    if op not in ("status", "test", "restore", "finish"):
+    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload"):
         raise BridgeError("Unsupported operation")
     if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw"}:
         raise BridgeError("Unknown job fields")
+    if op == "reload":
+        if set(obj)-{"session","id","op","shader_commit"}:
+            raise BridgeError("Invalid reload fields")
+        commit=obj.get("shader_commit")
+        if commit is not None and (not isinstance(commit,str) or not re.fullmatch(r"[a-f0-9]{40}",commit)):
+            raise BridgeError("Invalid shader commit")
+        return obj
     if op != "test":
         if set(obj) != {"session", "id", "op"}:
-            raise BridgeError("Only test accepts parameters")
+            raise BridgeError("Unexpected job fields")
         return obj
     commit = obj.get("shader_commit")
     if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
@@ -272,9 +279,42 @@ def profile_report(folder, root):
             "last_settings":{k:valid[-1].get(k,"") for k in RULES} if valid else {}}
     return report,out.getvalue().encode(),files
 
+# Locally selected log only: no arbitrary remote filesystem read.
+LOG_HEADER=re.compile(r"^(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d:\d{3}\s+\[\s*\d+\]\s+\|\s*(ERROR|WARN|INFO|DEBUG)\s*\|\s*(.*)$")
+def compiler_diagnostics(data):
+    """Keep complete error records, including multiline compiler output, and compiler warnings."""
+    records=[]
+    current=None
+    for line in data.splitlines():
+        m=LOG_HEADER.match(line)
+        if m:
+            if current is not None:records.append(current)
+            current=[m.group(1),m.group(2),line]
+        elif current is not None:
+            current[2]+="\n"+line
+        elif line.strip():
+            # A bounded tail may begin inside an error block; retain it explicitly.
+            current=["ERROR","leading continuation",line]
+    if current is not None:records.append(current)
+    selected=[r[2] for r in records if r[0]=="ERROR" or
+              (r[0]=="WARN" and re.search(r"compil|shader|effect|preprocess|error",r[1],re.I))]
+    return ("\n\n".join(selected)+"\n") if selected else "No compiler errors or compiler warnings found in selected log.\n"
+
+def discover_log(shader):
+    candidates=[]
+    for parent in list(shader.parents)[:5]:
+        for pattern in ("ReShade.log","ReShade.log[0-9]*","dxgi.log","d3d11.log","d3d12.log"):
+            for p in parent.glob(pattern):
+                try:
+                    if p.is_file():candidates.append((p.stat().st_mtime,p))
+                except OSError:pass
+    return max(candidates,key=lambda x:x[0])[1] if candidates else None
+
 class Session:
-    def __init__(self,box,shader,pid,minutes):
+    def __init__(self,box,shader,pid,minutes,log_path):
         self.box,self.shader,self.pid=box,shader,pid
+        self.log_path=log_path
+        self.last_diagnostics=None
         self.root=check_local(Path(os.environ["LOCALAPPDATA"])/"X36Bridge")
         self.root.mkdir(parents=True,exist_ok=True)
         self.session=secrets.token_hex(16)
@@ -315,23 +355,47 @@ class Session:
         self.original=data;self.current_hash=sha(data)
         self.lease()
         self.heartbeat_thread=threading.Thread(target=self.heartbeat,daemon=True);self.heartbeat_thread.start()
-        print("Waiting for the selected game runtime. Return to the game if minimized.")
-        deadline=time.monotonic()+60
-        while not (self.dir/"ready.txt").exists():
-            if time.monotonic()>deadline:
-                raise BridgeError("Game add-on did not connect")
-            self.lease();time.sleep(.5)
-        self.ready=True
-        self.local("status",timeout=10)
-        self.publish("ready",0)
+        # The mailbox is usable even if no effect runtime or compiled shader exists.
+        self.publish("ready",0,addon_connected=False)
+        self.diagnostics()
         print("Session:",self.session,flush=True)
         print("Tell ChatGPT the mailbox repository and session ID. Keep the game running.",flush=True)
+    def diagnostics(self):
+        if self.log_path is None:
+            return {"log_available":False,"message":"No ReShade log selected"}
+        try:
+            path=check_local(self.log_path)
+            with path.open("rb") as f:
+                f.seek(0,2);size=f.tell();limit=16*1024*1024
+                f.seek(max(0,size-limit))
+                data=f.read(limit)
+            log=compiler_diagnostics(data.decode("utf-8-sig",errors="replace"))
+            # Preserve compiler text and source positions; redact the locally known
+            # home path and game directory, which are irrelevant to compilation.
+            for path in (str(Path.home()),str(self.log_path.parent)):
+                if path:log=re.sub(re.escape(path),"<local-path>",log,flags=re.I)
+            if size>limit:log="[Earlier log bytes omitted; last 16 MiB scanned.]\n"+log
+            raw=log.encode("utf-8")
+            if len(raw)>MAX_REPLY:
+                raw=b"[Earlier diagnostics omitted due to size limit.]\n"+raw[-MAX_REPLY+128:]
+            digest=sha(raw)
+            if digest!=self.last_diagnostics:
+                paths=self.box.upload("diagnostics/"+self.session+"/"+digest[:16]+"/compiler-errors.txt",raw)
+                self.box.put("diagnostics.json",json_bytes({"session":self.session,"files":paths,
+                    "log_available":True,"truncated":size>limit,"sha256":digest}))
+                self.last_diagnostics=digest
+            return {"log_available":True,"diagnostics":"x36-bridge/diagnostics.json"}
+        except (BridgeError,OSError) as e:
+            return {"log_available":False,"message":"ReShade log unavailable or upload failed"}
     def publish(self,state,jid,**extra):
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"shader_sha256":self.current_hash,**extra})
     def local(self,command,timeout=65,cleanup=False):
-        self.seq+=1
         self.lease(cleanup)
+        if not (self.dir/"ready.txt").exists():
+            raise BridgeError("Game add-on not connected; compiler diagnostics remain available")
+        self.ready=True
+        self.seq+=1
         atomic_write(self.dir/"command.txt",f"{self.seq} {command}\n".encode("ascii"))
         result=self.dir/(str(self.seq)+".result")
         deadline=time.monotonic()+timeout
@@ -366,9 +430,25 @@ class Session:
     def execute(self,job):
         if time.monotonic()>=self.end:raise BridgeError("Session expired")
         op=job["op"]
+        if op=="diagnostics":
+            return {"status":"ok",**self.diagnostics()}
         if op=="status":
-            self.local("status",timeout=10)
-            return {"status":"ok"}
+            try:
+                status=self.local("status",timeout=10)
+                return {"status":"ok","addon_connected":True,"technique_status":status,**self.diagnostics()}
+            except BridgeError:
+                return {"status":"ok","addon_connected":False,**self.diagnostics()}
+        if op=="reload":
+            commit=job.get("shader_commit")
+            if commit:
+                data=fetch_shader(commit)
+                if time.monotonic()>=self.end:raise BridgeError("Session expired")
+                if sha(data)!=self.current_hash:self.replace(data)
+            try:
+                status=self.local("reload")
+                return {"status":"ok","reload":status,"shader_commit":commit,**self.diagnostics()}
+            except BridgeError as e:
+                return {"status":"error","message":str(e),"shader_commit":commit,**self.diagnostics()}
         if op=="restore":
             self.restore()
             return {"status":"ok","restored":True}
@@ -422,12 +502,17 @@ class Session:
                     result=self.execute(job)
                 except (BridgeError,OSError,ValueError,KeyError) as e:
                     # Report only controlled error messages; never expose local filesystem paths.
-                    result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__}
+                    result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__,**self.diagnostics()}
                     print("Job failed:",result["message"],flush=True)
                 result.update({"session":self.session,"id":last})
                 self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
                 if job["op"]=="finish":break
                 self.publish("ready",last,result="results/"+self.session+"/"+str(last)+"/result.json")
+            connected=(self.dir/"ready.txt").exists()
+            if connected and not self.ready:
+                self.ready=True
+                self.publish("ready",last,addon_connected=True)
+            self.diagnostics()
             time.sleep(3)
     def close(self):
         if not self.owns_lock:return
@@ -463,6 +548,11 @@ def self_test():
     with tempfile.TemporaryDirectory() as td:
         p=Path(td)/"test.fx";atomic_write(p,b"original");atomic_write(p,b"new");assert p.read_bytes()==b"new"
     assert summarize([1,2,3])["median"]==2
+    sample="12:00:00:001 [ 1234] | INFO  | unrelated\n12:00:00:002 [ 1234] | ERROR | Failed to compile 'X.fx':\nX.fx(10, 4): error X3000\n12:00:00:003 [ 1234] | WARN  | Successfully compiled 'Y.fx' with warnings:\nwarning X4000\n12:00:00:004 [ 1234] | INFO  | unrelated secret"
+    diag=compiler_diagnostics(sample)
+    assert "X3000" in diag and "X4000" in diag and "unrelated" not in diag
+    assert validate_job({"session":sid,"id":2,"op":"reload","shader_commit":"b"*40},sid,1)
+    assert validate_job({"session":sid,"id":2,"op":"diagnostics"},sid,1)
     print("Bridge self-test passed")
 
 def main():
@@ -484,10 +574,14 @@ def main():
     minutes=int(input("Session minutes (1-60, default 20): ").strip() or "20")
     if not 1<=minutes<=60 or not 1<=pid<=0xffffffff or not token:
         raise BridgeError("Invalid session settings")
+    log=discover_log(shader)
+    chosen=input("ReShade log path (Enter = "+(str(log) if log else "no log") + "): ").strip().strip('"')
+    if chosen:log=check_local(Path(chosen).expanduser().absolute())
+    print("Compiler errors and warnings from the selected log will be sent to the private mailbox.")
     if input("Type START to authorize this temporary session: ").strip()!="START":
         return
     box=Mailbox(repo,token)
-    session=Session(box,shader,pid,minutes)
+    session=Session(box,shader,pid,minutes,log)
     try:
         session.start();session.loop()
     except KeyboardInterrupt:

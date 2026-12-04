@@ -77,3 +77,7 @@ hangs, or game crashes. Use offline/supported games and don't run other
 profilers simultaneously. ReShade timestamps are not hardware counters.
 No automatic user input, camera movement, or game process control.
 The user must keep the game rendering and position the test scene.
+
+## Compiler diagnostics and recovery
+
+The mailbox opens even if the add-on is disconnected or no shader compiled. Select the local ReShade log at startup (auto-detected if possible). Compiler error records and warnings, including continuation lines, are uploaded initially and whenever the diagnostics change. The latest pointer is `x36-bridge/diagnostics.json`. A `diagnostics` job requests an immediate scan. A `reload` job optionally accepts `shader_commit` to install a revision and reload without profiling. If the technique is missing, ReShade reloads all effects without modifying any other shader files. Failed reloads remain installed until restore or another revision so their errors can be examined. The original file is backed up as before. Logs are bounded to the last 16 MiB and local path redaction is best effort. Use the private mailbox only.
