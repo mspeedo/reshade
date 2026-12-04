@@ -571,7 +571,8 @@ class Session:
             return {"log_available":False,"message":"ReShade log unavailable or upload failed"}
     def publish(self,state,jid,**extra):
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
-                         "expires_unix":self.expiry,"shader_sha256":self.current_hash,**extra})
+                         "expires_unix":self.expiry,"shader_sha256":self.current_hash,
+                         "bridge_protocol":2,"comparison_mode":"precompiled_pair_v1",**extra})
     def local(self,command,timeout=65,cleanup=False):
         if not cleanup:self.check_stop()
         self.lease(cleanup)
@@ -619,6 +620,8 @@ class Session:
     def compare(self,job):
         # The canonical shader stays untouched throughout the pair.
         self.check_stop()
+        if "precompiled_pair_v1" not in self.local("status",timeout=10).split():
+            raise BridgeError("Install the updated comparison-aware profiler add-on")
         self.remove_candidate()
         original=bounded_read(self.shader,MAX_SHADER)
         if sha(original)!=self.current_hash:raise BridgeError("Baseline shader changed outside bridge")
@@ -661,6 +664,8 @@ class Session:
                                "loaded_sha256":sha(original if label=="A" else isolated)})
                 windows.append(report);pending.append((compact,raw))
             self.local("pair_verify",timeout=10)
+            if sha(bounded_read(self.shader,MAX_SHADER))!=sha(original) or sha(bounded_read(self.candidate,MAX_SHADER))!=sha(isolated):
+                raise BridgeError("Shader source changed during comparison")
         finally:
             # Even a failed/aborted comparison must return to the original technique.
             # Cleanup does not require the remote mailbox or wait for uploads.
@@ -693,7 +698,8 @@ class Session:
         if op=="status":
             try:
                 status=self.local("status",timeout=10)
-                return {"status":"ok","addon_connected":True,"technique_status":status,**self.diagnostics()}
+                return {"status":"ok","addon_connected":True,"technique_status":status,
+                        "compare_supported":"precompiled_pair_v1" in status.split(),**self.diagnostics()}
             except BridgeError:
                 return {"status":"ok","addon_connected":False,**self.diagnostics()}
         if op=="reload":

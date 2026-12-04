@@ -498,7 +498,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             if(!c.renderSeen)return;
             if(c.action=="pair_load"){
                 if(!c.reloadSeen)return;
-                if(!applyPairUniforms(rt,TargetEffect,c.pairSettings)||
+                if(pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)||
+                   !applyPairUniforms(rt,TargetEffect,c.pairSettings)||
                    !applyPairUniforms(rt,CandidateEffect,c.pairSettings)||
                    !selectPair(rt,c,'B')){
                     respond(c,false,"Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled");return;
@@ -606,6 +607,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         std::string status=tech.handle?"technique_found":"technique_missing";
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
+        status+=" precompiled_pair_v1";
         respond(c,true,status);return;
     }
     if(op=="reload") {

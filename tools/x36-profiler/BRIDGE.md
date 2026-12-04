@@ -150,8 +150,11 @@ definitions and scalar user-uniform schemas. If these conditions fail, the
 operation fails rather than silently benchmarking different settings. The
 bridge does not modify ReShade profiles or global preprocessor settings.
 
-1. Read status.json and ensure state ready. Read the preceding result if any.
-   Use the current session ID and last_job+1. Do not send concurrent jobs.
+1. Read status.json and ensure state ready and comparison_mode is
+   precompiled_pair_v1. If uncertain, issue a status job: compare_supported
+   must be true, confirming the new add-on as well as the new bridge EXE.
+   Read the preceding result if any. Use the current session ID and
+   last_job+1. Do not send concurrent jobs.
 2. Create candidate on a separate test branch, commit and use full SHA.
    Do not update main without user approval.
 3. Write one request, e.g.:
@@ -209,3 +212,6 @@ A/B resource isolation raises VRAM use; history is separate and freezes while
 a variant is inactive. Warm-up is necessary for temporal APL, motion and
 cache behavior, so prefer 3–5 seconds or longer within the supported range.
 No automatic camera control or screenshots.
+
+Effective preprocessor definitions are checked both before and after the
+initial discovery reload; files are hash-checked again after the last window.
