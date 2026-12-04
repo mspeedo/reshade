@@ -18,6 +18,9 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <atomic>
+#include <sstream>
+#include <cctype>
 
 extern "C" __declspec(dllexport) const char *NAME = "X36 Live GPU Profiler";
 extern "C" __declspec(dllexport) const char *DESCRIPTION = "Raw named pass and whole-technique GPU timestamps for EOTF Boost.";
@@ -48,6 +51,16 @@ struct Row {
     std::vector<uint64_t> ticks;
     std::string status="pending";
 };
+struct LocalControl {
+    std::string session, retired;
+    fs::path dir;
+    uint64_t last=0,pending=0;
+    std::string action;
+    bool reloadSeen=false,renderSeen=false;
+    int profileSeconds=0,originalSeconds=20;
+    Clock::time_point poll{},deadline{},warmup{};
+    std::array<double,SettingCount> original{};
+};
 struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     bool recording=false, draining=false, overlay=false;
     int seconds=20, drainFrames=0;
@@ -65,6 +78,7 @@ struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     std::string status="F9: start/stop capture; F8: mark event";
     fs::path output;
     bool bridgeAvailable=false;
+    LocalControl control;
 };
 X36ProfileRegister registerBridge=nullptr;
 static double ms(Clock::duration d) {return std::chrono::duration<double,std::milli>(d).count();}
@@ -217,6 +231,188 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
         return false;
     }
 }
+// Optional, explicitly leased local IPC for a manually started profiling session.
+// Only the named X36 effect and bounded numeric controls are accessible.
+static std::atomic<effect_runtime*> localOwner{nullptr};
+constexpr char TargetEffect[]="EOTF_Boost_X36.fx";
+constexpr char TargetTechnique[]="EOTF_Boost_1D_APL_LUT";
+static fs::path ipcRoot() {
+    wchar_t root[32768]={};
+    DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",root,DWORD(sizeof(root)/sizeof(root[0])));
+    return n&&n<sizeof(root)/sizeof(root[0]) ? fs::path(root)/L"X36Bridge" : fs::path{};
+}
+static bool sessionId(const std::string& id) {
+    return id.size()==32&&std::all_of(id.begin(),id.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});
+}
+static uint64_t unixSeconds() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+}
+static bool reply(const fs::path& path,const std::string& body) {
+    fs::path tmp=path;tmp+=L".tmp";
+    {std::ofstream f(tmp,std::ios::binary|std::ios::trunc);f<<body;if(!f)return false;}
+    return MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=0;
+}
+static void respond(LocalControl& c,bool ok,const std::string& message) {
+    if(c.pending)reply(c.dir/(std::to_string(c.pending)+".result"),std::string(ok?"ok\n":"error\n")+message+"\n");
+    c.pending=0;c.action.clear();
+}
+static size_t controlIndex(const std::string& name) {
+    for(size_t i=0;i<SettingCount;++i)if(name==settings[i].name)return i;
+    return SettingCount;
+}
+static bool allowed(size_t i,double v) {
+    if(i>=SettingCount||!std::isfinite(v))return false;
+    const std::string n=settings[i].name;
+    if(n=="EnableEOTFBoost"||n=="EnableHighlightDetailRecovery"||n=="EnableNeuralSharpen"||
+       n=="EnableColorPreservingBoostMode"||n=="EnablePQHDRLUT"||n=="ShowOSD")return v==0||v==1;
+    if(n=="NeuralSharpenIntensity"||n=="NeuralSharpenMotionBoost"||n=="TransitionSpeed")return v>=0&&v<=2;
+    if(n=="HDRSaturationPercent")return v>=0&&v<=150&&std::floor(v)==v;
+    if(n=="APLMeasurementRate")return v>=0&&v<=240&&std::floor(v)==v;
+    if(n=="MaxAPLBoostStrength")return v>=0&&v<=1;
+    if(n=="BoostRollOffShape")return v>=0.25&&v<=4;
+    return false;
+}
+static bool controllable(size_t i) {
+    return allowed(i,0)||allowed(i,1);
+}
+static effect_uniform_variable controlHandle(effect_runtime* rt,size_t i) {
+    return rt->find_uniform_variable(TargetEffect,settings[i].name);
+}
+static void writeSetting(effect_runtime* rt,effect_uniform_variable h,size_t i,double v) {
+    if(!h.handle||!std::isfinite(v))return;
+    if(settings[i].kind=='b'){bool x=v!=0;rt->set_uniform_value_bool(h,&x,1);}
+    else if(settings[i].kind=='i'){int32_t x=int32_t(v);rt->set_uniform_value_int(h,&x,1);}
+    else {float x=float(v);rt->set_uniform_value_float(h,&x,1);}
+}
+static void restoreSettings(effect_runtime* rt,LocalControl& c) {
+    for(size_t i=0;i<SettingCount;++i)
+        if(controllable(i)&&std::isfinite(c.original[i]))writeSetting(rt,controlHandle(rt,i),i,c.original[i]);
+}
+static void releaseControl(effect_runtime* rt,State& s,bool restore=true) {
+    auto& c=s.control;
+    if(c.session.empty())return;
+    if(s.recording)stop(s);
+    if(restore)restoreSettings(rt,c);
+    if(c.pending)respond(c,false,"Local lease ended");
+    s.seconds=c.originalSeconds;
+    c.retired=c.session;c.session.clear();c.dir.clear();c.action.clear();c.last=0;c.pending=0;
+    effect_runtime* expected=rt;localOwner.compare_exchange_strong(expected,nullptr);
+}
+static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
+    auto& c=s.control;
+    // No disk reads on most frames. The lease is short-lived and only local.
+    if(now<c.poll)return;
+    c.poll=now+std::chrono::milliseconds(250);
+    const auto root=ipcRoot();if(root.empty())return;
+    std::string sid;uint64_t pid=0,expiry=0;
+    {std::ifstream lease(root/L"lease.txt");lease>>sid>>pid>>expiry;}
+    const uint64_t epoch=unixSeconds();
+    const bool live=sessionId(sid)&&pid==GetCurrentProcessId()&&expiry>epoch&&expiry<=epoch+60;
+    if(!live||(!c.session.empty()&&sid!=c.session)) {
+        releaseControl(rt,s);return;
+    }
+    if(c.session.empty()) {
+        if(sid==c.retired||s.recording||s.draining||!rt->find_technique(TargetEffect,TargetTechnique).handle)return;
+        effect_runtime* expected=nullptr;
+        if(!localOwner.compare_exchange_strong(expected,rt))return;
+        c.session=sid;c.dir=root/sid;c.last=0;c.originalSeconds=s.seconds;
+        c.original.fill(std::numeric_limits<double>::quiet_NaN());
+        for(size_t i=0;i<SettingCount;++i)if(controllable(i))
+            c.original[i]=settingValue(rt,controlHandle(rt,i),settings[i].kind);
+        if(!reply(c.dir/L"ready.txt","ready\n")){releaseControl(rt,s);return;}
+    }
+    if(c.pending) {
+        if(now>=c.deadline) {
+            if(c.action=="profile"&&s.recording)stop(s);
+            respond(c,false,"Local operation timed out");return;
+        }
+        if(c.action=="reload") {
+            if(c.reloadSeen&&c.renderSeen)respond(c,true,"Target reloaded and rendered");
+            return;
+        }
+        if(c.action=="warmup") {
+            if(now>=c.warmup&&!s.overlay) {
+                if(!rt->get_effects_state()||!rt->find_technique(TargetEffect,TargetTechnique).handle) {
+                    respond(c,false,"Target effect not ready");return;
+                }
+                s.seconds=c.profileSeconds;start(s);c.action="profile";
+            }
+            return;
+        }
+        if(c.action=="profile") {
+            if(!s.recording&&!s.draining) {
+                s.seconds=c.originalSeconds;
+                if(s.status.rfind("Saved ",0)==0&&!s.output.empty())respond(c,true,s.output.u8string());
+                else respond(c,false,"Profiler did not save valid logs");
+            }
+            return;
+        }
+    }
+    // Commands are a small fixed grammar; no paths, scripts or shell execution.
+    std::error_code ec;
+    auto file=c.dir/L"command.txt";
+    auto size=fs::file_size(file,ec);if(ec||size>4096)return;
+    std::ifstream in(file);
+    uint64_t seq=0;std::string op;
+    if(!(in>>seq>>op)||seq<=c.last)return;
+    c.last=seq;c.pending=seq;c.action=op;c.deadline=now+std::chrono::seconds(60);
+    if(s.recording||s.draining){respond(c,false,"Profiler is busy");return;}
+    if(op=="status") {
+        auto tech=rt->find_technique(TargetEffect,TargetTechnique);
+        respond(c,tech.handle&&rt->get_technique_state(tech)&&rt->get_effects_state(),
+            "X36 technique status");return;
+    }
+    if(op=="reload") {
+        if(!rt->find_technique(TargetEffect,TargetTechnique).handle) {
+            // Recover from a compile failure where the technique handle disappeared.
+            // Still request only the named effect, never an arbitrary reload.
+        }
+        c.reloadSeen=false;c.renderSeen=false;
+        rt->reload_effect_next_frame(TargetEffect);return;
+    }
+    if(op=="restore") {
+        restoreSettings(rt,c);respond(c,true,"Original settings restored");return;
+    }
+    if(op=="set") {
+        std::string name;double value=0;
+        std::map<size_t,std::pair<effect_uniform_variable,double>> changes;
+        while(in>>name) {
+            if(!(in>>value)){respond(c,false,"Missing numeric value");return;}
+            size_t i=controlIndex(name);
+            if(!allowed(i,value)||changes.count(i)){respond(c,false,"Setting not allowed");return;}
+            auto h=controlHandle(rt,i);
+            if(!h.handle){respond(c,false,"Setting missing");return;}
+            changes[i]={h,value};
+        }
+        if(changes.empty()){respond(c,false,"No settings");return;}
+        for(const auto& item:changes)writeSetting(rt,item.second.first,item.first,item.second.second);
+        for(const auto& item:changes) {
+            const double actual=settingValue(rt,item.second.first,settings[item.first].kind);
+            if(!std::isfinite(actual)||std::abs(actual-item.second.second)>1e-5) {
+                respond(c,false,"Setting readback mismatch");return;
+            }
+        }
+        respond(c,true,"Settings applied and verified");return;
+    }
+    if(op=="profile") {
+        int seconds=0,warm=0;std::string extra;
+        if(!(in>>seconds>>warm)||in>>extra||seconds<1||seconds>30||warm<0||warm>10000){
+            respond(c,false,"Invalid capture duration or warmup");return;
+        }
+        auto tech=rt->find_technique(TargetEffect,TargetTechnique);
+        if(!tech.handle||!rt->get_technique_state(tech)||!rt->get_effects_state()){
+            respond(c,false,"Enable X36 effect first");return;
+        }
+        c.profileSeconds=seconds;c.warmup=now+std::chrono::milliseconds(warm);
+        c.action="warmup";c.deadline=now+std::chrono::seconds(seconds+30);return;
+    }
+    respond(c,false,"Unknown operation");
+}
+static void rendered(effect_runtime* rt,effect_technique tech,command_list*,resource_view,resource_view) {
+    auto* s=rt->get_private_data<State>();
+    if(!s||s->control.action!="reload"||!s->control.reloadSeen)return;
+    if(rt->find_technique(TargetEffect,TargetTechnique).handle==tech.handle)s->control.renderSeen=true;
+}
 static void init(effect_runtime* rt) {
     auto& s=*rt->create_private_data<State>();s.bridgeAvailable=registerBridge!=nullptr;
     reshade::get_config_value(rt,"X36Profiler","DurationSeconds",s.seconds);
@@ -225,13 +421,14 @@ static void init(effect_runtime* rt) {
 }
 static void destroy(effect_runtime* rt) {
     auto* s=rt->get_private_data<State>();if(!s)return;
-    try {if(s->recording||s->draining)save(rt,*s,"runtime destroyed");}catch(...){}
+    try {releaseControl(rt,*s,false);if(s->recording||s->draining)save(rt,*s,"runtime destroyed");}catch(...){}
     rt->destroy_private_data<State>();
 }
 static void reload(effect_runtime* rt) {
     auto* s=rt->get_private_data<State>();if(!s)return;
     try {if(s->recording||s->draining)save(rt,*s,"effect reloaded");}catch(...){s->recording=s->draining=false;}
     s->target={};s->handles={};
+    if(s->control.action=="reload")s->control.reloadSeen=true;
 }
 static bool overlay(effect_runtime* rt,bool open,input_source) {
     if(auto* s=rt->get_private_data<State>())s->overlay=open;
@@ -245,7 +442,8 @@ static void present(effect_runtime* rt) {
         s->lastPresent=now;
         if(s->recording&&!s->submittedSincePresent)++s->missingTechniqueFrames;
         s->submittedSincePresent=false;
-        if(!s->overlay&&rt->is_key_pressed(VK_F9)) {
+        controlTick(rt,*s,now);
+        if(s->control.session.empty()&&!s->overlay&&rt->is_key_pressed(VK_F9)) {
             if(s->recording)stop(*s);
             else if(!s->draining)start(*s);
         }
@@ -261,7 +459,8 @@ static void drawSettings(effect_runtime* rt) {
     if(!s->recording&&!s->draining) {
         if(ImGui::SliderInt("Duration (0 = manual)",&s->seconds,0,120))
             reshade::set_config_value(rt,"X36Profiler","DurationSeconds",s->seconds);
-        if(s->bridgeAvailable&&ImGui::Button("Start capture"))start(*s);
+        if(!s->control.session.empty())ImGui::TextUnformatted("Local bridge session active.");
+        else if(s->bridgeAvailable&&ImGui::Button("Start capture"))start(*s);
     } else if(s->recording) {
         ImGui::Text("Recorded %zu frames",s->rows.size());
         if(ImGui::Button("Stop capture"))stop(*s);
@@ -281,6 +480,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID) {
         reshade::register_event<reshade::addon_event::destroy_effect_runtime>(destroy);
         reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(reload);
         reshade::register_event<reshade::addon_event::reshade_present>(present);
+        reshade::register_event<reshade::addon_event::reshade_render_technique>(rendered);
         reshade::register_event<reshade::addon_event::reshade_open_overlay>(overlay);
         reshade::register_overlay(nullptr,drawSettings);
     } else if(reason==DLL_PROCESS_DETACH) {
