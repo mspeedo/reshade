@@ -653,7 +653,7 @@ class Session:
         while time.monotonic()<deadline:
             self.check_stop()
             if not benchmark_decode(benchmark_message(hwnd,0))["reset_pending"]:return
-            self.stop_event.wait(.02)
+            self.stop_event.wait(.05)
         raise BridgeError("Scene reset was not consumed by render loop")
 
     def benchmark_execute(self,job):
@@ -865,11 +865,12 @@ class Session:
                          "benchmark_control":self.benchmark is not None,
                          "benchmark_phase_sync":False,
                          "benchmark_scene_reset":self.benchmark is not None,
-                         "benchmark_auto_close":self.benchmark is not None,**extra})
+                         "benchmark_auto_close":self.benchmark is not None,
+                         "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
     LOCAL_ERRORS = ("Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
-    PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
+    PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
     def safe_local_reason(cls,raw):
@@ -913,8 +914,8 @@ class Session:
                 on_armed()
                 atomic_write(reset,b"reset\n")
                 on_armed=None
-            if cleanup:time.sleep(.02)
-            else:self.stop_event.wait(.02)
+            if cleanup:time.sleep(.05)
+            else:self.stop_event.wait(.05)
         raise BridgeError("Game add-on operation timed out")
     def replace(self,data):
         old=bounded_read(self.shader,MAX_SHADER)
@@ -961,7 +962,21 @@ class Session:
                 self.restore(cleanup=True)
                 self.remove_candidate()
 
-    def compare(self,job):
+    def stage_pair(self,job):
+        self.remove_candidate()
+        original=bounded_read(self.shader,MAX_SHADER)
+        if sha(original)!=self.current_hash:raise BridgeError("Baseline shader changed outside bridge")
+        candidate=fetch_shader(job["shader_commit"])
+        if candidate==original:raise BridgeError("Candidate and baseline are identical; use distinct revisions")
+        isolated,resources=candidate_source(candidate)
+        self.check_stop()
+        check_local(self.candidate)
+        # Journal ownership before publishing the temporary effect.
+        atomic_write(self.candidate_journal,json_bytes({"schema":1,"sha256":sha(isolated)}))
+        atomic_write(self.candidate,isolated)
+        return original,candidate,isolated,resources
+
+    def compare(self,job,prepared=None):
         # The canonical shader stays untouched throughout the pair.
         self.check_stop()
         capabilities=self.local("status",timeout=10).split()
@@ -985,17 +1000,11 @@ class Session:
                 return {k:v for k,v in current.items() if k not in
                         ("reset_pending","rendered_frame","fg_active")}
             scene_workload=workload()
-        self.remove_candidate()
-        original=bounded_read(self.shader,MAX_SHADER)
-        if sha(original)!=self.current_hash:raise BridgeError("Baseline shader changed outside bridge")
-        candidate=fetch_shader(job["shader_commit"])
-        if candidate==original:raise BridgeError("Candidate and baseline are identical; use distinct revisions")
-        isolated,resources=candidate_source(candidate)
-        self.check_stop()
-        check_local(self.candidate)
-        # Journal ownership before publishing the temporary effect.
-        atomic_write(self.candidate_journal,json_bytes({"schema":1,"sha256":sha(isolated)}))
-        atomic_write(self.candidate,isolated)
+        staged_before_launch=prepared is not None
+        original,candidate,isolated,resources=prepared if staged_before_launch else self.stage_pair(job)
+        if sha(bounded_read(self.shader,MAX_SHADER))!=sha(original) or sha(bounded_read(self.candidate,MAX_SHADER))!=sha(isolated):
+            raise BridgeError("Shader source changed during comparison preparation")
+        preloaded=staged_before_launch and "pair_preloaded_v1" in capabilities
         windows=[]
         pending=[]
         seconds=job.get("seconds",5);warm=job.get("warmup_ms",2000)
@@ -1004,7 +1013,7 @@ class Session:
         try:
             if settings:
                 self.local("set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
-            self.local("pair_load",timeout=125)
+            self.local("pair_load_preloaded" if preloaded else "pair_load",timeout=125)
             for i in range(rounds):
                 self.check_stop()
                 label="A" if i%2==0 else "B"
@@ -1073,7 +1082,8 @@ class Session:
                 "seconds":seconds,"warmup_ms":warm,"rounds":rounds,"requested_settings":settings,
                 "windows":windows,"comparison":comparison_report(windows),"restored_baseline":True,
                 "phase_synchronized":False,"scene_reset_per_window":bool(scene_hwnd),
-                "measurement_clock":"wall_time","combined_window":combined_window}
+                "measurement_clock":"wall_time","combined_window":combined_window,
+                "candidate_staged_before_launch":staged_before_launch,"pair_reload_skipped":preloaded}
         if scene_hwnd:
             report["scene_workload"]=scene_workload
             report["benchmark_closed"]=True
@@ -1085,12 +1095,16 @@ class Session:
         # Subsequent measurements reuse its last locally authorized config.
         if self.benchmark is not None and job["op"] in ("test","compare"):
             try:
+                prepared=None
                 if not self.benchmark_running():
+                    if job["op"]=="compare":
+                        # Stage before the initial discovery; outer finally owns rollback.
+                        prepared=self.stage_pair(job)
                     state=self.benchmark_execute({"op":"benchmark_start","config":{}})
                     if not state["benchmark"]["addon_connected"]:
                         raise BridgeError("Benchmark profiler did not connect")
                 self.wait_baseline_ready()
-                result=self.execute_job(job)
+                result=self.compare(job,prepared) if prepared is not None else self.execute_job(job)
                 result["benchmark_closed"]=not self.benchmark_running()
                 return result
             finally:
@@ -1348,6 +1362,29 @@ def self_test():
         try:validate_job(b|bad,sid,1)
         except BridgeError:pass
         else:raise AssertionError("Unsafe benchmark request accepted")
+    # Verify automatic launch ordering and cleanup without starting a process.
+    from types import SimpleNamespace
+    events=[]
+    prepared=(b"A",b"B",b"isolated",["TexA"])
+    job={"op":"compare"}
+    fake=SimpleNamespace(benchmark=object(),check_stop=lambda:None,
+        benchmark_running=lambda:False,
+        stage_pair=lambda j:(events.append("stage"),prepared)[1],
+        benchmark_execute=lambda j:(events.append("launch"),{"benchmark":{"addon_connected":True}})[1],
+        wait_baseline_ready=lambda:events.append("ready"),
+        compare=lambda j,p:(events.append("compare"),{"prepared":p})[1],
+        finish_benchmark_measurement=lambda:events.append("cleanup"))
+    assert Session.execute(fake,job)["prepared"]==prepared
+    assert events==["stage","launch","ready","compare","cleanup"]
+    events.clear()
+    def fail_launch(j):
+        events.append("launch")
+        raise BridgeError("test launch failure")
+    fake.benchmark_execute=fail_launch
+    try:Session.execute(fake,job)
+    except BridgeError:pass
+    else:raise AssertionError("Launch failure swallowed")
+    assert events==["stage","launch","cleanup"]
     print("Bridge self-test passed")
 
 def parse_processes(text, name):

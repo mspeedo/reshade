@@ -387,7 +387,7 @@ waits for its first rendered frame, then requests the existing bridge-owned
 benchmark scene reset using a sequence-specific local .armed/.reset
 acknowledgement. Warmup starts only after reset consumption; no exact phase
 synchronization is used. Games use the same command without a scene reset.
-The bridge polls local responses at 20 ms; add-on polls at 20 ms during
+The bridge polls local responses at 50 ms; add-on polls at 50 ms during
 pair preparation/transitions and 250 ms during warmup/recording. Rendering
 confirmation and warmup/capture completion state advance every present,
 independent of disk polling. All validation/cleanup gates remain. Older
@@ -397,3 +397,19 @@ GPU switch latency). The default warmup is now 2000 ms for test and compare;
 explicit job overrides still work. No GitHub traffic between windows.
 CI resolves upstream version tags before compiling and retains the 6.8
 version check; the previous missing-tag build generated version 0.0.0.1.
+
+Prelaunch candidate staging: for a compare job with the owned benchmark stopped,
+the bridge downloads and isolates the exact candidate and journals its reserved
+source before spawning the benchmark. Both sources are discovered during initial
+ReShade loading. Matching add-ons advertise pair_preloaded_v1; the bridge uses
+pair_load_preloaded, skipping the redundant full discovery reload while retaining
+all definition, uniform, exclusive activation, render confirmation and final
+source/hash checks. A missing preloaded candidate fails explicitly; no silent
+fallback on a matching add-on. Older add-ons use the existing pair_load path.
+If the benchmark is already running (or in game mode), the existing discovery
+reload is still required. Initial GPU creation of a disabled candidate can still
+cause a brief startup/priming interruption; no reload between measurement windows.
+Reports record candidate_staged_before_launch and pair_reload_skipped. The outer
+measurement cleanup removes the owned candidate on success, failed launch, or
+cancellation. Local scene-reset polling is also 50 ms; warmup/capture add-on disk
+polling remains 250 ms and per-present state transitions are unchanged.

@@ -507,7 +507,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     const bool pollDue=now>=c.poll;
     if(pollDue){
     const bool fast=(c.pair||c.pairPreparing)&&!s.recording&&!s.draining&&c.action!="warmup";
-    c.poll=now+std::chrono::milliseconds(fast?20:250);
+    c.poll=now+std::chrono::milliseconds(fast?50:250);
     if(c.pair&&!onlyPairEnabled(rt,c))c.pairInvalid=true;
     const auto root=ipcRoot();if(root.empty())return;
     std::string sid;uint64_t pid=0,expiry=0;
@@ -738,7 +738,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     if(!(in>>seq>>op)||seq<=c.last)return;
     c.last=seq;c.pending=seq;c.action=op;c.deadline=now+std::chrono::seconds(60);
     if(s.recording||s.draining){respond(c,false,"Profiler is busy");return;}
-    if(op=="pair_load") {
+    if(op=="pair_load"||op=="pair_load_preloaded") {
+        const bool preloaded=op=="pair_load_preloaded";
         if(!pairTimestampAvailable){
             respond(c,false,"Install matching ReShade DLL with candidate timestamp support");return;
         }
@@ -753,15 +754,21 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(skip){respond(c,false,"Pair requires SkipLoadingDisabledEffects disabled");return;}
         if(performance){respond(c,false,"Pair requires Performance Mode disabled");return;}
         if(!only){respond(c,false,"Pair requires only baseline X36 enabled");return;}
+        if(preloaded&&!rt->find_technique(CandidateEffect,CandidateTechnique).handle){
+            respond(c,false,"Preloaded candidate not found; inspect compiler diagnostics");return;
+        }
         if(pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)){
             respond(c,false,"Pair compile definitions differ before reload");return;
         }
         if(!readPairUniforms(rt,TargetEffect,c.pairSettings)){
             respond(c,false,"Pair baseline schema unavailable");return;
         }
-        c.variant='A';c.pairPreparing=true;c.pairInvalid=false;c.reloadSeen=false;c.renderSeen=false;
+        c.variant='A';c.pairPreparing=true;c.pairInvalid=false;c.reloadSeen=preloaded;c.renderSeen=false;
         c.deadline=now+std::chrono::seconds(120);
-        rt->reload_effect_next_frame(nullptr);return;
+        // Reuse preparation and confirm a fresh baseline render.
+        c.action="pair_load";
+        if(!preloaded)rt->reload_effect_next_frame(nullptr);
+        return;
     }
     if(op=="pair_window"){
         std::string variant,extra;int seconds=0,warm=0,reset=0;
@@ -789,7 +796,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
