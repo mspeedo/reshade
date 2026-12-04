@@ -355,3 +355,13 @@ full exclusive-technique check until the candidate actually renders.
 Both variants must still be resident, matched and verified before profiling.
 This fixes the premature "Pair candidate activation failed" gate without
 weakening the final checks.
+
+Resident candidate timestamp support: the runtime now instruments both the
+original and the exact reserved candidate technique. Previously only the
+original technique name was eligible for the timestamp callback, so candidate
+profiling could finish without any samples even after a successful switch.
+The add-on checks the new X36ProfilerPairVersion export before pair_load.
+The bridge workflow builds the instrumented DLL from its current source
+rather than copying the old profiler artifact. Update ReShade64.dll (installed
+as dxgi.dll for the benchmark), X36Profiler.addon64 and X36Bridge.exe together.
+No benchmark host update is required.

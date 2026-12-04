@@ -94,6 +94,7 @@ struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     LocalControl control;
 };
 X36ProfileRegister registerBridge=nullptr;
+bool pairTimestampAvailable=false;
 // A host submission index is available only in the matching benchmark.
 // Never infer a host frame from wall-clock time or ReShade's counter.
 static bool hostPhase(uint32_t& epoch,uint64_t& frame) {
@@ -696,6 +697,9 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     c.last=seq;c.pending=seq;c.action=op;c.deadline=now+std::chrono::seconds(60);
     if(s.recording||s.draining){respond(c,false,"Profiler is busy");return;}
     if(op=="pair_load") {
+        if(!pairTimestampAvailable){
+            respond(c,false,"Install matching ReShade DLL with candidate timestamp support");return;
+        }
         auto a=rt->find_technique(TargetEffect,TargetTechnique);
         bool skip=false,performance=false;
         reshade::get_config_value(rt,"GENERAL","SkipLoadingDisabledEffects",skip);
@@ -734,6 +738,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
         status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2";
+        if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
     if(op=="reload") {
@@ -882,6 +887,9 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID) {
         if(!reshade::register_addon(mod))return FALSE;
         auto module=reshade::internal::get_reshade_module_handle();
         registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"X36ProfilerSetCallback"));
+        using PairVersion=unsigned(*)();
+        const auto version=reinterpret_cast<PairVersion>(GetProcAddress(module,"X36ProfilerPairVersion"));
+        pairTimestampAvailable=version&&version()>=1;
         if(registerBridge)registerBridge(callback);
         reshade::register_event<reshade::addon_event::init_effect_runtime>(init);
         reshade::register_event<reshade::addon_event::destroy_effect_runtime>(destroy);
