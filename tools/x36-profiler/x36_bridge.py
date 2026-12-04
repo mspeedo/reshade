@@ -245,6 +245,17 @@ def validate_benchmark_config(config, live=False):
 
 def benchmark_argv(config):
     validate_benchmark_config(config)
+    use_sr=config.get("dlss","off")!="off"
+    use_fg=config.get("framegen",1)>1
+    if use_sr or use_fg:
+        if config.get("mode","pq") not in ("pq","scrgb"):
+            raise BridgeError("DLSS/FG require HDR")
+        if use_fg and config.get("mode","pq")!="pq":
+            raise BridgeError("Frame generation requires PQ mode")
+        if any(config.get(k,False) for k in ("patterns","paused","hdr_stats")):
+            raise BridgeError("DLSS/FG cannot use patterns, pause or HDR statistics")
+        if use_sr and not config.get("taa",True):
+            raise BridgeError("DLSS requires temporal rendering (taa=true)")
     result=[]
     for k in (*BENCH_ENUMS,*BENCH_INTS):
         if k in config:result.extend(["--"+k.replace("_","-"),str(config[k])])
@@ -632,9 +643,13 @@ class Session:
             # No shell, no remote paths, and no mailbox credentials in child env.
             env={k:v for k,v in os.environ.items() if k.upper()!="X36_BRIDGE_TOKEN"}
             exe=check_local(self.benchmark)
-            self.child=subprocess.Popen([str(exe),*argv],cwd=str(exe.parent),env=env,
-                                        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL,shell=False)
+            # Keep startup diagnostics local; the mailbox never receives arbitrary stdout.
+            launch_log=check_local(self.dir/"benchmark-launch.log")
+            with launch_log.open("wb") as output:
+                self.child=subprocess.Popen([str(exe),*argv],cwd=str(exe.parent),env=env,
+                                            stdin=subprocess.DEVNULL,stdout=output,
+                                            stderr=subprocess.STDOUT,shell=False,
+                                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
             self.pid=self.child.pid
             self.benchmark_config=desired
             self.lease()
@@ -644,7 +659,8 @@ class Session:
                 if (self.dir/"ready.txt").exists():break
                 self.stop_event.wait(.25)
             if not self.benchmark_running():
-                raise BridgeError("Benchmark exited during launch; check local executable and runtime dependencies")
+                print("Benchmark launch log:",launch_log,flush=True)
+                raise BridgeError("Benchmark exited during launch; inspect the local benchmark-launch.log")
             self.ready=(self.dir/"ready.txt").exists()
         elif op in ("benchmark_reset","benchmark_set"):
             if not self.benchmark_running():raise BridgeError("Benchmark is not running")
@@ -985,7 +1001,9 @@ class Session:
                 result.update({"session":self.session,"id":last})
                 self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
                 if job["op"]=="finish":break
-                self.publish("ready",last,result="results/"+self.session+"/"+str(last)+"/result.json")
+                self.publish("ready",last,result="results/"+self.session+"/"+str(last)+"/result.json",
+                             addon_connected=(self.dir/"ready.txt").exists() and
+                             (self.benchmark is None or self.benchmark_running()))
             connected=(self.dir/"ready.txt").exists() and (self.benchmark is None or self.benchmark_running())
             if connected and not self.ready:
                 self.ready=True
@@ -1107,6 +1125,11 @@ def self_test():
     assert validate_job(b,sid,1)==b
     assert benchmark_argv({"framegen":2,"dlss":"quality","fps":60})==["--dlss","quality","--fps","60","--framegen","2","--no-artifact-stress"]
     assert benchmark_decode(0x36000000|1024|16)["camera"]=="static"
+    for config in ({"framegen":2,"mode":"scrgb"},{"dlss":"quality","paused":True},
+                   {"dlss":"quality","taa":False}):
+        try:benchmark_argv(config)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid temporal workload accepted")
     for bad in ({"exe":"cmd.exe"},{"config":{"path":"C:/"}},{"config":{"framegen":True}},
                 {"config":{"dlss":"--image"}},{"config":{"fps":1001}},
                 {"op":"benchmark_set","config":{"framegen":2}}):
