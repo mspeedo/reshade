@@ -264,6 +264,7 @@ def benchmark_argv(config):
         if k in config and config[k] != (k in ("taa","ao","bloom","balloons")):
             result.append(flag)
     if not config.get("artifact_stress",False):result.append("--no-artifact-stress")
+    if config.get("fullscreen",False):result.append("--fullscreen")
     return result
 
 def benchmark_window(pid):
@@ -703,26 +704,22 @@ class Session:
                 print("Benchmark launch log:",launch_log,flush=True)
                 raise BridgeError("Benchmark exited during launch; inspect the local benchmark-launch.log")
             self.ready=(self.dir/"ready.txt").exists()
-            # Use the host's supported borderless transition (including
-            # Streamline FG suspension and swapchain reconfiguration).
-            # Do not advertise a successful fullscreen launch until observed.
+            # Fullscreen must be applied at creation, not by resizing an
+            # existing swapchain. Require a host which supports --fullscreen.
             if desired["fullscreen"]:
                 deadline=time.monotonic()+30
-                requested=False
                 while time.monotonic()<deadline and self.benchmark_running():
                     self.check_stop()
                     hwnd=benchmark_window(self.child.pid)
                     if hwnd:
                         state=benchmark_read_state(hwnd)
-                        if state["fullscreen"] and state.get("rendered_frame",True):
+                        if state.get("rendered_frame"):
+                            if not state["fullscreen"]:
+                                raise BridgeError("Host did not start fullscreen; install the updated benchmark")
                             break
-                        if not requested:
-                            if benchmark_message(hwnd,13,1)!=1:
-                                raise BridgeError("Benchmark rejected fullscreen launch")
-                            requested=True
                     self.stop_event.wait(.2)
                 else:
-                    raise BridgeError("Benchmark did not reach fullscreen; inspect local launch log")
+                    raise BridgeError("Benchmark did not render in fullscreen; inspect local launch log")
         elif op in ("benchmark_reset","benchmark_set"):
             if not self.benchmark_running():raise BridgeError("Benchmark is not running")
             hwnd=benchmark_window(self.child.pid)
@@ -866,7 +863,8 @@ class Session:
                          "bridge_protocol":3,"comparison_mode":"precompiled_pair_v1",
                          "benchmark_control":self.benchmark is not None,
                          "benchmark_phase_sync":False,
-                         "benchmark_scene_reset":self.benchmark is not None,**extra})
+                         "benchmark_scene_reset":self.benchmark is not None,
+                         "benchmark_auto_close":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
     LOCAL_ERRORS = ("Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
@@ -917,6 +915,19 @@ class Session:
             self.replace(self.original)
             if self.ready:self.local("reload",cleanup=cleanup)
         if self.ready:self.local("restore",timeout=10,cleanup=cleanup)
+    def finish_benchmark_measurement(self):
+        # Close only the child this session owns. Restore settings via local
+        # shutdown while possible, then restore the canonical source after
+        # exit (no redundant reload of a shader in a process about to close).
+        # Idempotent: the outer measurement guard also invokes this on errors.
+        if self.benchmark is None:return
+        try:
+            self.benchmark_stop(cleanup=self.stop_event.is_set() or time.monotonic()>=self.end)
+        finally:
+            if not self.benchmark_running():
+                self.restore(cleanup=True)
+                self.remove_candidate()
+
     def compare(self,job):
         # The canonical shader stays untouched throughout the pair.
         self.check_stop()
@@ -1000,6 +1011,9 @@ class Session:
             # Cleanup does not require the remote mailbox or wait for uploads.
             self.local("pair_end",timeout=15,cleanup=True)
             self.remove_candidate()
+        # Release the GPU/display before network uploads. Only benchmark
+        # sessions auto-close; ordinary game comparisons remain unchanged.
+        self.finish_benchmark_measurement()
         # Upload only after all windows: no GitHub round trips between A/B captures.
         base="results/"+self.session+"/"+str(job["id"])+"/"
         for i,(report,(compact,raw)) in enumerate(zip(windows,pending),1):
@@ -1017,9 +1031,27 @@ class Session:
                 "measurement_clock":"wall_time"}
         if scene_hwnd:
             report["scene_workload"]=scene_workload
+            report["benchmark_closed"]=True
         self.box.put(base+"summary.json",json_bytes(report))
         return report
     def execute(self,job):
+        self.check_stop()
+        # A stopped benchmark is a normal idle state after a measurement.
+        # Subsequent measurements reuse its last locally authorized config.
+        if self.benchmark is not None and job["op"] in ("test","compare"):
+            try:
+                if not self.benchmark_running():
+                    state=self.benchmark_execute({"op":"benchmark_start","config":{}})
+                    if not state["benchmark"]["addon_connected"]:
+                        raise BridgeError("Benchmark profiler did not connect")
+                result=self.execute_job(job)
+                result["benchmark_closed"]=not self.benchmark_running()
+                return result
+            finally:
+                self.finish_benchmark_measurement()
+        return self.execute_job(job)
+
+    def execute_job(self,job):
         self.check_stop()
         op=job["op"]
         if op in BENCH_OPS:return self.benchmark_execute(job)
@@ -1078,6 +1110,9 @@ class Session:
         # Write summary first, so it remains accessible even if optional raw transfer fails.
         report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
                        "requested_settings":settings,"seconds":seconds,"warmup_ms":warm})
+        self.finish_benchmark_measurement()
+        if self.benchmark is not None:
+            report.update({"benchmark_closed":True,"restored_baseline":True})
         self.box.put(base+"summary.json",json_bytes(report))
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
         if job.get("raw",False):
@@ -1232,7 +1267,8 @@ def self_test():
     assert validate_job(b,sid,1)==b
     assert benchmark_argv({"framegen":2,"dlss":"quality","fps":60})==["--dlss","quality","--fps","60","--framegen","2","--no-artifact-stress"]
     assert BENCH_DEFAULTS["fullscreen"] is True
-    assert benchmark_argv({"fullscreen":True})==benchmark_argv({"fullscreen":False})
+    assert benchmark_argv({"fullscreen":True})==benchmark_argv({"fullscreen":False})+["--fullscreen"]
+    assert "--fullscreen" in benchmark_argv(BENCH_DEFAULTS)
     assert validate_job(b|{"config":{"fullscreen":False}},sid,1)["config"]["fullscreen"] is False
     try:validate_benchmark_config({"fullscreen":1})
     except BridgeError:pass

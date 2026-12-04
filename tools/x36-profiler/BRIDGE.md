@@ -256,8 +256,10 @@ result.json of each operation before issuing another. Examples (replace SESSION)
 
 benchmark_start launches only if stopped. benchmark_restart closes and relaunches
 with the previous configuration plus supplied overrides. Launch/restart defaults
-to borderless fullscreen and waits for the host to confirm the transition.
-Set fullscreen=false explicitly in start/restart config for a windowed workload;
+to direct borderless fullscreen using the host's --fullscreen option and
+verifies the first rendered frame. The updated host is required; there is no
+windowed-then-resize fallback. Set fullscreen=false explicitly in
+start/restart config for a windowed workload;
 this launch preference persists across restarts. A live benchmark_set fullscreen
 toggle does not change the stored launch preference. Fullscreen uses the actual
 monitor dimensions, not necessarily the requested window size. benchmark_close leaves the
@@ -316,5 +318,16 @@ the landscape host. Older fixed-scene builds still support lifecycle and reset.
 Use matching current benchmark and bridge artifacts for the extended controls.
 
 Scene-reset comparisons use the existing benchmark reset control and standard
-profiler command; only the bridge executable needs updating from the previous
-phase-aware release. The experimental host phase interface is no longer used.
+profiler command. The experimental host phase interface is no longer used.
+Direct fullscreen startup requires the updated benchmark host and bridge.
+
+Benchmark-owned test/compare jobs automatically launch a stopped benchmark
+using the retained launch configuration, then close the owned process after
+the full measurement job (not between A/B windows), before uploading timing
+files. The original source is restored after exit, including reload-based test
+jobs. Error paths attempt the same cleanup; the bridge stays ready for the
+next measurement. The test report retains the measured shader hash, while
+session status reflects the restored baseline. Explicit benchmark_start and
+benchmark_restart keep the process open for inspection/control until a
+measurement job, benchmark_close or session shutdown. Game mode never
+auto-launches or auto-closes a game.
