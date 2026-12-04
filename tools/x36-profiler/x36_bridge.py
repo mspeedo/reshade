@@ -418,15 +418,19 @@ class Session:
     def start(self):
         self.guard.acquire()
         if self.lock.exists():
-            if fresh_legacy_lease(self.root):
-                raise BridgeError("Previous session lease is still live; close the old bridge or let its short lease expire")
             check_local(self.lock)
+            # If this was a guard-aware version, acquiring the Windows lock
+            # proves the process has exited. Do not wait for its lease.
+            marker=bounded_read(self.lock,1024).decode("ascii",errors="replace")
+            modern=bool(re.fullmatch(r"v2 [a-f0-9]{32}",marker))
+            if not modern and fresh_legacy_lease(self.root):
+                raise BridgeError("Previous legacy session lease is still live; close the old bridge or let its short lease expire")
             self.lock.unlink()
-            print("Removed stale legacy lock.",flush=True)
+            print("Removed stale session marker.",flush=True)
         fd=os.open(self.lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
         self.owns_lock=True
         with os.fdopen(fd,"w") as f:
-            f.write(self.session)
+            f.write("v2 "+self.session)
         data=bounded_read(self.shader,MAX_SHADER)
         if self.backup.exists():
             backup=bounded_read(self.backup,MAX_SHADER)

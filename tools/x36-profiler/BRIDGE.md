@@ -121,7 +121,9 @@ cleanup finishes.
 The new session.guard file is permanent and protected by a Windows byte
 lock; file existence does not block startup and the OS releases the lock
 on process termination. The old active.lock is a compatibility marker;
-stale markers are automatically removed once their short lease expires.
+stale markers from the new version are removed immediately after acquiring the
+OS lock. Legacy markers are removed after their short lease expires, to avoid
+overlapping a still-running older client.
 A previous backup identical to the current shader is reused automatically.
 A transaction journal allows automatic recovery if a previous candidate
 shader was installed when the process stopped. An unrelated local edit
