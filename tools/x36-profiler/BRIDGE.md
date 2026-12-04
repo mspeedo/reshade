@@ -274,21 +274,20 @@ the presented-frame ratio. Older hosts omit these optional fields.
 benchmark_reset restarts the live scene timeline and frame index, invalidates
 TAA/DLSS history and shadow/frozen-frame caches without restarting the process;
 it confirms consumption of the reset by the render loop, not a completed GPU frame.
-For benchmark-owned processes, compare now automatically uses phase-indexed
-windows with matching host and profiler builds. Each A/B window arms the profiler,
-resets scene time, jitter, shadow cache and TAA/DLSS history, then advances the
-scene by a fixed step of 1/requested render FPS (1/120 uncapped). warmup_ms and
-seconds become equal frame counts (ceil(warmup_ms*rate/1000), seconds*rate);
-actual elapsed duration may differ. The exact ordered host-frame sequence and
-submission multiplicity must match across all windows, or the comparison fails.
-The CSV includes host_epoch and host_frame. Reports include phase_synchronized,
-scene_step_fps, warmup_frames, sample_host_frames and per-window scene_phase.
-Ordinary game compares retain wall-clock windows; they cannot reset game state.
-Close overlays, disable H/G, reset zoom and avoid resizing/minimizing. Controls
-are locked during a phase window; normal interactive time resumes afterward.
-Private shader state is warmed, not forcibly cleared; FG callback attribution
-is host-submission based, not independent generated-frame identity. A window
-has a 230-second profiler deadline; lower the cap/duration for slow workloads.
+For benchmark-owned processes, compare resets the scene once after each
+resident technique selection, waits for reset consumption, then uses the
+standard time-based warmup and capture. Both shaders remain compiled; there
+are no per-window reloads or process restarts. No phase handshake or exact
+frame-count matching is required. Reports include scene_reset_per_window=true,
+measurement_clock=wall_time, phase_synchronized=false and the verified scene
+workload. Sample counts and exact animation phases can differ slightly.
+Close overlays, disable H/G, reset zoom and avoid resizing or interacting
+with the scene during comparisons. For a deterministic simulation timestep,
+optionally launch with fixed_scene_step=true; this does not synchronize exact
+capture frames. Private shader resources are warmed rather than cleared.
+Ordinary game compares remain time-based without scene reset.
+The bridge reports the failing local operation and allowlisted profiler error
+reason, without forwarding arbitrary local responses.
 
 Start/restart config fields (omitted fields retain the previous configuration):
 
@@ -316,9 +315,6 @@ Reference-test and image replay are not part of this protocol; it controls
 the landscape host. Older fixed-scene builds still support lifecycle and reset.
 Use matching current benchmark and bridge artifacts for the extended controls.
 
-Phase-aware comparisons require both updated artifacts: the benchmark host
-and X36Profiler.addon64 from the bridge build, plus X36Bridge.exe. The arm
-acknowledgement uses a per-command local .armed file under the existing
-lease directory; no new mailbox operations, shell, file access or game
-control are granted. A failed phase comparison is rejected, not silently
-downgraded to time-based profiling.
+Scene-reset comparisons use the existing benchmark reset control and standard
+profiler command; only the bridge executable needs updating from the previous
+phase-aware release. The experimental host phase interface is no longer used.
