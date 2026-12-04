@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import signal
 import stat
 import statistics
 import subprocess
@@ -44,6 +45,60 @@ RULES = {
 
 class BridgeError(Exception):
     pass
+
+class StopRequested(Exception):
+    pass
+
+class SessionGuard:
+    """Permanent guard file, transient OS byte lock; Windows releases it on process death."""
+    def __init__(self,path):
+        self.path=path
+        self.file=None
+    def acquire(self):
+        import msvcrt
+        check_local(self.path)
+        f=self.path.open("a+b")
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError:
+            f.close()
+            raise BridgeError("Another X36 Bridge session is running") from None
+        self.file=f
+    def release(self):
+        if self.file is not None:
+            # Closing the descriptor releases the byte lock, even on abnormal exit.
+            self.file.close()
+            self.file=None
+
+def fresh_legacy_lease(root):
+    try:
+        parts=bounded_read(root/"lease.txt",1024).decode("ascii").split()
+        expiry=int(parts[2])
+        return len(parts)==3 and time.time()<expiry<=time.time()+60
+    except (OSError,ValueError,IndexError,BridgeError):
+        return False
+
+def keyboard_stop(stop):
+    import msvcrt
+    while not stop.wait(.1):
+        try:
+            if msvcrt.kbhit():
+                key=msvcrt.getwch()
+                if key in ("\x00","\xe0"):
+                    if msvcrt.kbhit():msvcrt.getwch()
+                elif key.casefold()=="q":
+                    stop.set()
+                    return
+        except OSError:
+            return
+
+def recovery_matches(current,backup,journal):
+    if current==backup:return True
+    if not isinstance(journal,dict):return False
+    hashes=journal.get("allowed_current",[])
+    return (journal.get("schema")==1 and journal.get("original_sha256")==sha(backup)
+            and isinstance(hashes,list) and sha(current) in hashes)
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -141,6 +196,7 @@ class Mailbox:
         if not re.fullmatch(r"mspeedo/[A-Za-z0-9_.-]+", repo):
             raise BridgeError("Use a dedicated private repository in your mspeedo account")
         self.repo, self.token = repo, token
+        self.cancel_event=None
         self.opener = urllib.request.build_opener(NoRedirect())
         meta = self.api("")
         if not meta.get("private"):
@@ -152,6 +208,7 @@ class Mailbox:
         if repo.lower() in (SOURCE.lower(), "mspeedo/reshade", "mspeedo/workbench"):
             raise BridgeError("Use a separate mailbox repository")
     def api(self, suffix, method="GET", body=None, allow404=False):
+        if self.cancel_event is not None and self.cancel_event.is_set():raise StopRequested()
         req = urllib.request.Request(
             "https://api.github.com/repos/" + self.repo + suffix,
             data=json_bytes(body) if body is not None else None, method=method,
@@ -312,7 +369,7 @@ def discover_log(shader):
     return max(candidates,key=lambda x:x[0])[1] if candidates else None
 
 class Session:
-    def __init__(self,box,shader,pid,minutes,log_path):
+    def __init__(self,box,shader,pid,minutes,log_path,recover_original=False):
         self.box,self.shader,self.pid=box,shader,pid
         self.log_path=log_path
         self.last_diagnostics=None
@@ -321,8 +378,16 @@ class Session:
         self.session=secrets.token_hex(16)
         self.dir=self.root/self.session
         self.dir.mkdir()
-        self.lock=self.root/"active.lock"
+        self.lock=self.root/"active.lock" # compatibility marker for old bridge versions
+        self.guard=SessionGuard(self.root/"session.guard")
         self.backup=shader.with_name("."+SHADER+".bridge-original.bak")
+        self.journal=shader.with_name("."+SHADER+".bridge-state.json")
+        self.recover_original=recover_original
+        self.recovery_reload=False
+        self.touched=False
+        self.last_job=0
+        self.stop_event=threading.Event()
+        self.box.cancel_event=self.stop_event
         self.original=None
         self.current_hash=None
         self.end=time.monotonic()+minutes*60
@@ -343,17 +408,45 @@ class Session:
         while not self.heartbeat_stop.wait(3):
             try:self.lease()
             except Exception:return
+    def check_stop(self):
+        if self.stop_event.is_set():raise StopRequested()
+        if time.monotonic()>=self.end:raise StopRequested()
+    def write_journal(self,hashes):
+        atomic_write(self.journal,json_bytes({"schema":1,"original_sha256":sha(self.original),
+                                              "allowed_current":list(dict.fromkeys(hashes)),
+                                              "touched":self.touched}))
     def start(self):
+        self.guard.acquire()
+        if self.lock.exists():
+            if fresh_legacy_lease(self.root):
+                raise BridgeError("Previous session lease is still live; close the old bridge or let its short lease expire")
+            check_local(self.lock)
+            self.lock.unlink()
+            print("Removed stale legacy lock.",flush=True)
         fd=os.open(self.lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
         self.owns_lock=True
         with os.fdopen(fd,"w") as f:
             f.write(self.session)
-        if self.backup.exists():
-            raise BridgeError("Previous backup exists; recover manually before starting")
         data=bounded_read(self.shader,MAX_SHADER)
-        with self.backup.open("xb") as f:
-            f.write(data);f.flush();os.fsync(f.fileno())
+        if self.backup.exists():
+            backup=bounded_read(self.backup,MAX_SHADER)
+            journal=None
+            try:journal=json.loads(bounded_read(self.journal,8192))
+            except (OSError,ValueError,BridgeError):pass
+            if not recovery_matches(data,backup,journal) and not self.recover_original:
+                raise BridgeError("Original backup differs from current shader and cannot be verified; use --recover-original only if you want to restore that backup")
+            if data!=backup:
+                # A verified previous transaction (or explicit local recovery) can
+                # safely restore the original; retain the backup until clean exit.
+                atomic_write(self.shader,backup)
+                data=backup
+            self.recovery_reload=True
+            print("Recovered original shader from interrupted session.",flush=True)
+        else:
+            atomic_write(self.backup,data)
         self.original=data;self.current_hash=sha(data)
+        self.touched=self.recovery_reload
+        self.write_journal([self.current_hash])
         self.lease()
         self.heartbeat_thread=threading.Thread(target=self.heartbeat,daemon=True);self.heartbeat_thread.start()
         # The mailbox is usable even if no effect runtime or compiled shader exists.
@@ -361,6 +454,7 @@ class Session:
         self.diagnostics()
         print("Session:",self.session,flush=True)
         print("Tell ChatGPT the mailbox repository and session ID. Keep the game running.",flush=True)
+        print("Press Q or Ctrl+C to stop cleanly (including during a test).",flush=True)
     def diagnostics(self):
         if self.log_path is None:
             return {"log_available":False,"message":"No ReShade log selected"}
@@ -392,6 +486,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"shader_sha256":self.current_hash,**extra})
     def local(self,command,timeout=65,cleanup=False):
+        if not cleanup:self.check_stop()
         self.lease(cleanup)
         if not (self.dir/"ready.txt").exists():
             raise BridgeError("Game add-on not connected; compiler diagnostics remain available")
@@ -403,8 +498,7 @@ class Session:
         next_cleanup_lease=time.monotonic()+3
         while time.monotonic()<deadline:
             now=time.monotonic()
-            if not cleanup and now>=self.end:
-                raise BridgeError("Session expired")
+            if not cleanup:self.check_stop()
             if cleanup and now>=next_cleanup_lease:
                 self.lease(True)
                 next_cleanup_lease=now+3
@@ -413,14 +507,21 @@ class Session:
                 if len(raw)<2 or raw[0]!="ok":
                     raise BridgeError("Game add-on rejected or failed operation")
                 return raw[1]
-            time.sleep(.25)
+            if cleanup:time.sleep(.25)
+            else:self.stop_event.wait(.25)
         raise BridgeError("Game add-on operation timed out")
     def replace(self,data):
         old=bounded_read(self.shader,MAX_SHADER)
         if sha(old)!=self.current_hash:
             raise BridgeError("Shader changed outside bridge; refusing to overwrite")
+        self.touched=True
+        target_hash=sha(data)
+        # Journal BEFORE replacement so a forced termination at either side of
+        # os.replace can be recovered without overwriting unrelated user edits.
+        self.write_journal([self.current_hash,target_hash])
         atomic_write(self.shader,data)
-        self.current_hash=sha(data)
+        self.current_hash=target_hash
+        self.write_journal([self.current_hash])
     def restore(self,cleanup=False):
         if self.original is None:
             return
@@ -429,8 +530,11 @@ class Session:
             if self.ready:self.local("reload",cleanup=cleanup)
         if self.ready:self.local("restore",timeout=10,cleanup=cleanup)
     def execute(self,job):
-        if time.monotonic()>=self.end:raise BridgeError("Session expired")
+        self.check_stop()
         op=job["op"]
+        if self.recovery_reload and op=="test":
+            self.local("reload")
+            self.recovery_reload=False
         if op=="diagnostics":
             return {"status":"ok",**self.diagnostics()}
         if op=="status":
@@ -443,10 +547,11 @@ class Session:
             commit=job.get("shader_commit")
             if commit:
                 data=fetch_shader(commit)
-                if time.monotonic()>=self.end:raise BridgeError("Session expired")
+                self.check_stop()
                 if sha(data)!=self.current_hash:self.replace(data)
             try:
                 status=self.local("reload")
+                self.recovery_reload=False
                 return {"status":"ok","reload":status,"shader_commit":commit,**self.diagnostics()}
             except BridgeError as e:
                 return {"status":"error","message":str(e),"shader_commit":commit,**self.diagnostics()}
@@ -458,7 +563,7 @@ class Session:
         commit=job.get("shader_commit")
         if commit:
             data=fetch_shader(commit)
-            if time.monotonic()>=self.end:raise BridgeError("Session expired")
+            self.check_stop()
             if sha(data)!=self.current_hash:
                 self.replace(data)
                 try:self.local("reload")
@@ -467,7 +572,7 @@ class Session:
                     self.restore()
                     raise BridgeError("Candidate failed reload; original restored")
         settings=job.get("settings",{})
-        if time.monotonic()>=self.end:raise BridgeError("Session expired")
+        self.check_stop()
         if settings:
             command="set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
             self.local(command,timeout=10)
@@ -487,16 +592,18 @@ class Session:
         return report
     def loop(self):
         last=0
-        while time.monotonic()<self.end:
+        while not self.stop_event.is_set() and time.monotonic()<self.end:
             self.lease()
             try:
                 obj=self.box.request()
                 job=validate_job(obj,self.session,last)
             except (BridgeError,ValueError,TypeError) as e:
                 print("Mailbox read/validation:",str(e),flush=True)
-                time.sleep(3);continue
+                self.stop_event.wait(3);continue
+            self.check_stop()
             if job:
                 last=job["id"]
+                self.last_job=last
                 print("Running job",last,job["op"],flush=True)
                 self.publish("running",last)
                 try:
@@ -514,25 +621,52 @@ class Session:
                 self.ready=True
                 self.publish("ready",last,addon_connected=True)
             self.diagnostics()
-            time.sleep(3)
+            self.stop_event.wait(3)
     def close(self):
-        if not self.owns_lock:return
+        # Do not let a second Q or Ctrl+C interrupt local rollback.
+        self.stop_event.set()
         self.heartbeat_stop.set()
         if self.heartbeat_thread:self.heartbeat_thread.join()
+        if not self.owns_lock:
+            self.guard.release()
+            return
+        print("Stopping bridge; restoring original shader and settings...",flush=True)
         restored=False
+        runtime_restored=None
         try:
-            self.restore(cleanup=True)
-            restored=self.original is not None and sha(bounded_read(self.shader,MAX_SHADER))==sha(self.original)
+            if self.original is not None:
+                if self.current_hash!=sha(self.original):
+                    self.replace(self.original)
+                restored=sha(bounded_read(self.shader,MAX_SHADER))==sha(self.original)
+                if (self.dir/"ready.txt").exists():
+                    try:
+                        # Shutdown preempts a pending profile/reload in the new add-on.
+                        self.local("shutdown "+str(int(self.touched)),timeout=35,cleanup=True)
+                        runtime_restored=True
+                    except Exception:
+                        runtime_restored=False
+                        print("Game reload/settings restoration not confirmed. Restart the game or reload ReShade.",flush=True)
+                elif self.touched:
+                    runtime_restored=False
+                    print("Game add-on disconnected; reload ReShade to use the restored file.",flush=True)
+                if restored and runtime_restored is not False:
+                    self.backup.unlink(missing_ok=True)
+                    self.journal.unlink(missing_ok=True)
         except Exception:
             print("Automatic restore could not be fully confirmed. Original backup retained.",flush=True)
-        if restored and self.backup.exists():
-            self.backup.unlink()
-        (self.root/"lease.txt").unlink(missing_ok=True)
-        self.lock.unlink(missing_ok=True)
-        try:
-            self.publish("closed",0,original_restored=restored)
-        except Exception:
-            pass
+        finally:
+            # Release local control first, independent of GitHub availability.
+            for path in (self.root/"lease.txt",self.lock):
+                try:path.unlink(missing_ok=True)
+                except OSError:pass
+            self.box.cancel_event=None
+            try:
+                self.publish("closed",self.last_job,original_restored=restored,runtime_restored=runtime_restored)
+            except Exception:
+                print("Local session closed; mailbox close status could not be published.",flush=True)
+            finally:
+                self.guard.release()
+                self.owns_lock=False
         print("Session closed. No more remote operations.",flush=True)
 
 def self_test():
@@ -548,6 +682,24 @@ def self_test():
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         p=Path(td)/"test.fx";atomic_write(p,b"original");atomic_write(p,b"new");assert p.read_bytes()==b"new"
+    assert recovery_matches(b"original",b"original",None)
+    assert not recovery_matches(b"edited",b"original",None)
+    assert recovery_matches(b"candidate",b"original",{"schema":1,"original_sha256":sha(b"original"),"allowed_current":[sha(b"candidate")]})
+    assert not recovery_matches(b"unrelated",b"original",{"schema":1,"original_sha256":sha(b"original"),"allowed_current":[sha(b"candidate")]})
+    if os.name=="nt":
+        with tempfile.TemporaryDirectory() as td:
+            guard_path=Path(td)/"session.guard"
+            first=SessionGuard(guard_path);first.acquire()
+            second=SessionGuard(guard_path)
+            try:
+                second.acquire()
+            except BridgeError:
+                pass
+            else:
+                second.release();raise AssertionError("Concurrent session accepted")
+            finally:first.release()
+            second.acquire();second.release()
+            assert guard_path.exists()
     assert summarize([1,2,3])["median"]==2
     sample="12:00:00:001 [ 1234] | INFO  | unrelated\n12:00:00:002 [ 1234] | ERROR | Failed to compile 'X.fx':\nX.fx(10, 4): error X3000\n12:00:00:003 [ 1234] | WARN  | Successfully compiled 'Y.fx' with warnings:\nwarning X4000\n12:00:00:004 [ 1234] | INFO  | unrelated secret"
     diag=compiler_diagnostics(sample)
@@ -604,6 +756,7 @@ def main():
     parser.add_argument("--log",type=Path,help="Local ReShade log path; auto-detected if omitted")
     parser.add_argument("--token-file",type=Path,help="Local file containing mailbox-only GitHub token; otherwise X36_BRIDGE_TOKEN or prompt")
     parser.add_argument("--yes",action="store_true",help="Authorize this manually launched session without interactive prompts")
+    parser.add_argument("--recover-original",action="store_true",help="Explicitly restore a previous unverified original backup before starting")
     args=parser.parse_args()
     if args.self_test:
         self_test();return
@@ -645,16 +798,27 @@ def main():
         chosen=input("ReShade log path (Enter = "+(str(log) if log else "no log") + "): ").strip().strip('"')
         if chosen:log=check_local(Path(chosen).expanduser().absolute())
     print("Compiler errors and warnings from the selected log will be sent to the private mailbox.")
-    if not args.yes and input("Type START to authorize this temporary session: ").strip()!="START":
+    if not args.yes and input("Type START to authorize this temporary session: ").strip().casefold()!="start":
         return
     box=Mailbox(repo,token)
-    session=Session(box,shader,pid,minutes,log)
+    session=Session(box,shader,pid,minutes,log,args.recover_original)
+    # Cooperative shutdown also works in a CMD batch: no asynchronous Python
+    # exception can interrupt an atomic file transaction or the rollback.
+    signals=[signal.SIGINT]
+    if hasattr(signal,"SIGBREAK"):signals.append(signal.SIGBREAK)
+    old_handlers={sig:signal.signal(sig,lambda *_:session.stop_event.set()) for sig in signals}
+    keys=threading.Thread(target=keyboard_stop,args=(session.stop_event,),daemon=True)
+    keys.start()
     try:
         session.start();session.loop()
-    except KeyboardInterrupt:
-        print("\nStopping...")
+    except (KeyboardInterrupt,StopRequested):
+        print("\nStop requested.",flush=True)
     finally:
-        session.close()
+        try:session.close()
+        finally:
+            session.stop_event.set()
+            keys.join(timeout=1)
+            for sig,handler in old_handlers.items():signal.signal(sig,handler)
 
 if __name__=="__main__":
     exit_code=0

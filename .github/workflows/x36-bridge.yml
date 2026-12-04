@@ -24,7 +24,7 @@ jobs:
         with:
           name: X36-Live-Profiler-win64
           path: base
-          run-id: 47330125232
+          run-id: 47335766491
           github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Compile bridge-aware profiler
         shell: cmd
@@ -39,6 +39,8 @@ jobs:
       - name: Test and package bridge
         shell: pwsh
         run: |
+          $v=(Get-Item dist/ReShade64.dll).VersionInfo
+          if ($v.FileMajorPart -ne 6 -or $v.FileMinorPart -ne 8) { throw "Incorrect ReShade DLL version: $($v.FileVersion)" }
           python tools/x36-profiler/x36_bridge.py --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/x36-profiler/x36_bridge.py --help

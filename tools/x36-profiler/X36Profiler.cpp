@@ -285,9 +285,17 @@ static void writeSetting(effect_runtime* rt,effect_uniform_variable h,size_t i,d
     else if(settings[i].kind=='i'){int32_t x=int32_t(v);rt->set_uniform_value_int(h,&x,1);}
     else {float x=float(v);rt->set_uniform_value_float(h,&x,1);}
 }
-static void restoreSettings(effect_runtime* rt,LocalControl& c) {
-    for(size_t i=0;i<SettingCount;++i)
-        if(controllable(i)&&std::isfinite(c.original[i]))writeSetting(rt,controlHandle(rt,i),i,c.original[i]);
+static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
+    bool ok=true;
+    for(size_t i=0;i<SettingCount;++i) {
+        if(!controllable(i)||!std::isfinite(c.original[i]))continue;
+        auto h=controlHandle(rt,i);
+        if(!h.handle){ok=false;continue;}
+        writeSetting(rt,h,i,c.original[i]);
+        const double actual=settingValue(rt,h,settings[i].kind);
+        if(!std::isfinite(actual)||std::abs(actual-c.original[i])>1e-5)ok=false;
+    }
+    return ok;
 }
 static void releaseControl(effect_runtime* rt,State& s,bool restore=true) {
     auto& c=s.control;
@@ -322,7 +330,47 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             c.original[i]=settingValue(rt,controlHandle(rt,i),settings[i].kind);
         if(!reply(c.dir/L"ready.txt","ready\n")){releaseControl(rt,s);return;}
     }
+    // Local shutdown may supersede a busy profiling/reload request.
+    // The bridge restores the original file before asking for shutdown.
+    {
+        std::error_code ec;
+        const auto file=c.dir/L"command.txt";
+        const auto size=fs::file_size(file,ec);
+        if(!ec&&size<=4096) {
+            std::ifstream in(file);
+            uint64_t seq=0;std::string op,extra;int reloadOriginal=0;
+            if((in>>seq>>op)&&seq>c.last&&op=="shutdown"&&
+               (in>>reloadOriginal)&&!(in>>extra)&&(reloadOriginal==0||reloadOriginal==1)) {
+                if(c.pending)respond(c,false,"Cancelled by local shutdown");
+                c.last=seq;c.pending=seq;c.action="shutdown";c.deadline=now+std::chrono::seconds(30);
+                if(s.recording||s.draining)save(rt,s,"bridge shutdown");
+                if(reloadOriginal) {
+                    c.action="shutdown_reload";c.reloadSeen=false;c.renderSeen=false;
+                    rt->reload_effect_next_frame(rt->find_technique(TargetEffect,TargetTechnique).handle?TargetEffect:nullptr);
+                } else {
+                    const bool ok=restoreSettings(rt,c);
+                    respond(c,ok,ok?"Original settings restored; bridge closed":"Some original settings could not be restored");
+                    releaseControl(rt,s,false);
+                }
+                return;
+            }
+        }
+    }
     if(c.pending) {
+        if(c.action=="shutdown_reload") {
+            if(c.reloadSeen&&(c.renderSeen||now>=c.warmup)) {
+                auto tech=rt->find_technique(TargetEffect,TargetTechnique);
+                const bool ok=tech.handle&&restoreSettings(rt,c);
+                const bool verified=ok&&c.renderSeen;
+                respond(c,verified,verified?"Original shader reloaded and settings restored":"Original file restored; reload/render or settings could not be verified");
+                releaseControl(rt,s,false);return;
+            }
+            if(now>=c.deadline) {
+                restoreSettings(rt,c);
+                respond(c,false,"Shutdown reload timed out");releaseControl(rt,s,false);
+            }
+            return;
+        }
         if(now>=c.deadline) {
             if(c.action=="profile"&&s.recording)stop(s);
             respond(c,false,"Local operation timed out");return;
@@ -379,7 +427,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         rt->reload_effect_next_frame(found?TargetEffect:nullptr);return;
     }
     if(op=="restore") {
-        restoreSettings(rt,c);respond(c,true,"Original settings restored");return;
+        const bool ok=restoreSettings(rt,c);respond(c,ok,ok?"Original settings restored":"Original settings not fully restored");return;
     }
     if(op=="set") {
         std::string name;double value=0;
@@ -418,7 +466,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
 }
 static void rendered(effect_runtime* rt,effect_technique tech,command_list*,resource_view,resource_view) {
     auto* s=rt->get_private_data<State>();
-    if(!s||s->control.action!="reload"||!s->control.reloadSeen)return;
+    if(!s||(s->control.action!="reload"&&s->control.action!="shutdown_reload")||!s->control.reloadSeen)return;
     if(rt->find_technique(TargetEffect,TargetTechnique).handle==tech.handle)s->control.renderSeen=true;
 }
 static void init(effect_runtime* rt) {
@@ -436,7 +484,7 @@ static void reload(effect_runtime* rt) {
     auto* s=rt->get_private_data<State>();if(!s)return;
     try {if(s->recording||s->draining)save(rt,*s,"effect reloaded");}catch(...){s->recording=s->draining=false;}
     s->target={};s->handles={};
-    if(s->control.action=="reload"){
+    if(s->control.action=="reload"||s->control.action=="shutdown_reload"){
         s->control.reloadSeen=true;
         s->control.warmup=Clock::now()+std::chrono::seconds(3);
     }

@@ -105,3 +105,28 @@ optionally selects the local ReShade log, otherwise it is auto-detected.
 missing required input is an error, not a hidden prompt. Normal interactive
 startup is unchanged. Ctrl+C or expiry still restores the original shader
 and closes the session; no startup task or persistent service is installed.
+
+
+## Clean shutdown and interrupted sessions
+
+Press Q in the running bridge console (no Enter needed), or Ctrl+C/Ctrl+Break.
+The bridge stops accepting jobs, cancels a pending local operation, restores
+the original shader bytes, requests reload if any shader was replaced,
+restores captured settings, removes the lease and reports closed. If the
+game isn't rendering or the add-on is disconnected, file restoration still
+runs; reload/settings confirmation may fail and the backup is retained.
+Use Q rather than the window X, which Windows may forcibly terminate before
+cleanup finishes.
+
+The new session.guard file is permanent and protected by a Windows byte
+lock; file existence does not block startup and the OS releases the lock
+on process termination. The old active.lock is a compatibility marker;
+stale markers are automatically removed once their short lease expires.
+A previous backup identical to the current shader is reused automatically.
+A transaction journal allows automatic recovery if a previous candidate
+shader was installed when the process stopped. An unrelated local edit
+is never overwritten automatically. If an older backup differs and has no
+valid journal, inspect it and, only if you want that backup restored, add
+--recover-original to the local startup command. Forced closure is
+recoverable but cannot guarantee live reload or settings restoration.
+The packaged DLL is now the corrected 6.8.0 version from run 47335766491.
