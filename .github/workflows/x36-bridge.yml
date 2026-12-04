@@ -21,6 +21,13 @@ jobs:
         with:
           arch: x64
       - uses: microsoft/setup-msbuild@v2
+      - name: Validate bridge Python before native build
+        shell: pwsh
+        run: |
+          python -m py_compile tools/x36-profiler/x36_bridge.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/x36-profiler/x36_bridge.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Resolve upstream ReShade version tags
         shell: pwsh
         run: |
