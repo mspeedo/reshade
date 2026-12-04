@@ -132,3 +132,81 @@ valid journal, inspect it and, only if you want that backup restored, add
 --recover-original to the local startup command. Forced closure is
 recoverable but cannot guarantee live reload or settings restoration.
 The packaged DLL is now the corrected 6.8.0 version from run 47335766491.
+
+## Batch benchmark protocol (schema 2)
+
+The new executable and matching ReShade DLL/add-on are packaged together.
+Existing single-test, reload, restore, status, finish and diagnostics jobs remain supported.
+Check status.json for the advertised capabilities before using a batch. All actions
+still require a manually authorized, unexpired session; no remote shell, arbitrary
+file paths, screenshots, keyboard input, or executable downloads are supported.
+
+Example job (replace placeholders with exact 40-character lowercase commit SHAs):
+
+```json
+{
+  "session": "<session>",
+  "id": 1,
+  "op": "batch",
+  "baseline": "<baseline SHA>",
+  "candidates": ["<candidate B SHA>", "<candidate C SHA>"],
+  "settings": {"EnableNeuralSharpen": true},
+  "seconds": 10,
+  "warmup_ms": 2000,
+  "target_metric": "pass:Main_Boost",
+  "repeat_promising": true,
+  "raw": false
+}
+```
+
+The same settings are applied after every reload, starting from the original
+session settings. Default metric is technique_ms, or choose pass:<pass_name>.
+One to five distinct candidates, 1–30 seconds, 0–10 seconds warmup, and at most
+21 captures (initial A/B/A/C/A sequence plus one B/A repeat for each promising
+candidate). The bridge checks remaining session time and never renews authorization
+beyond the local deadline. Q or Ctrl+C still cancels and restores. No candidate
+is installed permanently by a batch. A failed restoration closes the session
+and retains the backup for recovery.
+
+Each capture writes steps/NN/summary.json and its compact timing CSV.
+progress.json records completed captures; comparisons.json lists paired
+decisions with links to detailed comparison files. The final result.json
+contains compact step summaries, repeatability decisions and restoration status.
+All files are under the active session/job result directory. Wait for ready
+before submitting another job.
+
+Statistics: raw median and 10% trimmed mean, MAD, p95/p99, sample count,
+baseline drift and target/total gains. The baseline-derived spike cutoff is
+median + max(0.060 ms, 8*MAD), used unchanged on all three runs. This describes
+timing outliers, not proof of generated-frame identity. Acceptance is based on
+unfiltered medians: at least 120 valid samples per metric, stable captured
+settings/dimensions/frequency, <=1% total baseline drift, target drift no more
+than max(0.001 ms, 1%), candidate beating both target controls by >=0.001 ms,
+and no >1% total regression. Only a second passing A/B/A yields repeatable_gain.
+These are practical decision rules, not a formal statistical significance test.
+Scene stability remains the user's responsibility.
+
+### Compiler diagnostics
+
+Each capture attempts a one-shot CPU-only compiler snapshot before its warmup.
+The matching instrumented DLL passes the active canonical X36 pass bytecode to
+the add-on in-process. Direct3D reflection provides instruction and temporary
+register counts, texture sample/load counts, static/dynamic flow, barriers,
+interlocked operations, stores and compute group dimensions. DXBC assembly
+declarations provide group-shared allocation where parseable. The bridge
+validates and uploads numeric fields and fixed pass/stage names only.
+No bytecode, assembly, driver data or game images are uploaded. An unsupported
+backend or missing export is explicitly reported as unavailable. Existing DLLs
+can still profile but do not expose these statistics.
+
+An on-demand job is also supported:
+`{"session":"...","id":2,"op":"compiler_stats"}`
+
+Counts are static compiler bytecode statistics, not NVIDIA SASS instruction
+counts, physical register usage, GPU occupancy, cache misses or stall counters.
+Those require separate hardware profiling. A local same-frame image-difference
+test is not implemented in this release; the bridge does not capture images.
+
+The mailbox writer retries transient conflicts with bounded backoff. External
+request writers should still re-read status/request after a conflict, verify
+the active session and unchanged job ID, and never submit duplicate work.
