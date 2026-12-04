@@ -302,11 +302,11 @@ def candidate_source(data):
     ReShade shares same-named textures across effects, even without pooled=true.
     """
     src=data.decode("utf-8-sig")
-    token=re.compile(r'//[^\r\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|[^\w\s]|\s+')
+    token=re.compile(r'//[^\r\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|\w+|[^\w\s]|\s+')
     chunks=token.findall(src)
     if "".join(chunks)!=src:
         raise BridgeError("Unsupported candidate source token")
-    masked="".join(" "*len(t) if t.startswith(("//","/*",'"')) else t for t in chunks)
+    masked="".join(re.sub(r"[^\r\n]"," ",t) if t.startswith(("//","/*",'"')) else t for t in chunks)
     if re.search(r"\bpooled\s*=",masked) or "##" in masked or re.search(r"\bnamespace\b",masked):
         raise BridgeError("Compare refuses pooled textures, namespaces or token-pasted resources")
     if re.search(r"(?m)^\s*#\s*include\b",masked):

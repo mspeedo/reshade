@@ -393,6 +393,7 @@ static bool selectPair(effect_runtime* rt,LocalControl& c,char variant) {
     return onlyPairEnabled(rt,c);
 }
 static bool endPair(effect_runtime* rt,LocalControl& c) {
+    if(!c.pair&&!c.pairPreparing&&c.variant=='A')return true;
     const auto b=rt->find_technique(CandidateEffect,CandidateTechnique);
     if(b.handle)rt->set_technique_state(b,false);
     const auto a=rt->find_technique(TargetEffect,TargetTechnique);
@@ -400,7 +401,8 @@ static bool endPair(effect_runtime* rt,LocalControl& c) {
     c.variant='A';
     const bool ok=a.handle&&rt->get_technique_state(a)&&(!b.handle||!rt->get_technique_state(b))
         &&(c.pairSettings.empty()||applyPairUniforms(rt,TargetEffect,c.pairSettings));
-    c.pair=false;c.pairPreparing=false;c.pairInvalid=false;c.pairSettings.clear();
+    if(ok){c.pair=false;c.pairPreparing=false;c.pairInvalid=false;c.pairSettings.clear();}
+    else c.pairInvalid=true;
     return ok;
 }
 static bool verifyPair(effect_runtime* rt,LocalControl& c) {
@@ -427,7 +429,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     // No disk reads on most frames. The lease is short-lived and only local.
     if(now<c.poll)return;
     c.poll=now+std::chrono::milliseconds(250);
-    if(c.pair&&!verifyPair(rt,c))c.pairInvalid=true;
+    if(c.pair&&!onlyPairEnabled(rt,c))c.pairInvalid=true;
     const auto root=ipcRoot();if(root.empty())return;
     std::string sid;uint64_t pid=0,expiry=0;
     {std::ifstream lease(root/L"lease.txt");lease>>sid>>pid>>expiry;}
@@ -460,7 +462,12 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 if(c.pending)respond(c,false,"Cancelled by local shutdown");
                 c.last=seq;c.pending=seq;c.action="shutdown";c.deadline=now+std::chrono::seconds(30);
                 if(s.recording||s.draining)save(rt,s,"bridge shutdown");
-                if(c.pair||c.pairPreparing||c.variant=='B')endPair(rt,c);
+                const bool pairRestored=endPair(rt,c);
+                if(!pairRestored){
+                    restoreSettings(rt,c);
+                    respond(c,false,"Pair restoration not confirmed; restart game or reload ReShade");
+                    releaseControl(rt,s,false);return;
+                }
                 if(reloadOriginal) {
                     c.action="shutdown_reload";c.reloadSeen=false;c.renderSeen=false;
                     rt->reload_effect_next_frame(rt->find_technique(TargetEffect,TargetTechnique).handle?TargetEffect:nullptr);
