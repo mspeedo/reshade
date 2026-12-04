@@ -868,6 +868,18 @@ class Session:
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
     LOCAL_ERRORS = ("Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    PAIR_ERRORS = ("Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
+    PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
+    @classmethod
+    def safe_local_reason(cls,raw):
+        if raw in cls.LOCAL_ERRORS or raw in cls.PAIR_ERRORS:return raw
+        m=re.fullmatch(r"(Pair (?:baseline|candidate) (?:schema|readback)) (missing|extra|type|value):([A-Za-z_]\w*)",raw)
+        if m:
+            # Unknown identifiers are not sent to the mailbox, only the
+            # stage and mismatch category. Known X36 controls are allowed.
+            return m[1]+" "+m[2]+":"+ (m[3] if m[3] in cls.PAIR_UNIFORMS else "(unrecognized uniform)")
+        return "Game add-on rejected or failed operation"
+
     def local(self,command,timeout=65,cleanup=False):
         if not cleanup:self.check_stop()
         self.lease(cleanup)
@@ -890,7 +902,7 @@ class Session:
             if result.exists():
                 raw=bounded_read(result,32768).decode("utf-8",errors="strict").splitlines()
                 if len(raw)<2 or raw[0]!="ok":
-                    reason=raw[1] if len(raw)>1 and raw[1] in self.LOCAL_ERRORS else "Game add-on rejected or failed operation"
+                    reason=self.safe_local_reason(raw[1] if len(raw)>1 else "")
                     raise BridgeError(command.split()[0]+": "+reason)
                 return raw[1]
             if cleanup:time.sleep(.25)
@@ -915,6 +927,19 @@ class Session:
             self.replace(self.original)
             if self.ready:self.local("reload",cleanup=cleanup)
         if self.ready:self.local("restore",timeout=10,cleanup=cleanup)
+    def wait_baseline_ready(self):
+        # The lease ready marker confirms IPC, not compilation or rendering.
+        # Wait until X36 has actually rendered on the updated profiler.
+        deadline=time.monotonic()+45
+        while time.monotonic()<deadline:
+            self.check_stop()
+            if not self.benchmark_running():raise BridgeError("Benchmark exited before X36 was ready")
+            status=self.local("status",timeout=10).split()
+            if {"technique_found","effects_enabled","technique_enabled"}<=set(status):
+                if "pair_diagnostics_v2" not in status or "baseline_rendered" in status:return
+            self.stop_event.wait(.25)
+        raise BridgeError("X36 technique did not become active and render; inspect preset and compiler diagnostics")
+
     def finish_benchmark_measurement(self):
         # Close only the child this session owns. Restore settings via local
         # shutdown while possible, then restore the canonical source after
@@ -983,6 +1008,7 @@ class Session:
                     # and capture. No host-phase handshake or equal frame
                     # count requirement, including with frame generation.
                     self.reset_benchmark_scene(scene_hwnd)
+                    print(f"Scene reset confirmed: {label}; warmup {warm} ms",flush=True)
                 folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
                 report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
                 if scene_hwnd:
@@ -1044,6 +1070,7 @@ class Session:
                     state=self.benchmark_execute({"op":"benchmark_start","config":{}})
                     if not state["benchmark"]["addon_connected"]:
                         raise BridgeError("Benchmark profiler did not connect")
+                self.wait_baseline_ready()
                 result=self.execute_job(job)
                 result["benchmark_closed"]=not self.benchmark_running()
                 return result
@@ -1102,6 +1129,12 @@ class Session:
             command="set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
             self.local(command,timeout=10)
         seconds=job.get("seconds",10);warm=job.get("warmup_ms",1000)
+        if self.benchmark is not None:
+            self.wait_baseline_ready()
+            hwnd=benchmark_window(self.child.pid)
+            if not hwnd:raise BridgeError("Benchmark main window not ready")
+            self.reset_benchmark_scene(hwnd)
+            print(f"Scene reset confirmed: test; warmup {warm} ms",flush=True)
         folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
         report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
         if report["valid_without_overlay"]==0:
@@ -1112,7 +1145,7 @@ class Session:
                        "requested_settings":settings,"seconds":seconds,"warmup_ms":warm})
         self.finish_benchmark_measurement()
         if self.benchmark is not None:
-            report.update({"benchmark_closed":True,"restored_baseline":True})
+            report.update({"benchmark_closed":True,"restored_baseline":True,"scene_reset":True})
         self.box.put(base+"summary.json",json_bytes(report))
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
         if job.get("raw",False):
@@ -1254,6 +1287,10 @@ def self_test():
     windows=[{"metrics_ms":{k:{"median":v} for k in ("technique_ms","sum_pass_ms","outside_pass_ms")}} for v in (.2,.17,.22)]
     assert abs(comparison_report(windows)["aggregate"]["technique_ms"]["median_saving_ms"]-.04)<1e-9
     assert summarize([1,2,3])["median"]==2
+    assert Session.safe_local_reason("Pair candidate schema missing:EnableNeuralSharpen")=="Pair candidate schema missing:EnableNeuralSharpen"
+    assert Session.safe_local_reason("Pair candidate schema extra:private_name")=="Pair candidate schema extra:(unrecognized uniform)"
+    assert Session.safe_local_reason("Pair candidate readback unavailable")=="Pair candidate readback unavailable"
+    assert Session.safe_local_reason("C:/unapproved/local/file")=="Game add-on rejected or failed operation"
     sample="12:00:00:001 [ 1234] | INFO  | unrelated\n12:00:00:002 [ 1234] | ERROR | Failed to compile 'X.fx':\nX.fx(10, 4): error X3000\n12:00:00:003 [ 1234] | WARN  | Successfully compiled 'Y.fx' with warnings:\nwarning X4000\n12:00:00:004 [ 1234] | INFO  | unrelated secret"
     diag=compiler_diagnostics(sample)
     assert "X3000" in diag and "X4000" in diag and "unrelated" not in diag

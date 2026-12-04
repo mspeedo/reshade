@@ -331,3 +331,18 @@ session status reflects the restored baseline. Explicit benchmark_start and
 benchmark_restart keep the process open for inspection/control until a
 measurement job, benchmark_close or session shutdown. Game mode never
 auto-launches or auto-closes a game.
+
+Pair preparation v2: the profiler validates each gate separately (effect-local
+preprocessor definitions, baseline/candidate scalar schema, readback and
+exclusive activation). The candidate is primed, then its settings are
+reapplied and verified after its first real execution; both A and B execute
+with verified settings before any measurement. Schema mismatches remain
+hard failures, not silently ignored. Reports name known X36 controls and
+mismatch categories; arbitrary local names and paths are never forwarded.
+The bridge waits for X36 readiness before benchmark test/compare (new
+profiler reports actual baseline rendering), and resets the benchmark scene
+for single test jobs as well as each successful compare window. Reset
+confirmation is printed in the console. A pair_load failure occurs before
+any measurement scene reset. Install both updated X36Bridge.exe and
+X36Profiler.addon64 for the full fix. The existing instrumented ReShade DLL
+and benchmark executable remain compatible.

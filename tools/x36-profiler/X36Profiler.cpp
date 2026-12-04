@@ -72,6 +72,7 @@ struct LocalControl {
 };
 struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     bool recording=false, draining=false, overlay=false;
+    bool baselineRendered=false;
     int seconds=20, drainFrames=0;
     uint32_t marker=0;
     uint64_t missingTechniqueFrames=0;
@@ -370,6 +371,18 @@ static bool readPairUniforms(effect_runtime* rt,const char* effect,PairUniforms&
     });
     return ok&&!out.empty();
 }
+// Diagnostic identifiers are never taken from an arbitrary path or message.
+// The bridge accepts only known X36 uniform names for schema diagnostics.
+static std::string uniformMismatch(const PairUniforms& current,const PairUniforms& desired,bool values) {
+    for(const auto& item:desired){
+        const auto it=current.find(item.first);
+        if(it==current.end())return "missing:"+item.first;
+        if(it->second.type!=item.second.type)return "type:"+item.first;
+        if(values&&std::abs(it->second.value-item.second.value)>1e-5)return "value:"+item.first;
+    }
+    for(const auto& item:current)if(!desired.count(item.first))return "extra:"+item.first;
+    return {};
+}
 static bool samePairUniforms(const PairUniforms& a,const PairUniforms& b,bool values) {
     if(a.size()!=b.size())return false;
     for(const auto& item:a){
@@ -383,6 +396,9 @@ static bool applyPairUniforms(effect_runtime* rt,const char* effect,const PairUn
     PairUniforms current;
     if(!readPairUniforms(rt,effect,current)||!samePairUniforms(current,desired,false))return false;
     for(const auto& item:desired){
+        // Avoid needless writes to an already matching value, including
+        // controls guarded by add-ons. Re-read all values at the end.
+        if(std::abs(current.at(item.first).value-item.second.value)<=1e-5)continue;
         const auto h=rt->find_uniform_variable(effect,item.first.c_str());
         if(!h.handle)return false;
         const double v=item.second.value;
@@ -395,6 +411,11 @@ static bool applyPairUniforms(effect_runtime* rt,const char* effect,const PairUn
         }
     }
     return readPairUniforms(rt,effect,current)&&samePairUniforms(current,desired,true);
+}
+static std::string pairUniformProblem(effect_runtime* rt,const char* effect,const PairUniforms& desired,bool values) {
+    PairUniforms current;
+    if(!readPairUniforms(rt,effect,current))return "unavailable";
+    return uniformMismatch(current,desired,values);
 }
 static std::map<std::string,std::string> pairDefinitions(effect_runtime* rt,const char* effect) {
     std::map<std::string,std::string> result;
@@ -529,25 +550,70 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         }
     }
     if(c.pending) {
-        if(c.action=="pair_load"||c.action=="pair_prime_b"||c.action=="pair_prime_a"||c.action=="pair_select"){
+        if(c.action=="pair_load"||c.action=="pair_prime_b"||c.action=="pair_confirm_b"||
+           c.action=="pair_prime_a"||c.action=="pair_confirm_a"||c.action=="pair_select"){
             if(now>=c.deadline){respond(c,false,"Pair preparation/switch timed out; inspect diagnostics and effect loading settings");return;}
             if(!c.renderSeen)return;
             if(c.action=="pair_load"){
                 if(!c.reloadSeen)return;
-                if(pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)||
-                   !applyPairUniforms(rt,TargetEffect,c.pairSettings)||
-                   !applyPairUniforms(rt,CandidateEffect,c.pairSettings)||
-                   !selectPair(rt,c,'B')){
-                    respond(c,false,"Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled");return;
+                if(pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)){
+                    respond(c,false,"Pair compile definitions differ after reload");return;
+                }
+                auto problem=pairUniformProblem(rt,TargetEffect,c.pairSettings,false);
+                if(!problem.empty()){
+                    respond(c,false,"Pair baseline schema "+problem);return;
+                }
+                problem=pairUniformProblem(rt,CandidateEffect,c.pairSettings,false);
+                if(!problem.empty()){
+                    respond(c,false,"Pair candidate schema "+problem);return;
+                }
+                if(!applyPairUniforms(rt,TargetEffect,c.pairSettings)){
+                    problem=pairUniformProblem(rt,TargetEffect,c.pairSettings,true);
+                    respond(c,false,"Pair baseline readback "+(problem.empty()?std::string("unavailable"):problem));return;
+                }
+                // A disabled compiled effect need not have created its
+                // GPU resources yet. Prime B first if pre-activation
+                // writes are not retained, and verify after it renders.
+                applyPairUniforms(rt,CandidateEffect,c.pairSettings);
+                if(!selectPair(rt,c,'B')){
+                    respond(c,false,"Pair candidate activation failed");return;
                 }
                 c.action="pair_prime_b";return;
             }
             if(c.action=="pair_prime_b"){
+                if(!applyPairUniforms(rt,CandidateEffect,c.pairSettings)){
+                    auto problem=pairUniformProblem(rt,CandidateEffect,c.pairSettings,true);
+                    respond(c,false,"Pair candidate readback "+(problem.empty()?std::string("unavailable"):problem));return;
+                }
+                // Let B execute with the verified settings once before
+                // switching to A; creation/reload callbacks can change
+                // settings while the new effect is first initialized.
+                c.renderSeen=false;c.action="pair_confirm_b";return;
+            }
+            if(c.action=="pair_confirm_b"){
+                auto problem=pairUniformProblem(rt,CandidateEffect,c.pairSettings,true);
+                if(!problem.empty()){
+                    respond(c,false,"Pair candidate readback "+problem);return;
+                }
                 if(!selectPair(rt,c,'A')){respond(c,false,"Baseline reactivation failed");return;}
                 c.action="pair_prime_a";return;
             }
             if(c.action=="pair_prime_a"){
+                if(!applyPairUniforms(rt,TargetEffect,c.pairSettings)){
+                    auto problem=pairUniformProblem(rt,TargetEffect,c.pairSettings,true);
+                    respond(c,false,"Pair baseline readback "+(problem.empty()?std::string("unavailable"):problem));return;
+                }
+                c.renderSeen=false;c.action="pair_confirm_a";return;
+            }
+            if(c.action=="pair_confirm_a"){
                 c.pair=true;c.pairPreparing=false;c.pairGeneration=c.reloadGeneration;
+                auto problem=pairUniformProblem(rt,TargetEffect,c.pairSettings,true);
+                if(!problem.empty()){respond(c,false,"Pair baseline readback "+problem);return;}
+                problem=pairUniformProblem(rt,CandidateEffect,c.pairSettings,true);
+                if(!problem.empty()){respond(c,false,"Pair candidate readback "+problem);return;}
+                if(!onlyPairEnabled(rt,c)){
+                    respond(c,false,"Pair exclusive activation failed");return;
+                }
                 const bool ok=verifyPair(rt,c);
                 respond(c,ok,ok?"Both techniques rendered and resident; baseline active":"Pair verification failed");return;
             }
@@ -620,9 +686,14 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         rt->enumerate_techniques(nullptr,[&](effect_runtime*,effect_technique h){
             if(rt->get_technique_state(h)&&h.handle!=a.handle)only=false;
         });
-        if(skip||performance||!only||pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)||
-           !readPairUniforms(rt,TargetEffect,c.pairSettings)){
-            respond(c,false,"Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions");return;
+        if(skip){respond(c,false,"Pair requires SkipLoadingDisabledEffects disabled");return;}
+        if(performance){respond(c,false,"Pair requires Performance Mode disabled");return;}
+        if(!only){respond(c,false,"Pair requires only baseline X36 enabled");return;}
+        if(pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)){
+            respond(c,false,"Pair compile definitions differ before reload");return;
+        }
+        if(!readPairUniforms(rt,TargetEffect,c.pairSettings)){
+            respond(c,false,"Pair baseline schema unavailable");return;
         }
         c.variant='A';c.pairPreparing=true;c.pairInvalid=false;c.reloadSeen=false;c.renderSeen=false;
         c.deadline=now+std::chrono::seconds(120);
@@ -643,7 +714,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         std::string status=tech.handle?"technique_found":"technique_missing";
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
-        status+=" precompiled_pair_v1 host_phase_v1";
+        if(s.baselineRendered)status+=" baseline_rendered";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2";
         respond(c,true,status);return;
     }
     if(op=="reload") {
@@ -710,9 +782,11 @@ static void rendered(effect_runtime* rt,effect_technique tech,command_list*,reso
     auto* s=rt->get_private_data<State>();
     if(!s)return;
     auto& c=s->control;
+    if(!s->baselineRendered&&rt->find_technique(TargetEffect,TargetTechnique).handle==tech.handle)
+        s->baselineRendered=true;
     if((c.action=="reload"||c.action=="shutdown_reload"||c.action=="pair_load")&&!c.reloadSeen)return;
     if(c.action=="reload"||c.action=="shutdown_reload"||c.action=="pair_load"||c.action=="pair_prime_b"||
-       c.action=="pair_prime_a"||c.action=="pair_select"){
+       c.action=="pair_prime_a"||c.action=="pair_confirm_b"||c.action=="pair_confirm_a"||c.action=="pair_select"){
         if(rt->find_technique(activeEffect(c),activeTechnique(c)).handle==tech.handle)c.renderSeen=true;
     }
 }
@@ -730,7 +804,7 @@ static void destroy(effect_runtime* rt) {
 static void reload(effect_runtime* rt) {
     auto* s=rt->get_private_data<State>();if(!s)return;
     try {if(s->recording||s->draining)save(rt,*s,"effect reloaded");}catch(...){s->recording=s->draining=false;}
-    s->target={};s->handles={};
+    s->target={};s->handles={};s->baselineRendered=false;
     ++s->control.reloadGeneration;
     if(s->control.pair&&!s->control.pairPreparing)s->control.pairInvalid=true;
     if(s->control.action=="reload"||s->control.action=="shutdown_reload"||s->control.action=="pair_load"){
