@@ -1,0 +1,50 @@
+name: Build X36 live profiler
+on:
+  push:
+    branches: [test/x36-live-profiler]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: microsoft/setup-msbuild@v2
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Compile profiler add-on and test analyzer
+        shell: cmd
+        run: |
+          mkdir dist
+          cl /nologo /O2 /EHsc /std:c++17 /LD /I include /I deps\imgui /Fe:dist\X36Profiler.addon64 tools\x36-profiler\X36Profiler.cpp user32.lib
+          if errorlevel 1 exit /b 1
+          python tools\x36-profiler\analyze_profile.py --self-test
+          if errorlevel 1 exit /b 1
+      - name: Build instrumented ReShade x64 (full add-on)
+        shell: pwsh
+        run: |
+          msbuild ReShade.sln /m /p:Configuration=Release /p:Platform=64-bit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage and verify bridge export
+        shell: cmd
+        run: |
+          copy /Y bin\x64\Release\ReShade64.dll dist\
+          if errorlevel 1 exit /b 1
+          dumpbin /exports dist\ReShade64.dll | findstr X36ProfilerSetCallback
+          if errorlevel 1 exit /b 1
+          copy /Y tools\x36-profiler\analyze_profile.py dist\
+          copy /Y tools\x36-profiler\README.md dist\
+          del /Q dist\*.exp dist\*.lib 2>nul
+      - uses: actions/upload-artifact@v4
+        with:
+          name: X36-Live-Profiler-win64
+          path: dist/
+          retention-days: 30
