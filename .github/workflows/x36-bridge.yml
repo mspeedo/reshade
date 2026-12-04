@@ -21,6 +21,14 @@ jobs:
         with:
           arch: x64
       - uses: microsoft/setup-msbuild@v2
+      - name: Resolve upstream ReShade version tags
+        shell: pwsh
+        run: |
+          git fetch --no-recurse-submodules --tags https://github.com/crosire/reshade.git
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tag = git describe --tags
+          if ($LASTEXITCODE -ne 0 -or $tag -notmatch '^v6\.8\.\d+($|-)') { throw "Expected ReShade 6.8 ancestry; git describe returned $tag" }
+          Write-Host "Building from $tag"
       - name: Build current instrumented ReShade x64
         shell: pwsh
         run: |

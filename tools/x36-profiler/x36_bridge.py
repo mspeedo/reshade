@@ -197,7 +197,7 @@ def validate_job(obj, session, last):
             raise BridgeError("Setting outside allowed range")
         if type(value) is bool and kind != "b":
             raise BridgeError("Boolean supplied for numeric setting")
-    seconds, warm = obj.get("seconds", 5 if op=="compare" else 10), obj.get("warmup_ms", 3000 if op=="compare" else 1000)
+    seconds, warm = obj.get("seconds", 5 if op=="compare" else 10), obj.get("warmup_ms", 2000)
     if type(seconds) is not int or not 1 <= seconds <= 30 or type(warm) is not int or not 0 <= warm <= 10000:
         raise BridgeError("Invalid profile duration or warmup")
     if type(obj.get("raw", False)) is not bool:
@@ -610,8 +610,9 @@ class Session:
             (self.dir/name).unlink(missing_ok=True)
         for p in self.dir.glob("*.result"):
             if re.fullmatch(r"[0-9]+\.result",p.name):p.unlink(missing_ok=True)
-        for p in self.dir.glob("*.armed"):
-            if re.fullmatch(r"[0-9]+\.armed",p.name):p.unlink(missing_ok=True)
+        for pattern in ("*.armed","*.reset"):
+            for p in self.dir.glob(pattern):
+                if re.fullmatch(r"[0-9]+\.(?:armed|reset)",p.name):p.unlink(missing_ok=True)
 
     def benchmark_stop(self,cleanup=False):
         if self.child is None:return
@@ -652,7 +653,7 @@ class Session:
         while time.monotonic()<deadline:
             self.check_stop()
             if not benchmark_decode(benchmark_message(hwnd,0))["reset_pending"]:return
-            self.stop_event.wait(.1)
+            self.stop_event.wait(.02)
         raise BridgeError("Scene reset was not consumed by render loop")
 
     def benchmark_execute(self,job):
@@ -868,7 +869,7 @@ class Session:
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
     LOCAL_ERRORS = ("Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
-    PAIR_ERRORS = ("Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
+    PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
     def safe_local_reason(cls,raw):
@@ -880,7 +881,7 @@ class Session:
             return m[1]+" "+m[2]+":"+ (m[3] if m[3] in cls.PAIR_UNIFORMS else "(unrecognized uniform)")
         return "Game add-on rejected or failed operation"
 
-    def local(self,command,timeout=65,cleanup=False):
+    def local(self,command,timeout=65,cleanup=False,on_armed=None):
         if not cleanup:self.check_stop()
         self.lease(cleanup)
         if self.benchmark is not None and not self.benchmark_running():
@@ -891,6 +892,8 @@ class Session:
         self.seq+=1
         atomic_write(self.dir/"command.txt",f"{self.seq} {command}\n".encode("ascii"))
         result=self.dir/(str(self.seq)+".result")
+        armed=self.dir/(str(self.seq)+".armed")
+        reset=self.dir/(str(self.seq)+".reset")
         deadline=time.monotonic()+timeout
         next_cleanup_lease=time.monotonic()+3
         while time.monotonic()<deadline:
@@ -905,8 +908,13 @@ class Session:
                     reason=self.safe_local_reason(raw[1] if len(raw)>1 else "")
                     raise BridgeError(command.split()[0]+": "+reason)
                 return raw[1]
-            if cleanup:time.sleep(.25)
-            else:self.stop_event.wait(.25)
+            if on_armed is not None and armed.exists():
+                if bounded_read(armed,64)!=b"armed\n":raise BridgeError("Invalid pair window acknowledgement")
+                on_armed()
+                atomic_write(reset,b"reset\n")
+                on_armed=None
+            if cleanup:time.sleep(.02)
+            else:self.stop_event.wait(.02)
         raise BridgeError("Game add-on operation timed out")
     def replace(self,data):
         old=bounded_read(self.shader,MAX_SHADER)
@@ -959,6 +967,7 @@ class Session:
         capabilities=self.local("status",timeout=10).split()
         if "precompiled_pair_v1" not in capabilities:
             raise BridgeError("Install the updated comparison-aware profiler add-on")
+        combined_window="pair_window_v1" in capabilities
         scene_hwnd=None
         scene_workload=None
         if self.benchmark is not None:
@@ -989,7 +998,7 @@ class Session:
         atomic_write(self.candidate,isolated)
         windows=[]
         pending=[]
-        seconds=job.get("seconds",5);warm=job.get("warmup_ms",3000)
+        seconds=job.get("seconds",5);warm=job.get("warmup_ms",2000)
         settings=job.get("settings",{})
         rounds=job.get("rounds",5)
         try:
@@ -1000,21 +1009,31 @@ class Session:
                 self.check_stop()
                 label="A" if i%2==0 else "B"
                 print(f"Compare {i+1}/{rounds}: {label}",flush=True)
-                self.local("pair_select "+label,timeout=15)
-                if scene_hwnd:
+                if scene_hwnd and workload()!=scene_workload:
+                    raise BridgeError("Benchmark workload changed between comparison windows")
+                setup_start=time.monotonic()
+                setup_ms=None
+                def reset_window():
+                    nonlocal setup_ms
                     if workload()!=scene_workload:
-                        raise BridgeError("Benchmark workload changed between comparison windows")
-                    # Reset once, then use the established time-based warmup
-                    # and capture. No host-phase handshake or equal frame
-                    # count requirement, including with frame generation.
+                        raise BridgeError("Benchmark workload changed before scene reset")
                     self.reset_benchmark_scene(scene_hwnd)
-                    print(f"Scene reset confirmed: {label}; warmup {warm} ms",flush=True)
-                folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
+                    setup_ms=(time.monotonic()-setup_start)*1000
+                    print(f"Scene reset confirmed: {label}; warmup {warm} ms; setup {setup_ms:.1f} ms",flush=True)
+                if combined_window:
+                    folder=Path(self.local(f"pair_window {label} {seconds} {warm} {int(bool(scene_hwnd))}",
+                                           timeout=seconds+45,on_armed=reset_window if scene_hwnd else None))
+                else:
+                    self.local("pair_select "+label,timeout=15)
+                    if scene_hwnd:reset_window()
+                    folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
                 report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
                 if scene_hwnd:
                     if workload()!=scene_workload:
                         raise BridgeError("Benchmark workload changed during comparison")
                     report["scene_reset"]=True
+                    report["switch_to_reset_ms"]=setup_ms
+                report["combined_window"]=combined_window
                 # ReShade's raw metadata identifies the actual captured effect.
                 meta=raw["session.txt"].decode("utf-8-sig")
                 expected=SHADER if label=="A" else CANDIDATE
@@ -1054,7 +1073,7 @@ class Session:
                 "seconds":seconds,"warmup_ms":warm,"rounds":rounds,"requested_settings":settings,
                 "windows":windows,"comparison":comparison_report(windows),"restored_baseline":True,
                 "phase_synchronized":False,"scene_reset_per_window":bool(scene_hwnd),
-                "measurement_clock":"wall_time"}
+                "measurement_clock":"wall_time","combined_window":combined_window}
         if scene_hwnd:
             report["scene_workload"]=scene_workload
             report["benchmark_closed"]=True
@@ -1128,7 +1147,7 @@ class Session:
         if settings:
             command="set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
             self.local(command,timeout=10)
-        seconds=job.get("seconds",10);warm=job.get("warmup_ms",1000)
+        seconds=job.get("seconds",10);warm=job.get("warmup_ms",2000)
         if self.benchmark is not None:
             self.wait_baseline_ready()
             hwnd=benchmark_window(self.child.pid)

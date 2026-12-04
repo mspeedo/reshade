@@ -62,7 +62,8 @@ struct LocalControl {
     uint64_t last=0,pending=0;
     std::string action;
     bool reloadSeen=false,renderSeen=false;
-    int profileSeconds=0,originalSeconds=20;
+    int profileSeconds=0,originalSeconds=20,pairWarmupMs=2000;
+    bool pairReset=false;
     Clock::time_point poll{},deadline{},warmup{};
     std::array<double,SettingCount> original{};
     bool pair=false,pairInvalid=false,pairPreparing=false;
@@ -497,9 +498,13 @@ static void releaseControl(effect_runtime* rt,State& s,bool restore=true) {
 }
 static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     auto& c=s.control;
-    // No disk reads on most frames. The lease is short-lived and only local.
-    if(now<c.poll)return;
-    c.poll=now+std::chrono::milliseconds(250);
+    // Poll local IPC rapidly only during pair preparation/transitions.
+    // During timed capture retain the previous low-frequency disk polling.
+    // Advance render-confirmation and warmup state on every present.
+    const bool pollDue=now>=c.poll;
+    if(pollDue){
+    const bool fast=(c.pair||c.pairPreparing)&&!s.recording&&!s.draining&&c.action!="warmup";
+    c.poll=now+std::chrono::milliseconds(fast?20:250);
     if(c.pair&&!onlyPairEnabled(rt,c))c.pairInvalid=true;
     const auto root=ipcRoot();if(root.empty())return;
     std::string sid;uint64_t pid=0,expiry=0;
@@ -563,9 +568,11 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             return;
         }
     }
+    } // local IPC polling
+    if(!pollDue&&(c.session.empty()||!c.pending))return;
     if(c.pending) {
         if(c.action=="pair_load"||c.action=="pair_prime_b"||c.action=="pair_confirm_b"||
-           c.action=="pair_prime_a"||c.action=="pair_confirm_a"||c.action=="pair_select"){
+           c.action=="pair_prime_a"||c.action=="pair_confirm_a"||c.action=="pair_select"||c.action=="pair_window"){
             if(now>=c.deadline){respond(c,false,"Pair preparation/switch timed out; inspect diagnostics and effect loading settings");return;}
             if(!c.renderSeen)return;
             if(c.action=="pair_load"){
@@ -641,7 +648,34 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 respond(c,ok,ok?"Both techniques rendered and resident; baseline active":"Pair verification failed");return;
             }
             const bool ok=verifyPair(rt,c);
-            respond(c,ok,ok?"Selected resident technique rendered":"Pair changed or reloaded unexpectedly");return;
+            if(!ok){respond(c,false,"Pair changed or reloaded unexpectedly");return;}
+            if(c.action=="pair_window"){
+                if(c.pairReset){
+                    // The bridge owns and validates the benchmark HWND. Ask
+                    // it to reset the scene, then start warmup on its ack.
+                    c.action="pair_reset_wait";
+                    c.deadline=now+std::chrono::seconds(15);
+                    c.poll=now;
+                    if(!reply(c.dir/(std::to_string(c.pending)+".armed"),"armed\n"))
+                        respond(c,false,"Could not acknowledge pair window");
+                    return;
+                }
+                c.action="warmup";c.warmup=now+std::chrono::milliseconds(c.pairWarmupMs);
+                c.deadline=now+std::chrono::seconds(c.profileSeconds+30);return;
+            }
+            respond(c,true,"Selected resident technique rendered");return;
+        }
+        if(c.action=="pair_reset_wait"){
+            if(now>=c.deadline){respond(c,false,"Pair scene reset acknowledgement timed out");return;}
+            if(!pollDue)return;
+            std::ifstream ack(c.dir/(std::to_string(c.pending)+".reset"));
+            std::string value,extra;
+            if(!(ack>>value))return;
+            if(value!="reset"||(ack>>extra)||!verifyPair(rt,c)){
+                respond(c,false,"Pair scene reset acknowledgement invalid");return;
+            }
+            c.action="warmup";c.warmup=now+std::chrono::milliseconds(c.pairWarmupMs);
+            c.deadline=now+std::chrono::seconds(c.profileSeconds+30);return;
         }
         if(c.action=="shutdown_reload") {
             if(c.reloadSeen&&(c.renderSeen||now>=c.warmup)) {
@@ -692,6 +726,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         }
     }
     // Commands are a small fixed grammar; no paths, scripts or shell execution.
+    if(!pollDue)return;
     std::error_code ec;
     auto file=c.dir/L"command.txt";
     auto size=fs::file_size(file,ec);if(ec||size>4096)return;
@@ -725,6 +760,16 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         c.deadline=now+std::chrono::seconds(120);
         rt->reload_effect_next_frame(nullptr);return;
     }
+    if(op=="pair_window"){
+        std::string variant,extra;int seconds=0,warm=0,reset=0;
+        if(!(in>>variant>>seconds>>warm>>reset)||(in>>extra)||(variant!="A"&&variant!="B")||
+           seconds<1||seconds>30||warm<0||warm>10000||(reset!=0&&reset!=1)||
+           !verifyPair(rt,c)||!selectPair(rt,c,variant[0])){
+            respond(c,false,"Invalid pair window or technique switch failed");return;
+        }
+        c.profileSeconds=seconds;c.pairWarmupMs=warm;c.pairReset=reset!=0;
+        c.deadline=now+std::chrono::seconds(12);c.poll=now;return;
+    }
     if(op=="pair_select"){
         std::string variant,extra;
         if(!(in>>variant)||(in>>extra)||(variant!="A"&&variant!="B")||!verifyPair(rt,c)||!selectPair(rt,c,variant[0])){
@@ -741,7 +786,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
@@ -813,7 +858,7 @@ static void rendered(effect_runtime* rt,effect_technique tech,command_list*,reso
         s->baselineRendered=true;
     if((c.action=="reload"||c.action=="shutdown_reload"||c.action=="pair_load")&&!c.reloadSeen)return;
     if(c.action=="reload"||c.action=="shutdown_reload"||c.action=="pair_load"||c.action=="pair_prime_b"||
-       c.action=="pair_prime_a"||c.action=="pair_confirm_b"||c.action=="pair_confirm_a"||c.action=="pair_select"){
+       c.action=="pair_prime_a"||c.action=="pair_confirm_b"||c.action=="pair_confirm_a"||c.action=="pair_select"||c.action=="pair_window"){
         if(rt->find_technique(activeEffect(c),activeTechnique(c)).handle==tech.handle)c.renderSeen=true;
     }
 }

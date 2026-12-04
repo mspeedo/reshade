@@ -381,3 +381,19 @@ Legacy X36 exports remain compatible. The X36 add-on still deliberately
 selects one X36 variant and caps capture at 64 passes; remote mailbox scope
 is unchanged. Generic multi-technique aggregation would require a separate
 consumer implementation, not another runtime patch.
+
+Fast comparison windows: pair_window_v1 selects a resident variant and
+waits for its first rendered frame, then requests the existing bridge-owned
+benchmark scene reset using a sequence-specific local .armed/.reset
+acknowledgement. Warmup starts only after reset consumption; no exact phase
+synchronization is used. Games use the same command without a scene reset.
+The bridge polls local responses at 20 ms; add-on polls at 20 ms during
+pair preparation/transitions and 250 ms during warmup/recording. Rendering
+confirmation and warmup/capture completion state advance every present,
+independent of disk polling. All validation/cleanup gates remain. Older
+add-ons use the existing split commands. Comparison reports include
+combined_window and switch_to_reset_ms (end-to-end local setup, not pure
+GPU switch latency). The default warmup is now 2000 ms for test and compare;
+explicit job overrides still work. No GitHub traffic between windows.
+CI resolves upstream version tags before compiling and retains the 6.8
+version check; the previous missing-tag build generated version 0.0.0.1.
