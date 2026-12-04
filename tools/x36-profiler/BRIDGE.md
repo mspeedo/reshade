@@ -441,3 +441,24 @@ cause a brief startup/priming interruption; no reload between measurement window
 Reports record candidate_staged_before_launch and pair_reload_skipped. The comparison cleanup removes the owned candidate on success; failed launch or
 cancellation closes the owned process and restores the original source. Local scene-reset polling is also 50 ms; warmup/capture add-on disk
 polling remains 250 ms and per-present state transitions are unchanged.
+
+### Nsight Graphics: named release-build GPU ranges
+
+The instrumented Release DLL emits nested GPU debug events when the process
+has X36_NSIGHT_MARKERS=1 before its first effect render. The flag is read from
+the Win32 process environment and cached once. Debug builds retain markers
+without the flag. All enabled techniques are supported, not just X36.
+D3D12 uses ReShade's existing PIX3 command-list marker encoding. Ranges are:
+ReShade effects -> technique name @ effect filename -> pass name [compiled
+entry point]. Use these ranges on the GPU Trace timeline to correlate the
+selected dispatch/draw with Shader Pipelines and export its hardware counters.
+Implicit back-buffer copies and mipmap generation can appear outside a pass
+range but inside its parent technique. No shader code, compiler optimization
+flags or timestamp-query placement is changed. Marker overhead is possible;
+use an uninstrumented configuration for comparable performance benchmarks.
+The current native benchmark host sets X36_NSIGHT_MARKERS=1 automatically;
+older D3D12 benchmark builds also set this variable, even in proxy mode.
+Native mode uses ReShade64.dll (no dxgi.dll proxy). Replace only the DLL for
+this feature; the existing profiler add-on and bridge are ABI-compatible.
+Keep NoDebugInfo=0 in ReShade.ini if source correlation is desired. Markers
+identify passes even when shader debug/source correlation remains unavailable.
