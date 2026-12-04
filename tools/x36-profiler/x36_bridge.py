@@ -216,12 +216,14 @@ BENCH_FLAGS = {"taa":"--no-taa", "ao":"--no-ao", "bloom":"--no-bloom",
                "balloons":"--no-balloons", "artifact_stress":"--artifact-stress",
                "patterns":"--patterns", "hdr_stats":"--hdr-stats",
                "gpu_profile":"--gpu-profile", "paused":"--freeze-animation",
-               "flush_l2":"--flush-l2"}
+               "flush_l2":"--flush-l2", "fixed_scene_step":"--fixed-scene-step",
+               "legacy_cloud_shader":"--legacy-cloud-shader", "legacy_cloud_motion":"--legacy-cloud-motion"}
 BENCH_DEFAULTS = {"mode":"pq","width":3440,"height":1440,"fps":120,"peak_nits":1300,
                   "camera":"static","lighting":"daylight","dlss":"off","framegen":1,
                   "taa":True,"ao":True,"bloom":True,"balloons":True,
                   "artifact_stress":False,"patterns":False,"hdr_stats":False,
-                  "gpu_profile":False,"paused":False,"flush_l2":False}
+                  "gpu_profile":False,"paused":False,"flush_l2":False,
+                  "fixed_scene_step":False,"legacy_cloud_shader":False,"legacy_cloud_motion":False}
 BENCH_LIVE = {"paused":2,"taa":3,"ao":4,"bloom":5,"balloons":6,"artifact_stress":7,
               "patterns":8,"gpu_profile":9,"hdr_stats":10,"camera":11,"lighting":12,
               "fullscreen":13}
@@ -237,7 +239,7 @@ def validate_benchmark_config(config, live=False):
                 raise BridgeError("Invalid benchmark option")
         elif k in BENCH_INTS:
             lo,hi=BENCH_INTS[k]
-            if type(v) is not int or not lo<=v<=hi:
+            if type(v) is not int or not (lo<=v<=hi or (k in ("width","height") and v==0)):
                 raise BridgeError("Benchmark numeric option outside allowed range")
         elif k in BENCH_FLAGS or (live and k=="fullscreen"):
             if type(v) is not bool:raise BridgeError("Benchmark flag must be boolean")
@@ -252,8 +254,6 @@ def benchmark_argv(config):
             raise BridgeError("DLSS/FG require HDR")
         if use_fg and config.get("mode","pq")!="pq":
             raise BridgeError("Frame generation requires PQ mode")
-        if any(config.get(k,False) for k in ("patterns","paused","hdr_stats")):
-            raise BridgeError("DLSS/FG cannot use patterns, pause or HDR statistics")
         if use_sr and not config.get("taa",True):
             raise BridgeError("DLSS requires temporal rendering (taa=true)")
     result=[]
@@ -306,6 +306,24 @@ def benchmark_decode(bits):
             "camera":"static" if bits & 1024 else "pan",
             "lighting":("sunset","daylight","night","unknown")[(bits>>11)&3],
             "fixed_scene":bool(bits&8192),"reset_pending":bool(bits&16384)}
+
+def benchmark_decode_features(bits, render, output):
+    if bits & 0xffff0000 != 0x37000000:
+        return None  # optional extension, older benchmark versions
+    def dimensions(value):
+        w,h=value&0xffff,(value>>16)&0xffff
+        return [w,h] if w and h else None
+    return {"streamline":bool(bits&1),"dlss_enabled":bool(bits&2),
+            "fg_active":bool(bits&4),"inspection_zoom":bool(bits&8),
+            "rendered_frame":bool(bits&16),"fg_multiplier":(bits>>8)&15,
+            "render_resolution":dimensions(render),"output_resolution":dimensions(output)}
+
+def benchmark_read_state(hwnd):
+    state=benchmark_decode(benchmark_message(hwnd,0))
+    features=benchmark_message(hwnd,16)
+    if features & 0xffff0000 == 0x37000000:
+        state.update(benchmark_decode_features(features,benchmark_message(hwnd,14),benchmark_message(hwnd,15)))
+    return state
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -620,7 +638,7 @@ class Session:
         if running:
             hwnd=benchmark_window(self.child.pid)
             if hwnd:
-                try:result["runtime"]=benchmark_decode(benchmark_message(hwnd,0))
+                try:result["runtime"]=benchmark_read_state(hwnd)
                 except BridgeError:result["runtime_control_available"]=False
         return result
 
@@ -677,7 +695,7 @@ class Session:
             if not self.benchmark_running():raise BridgeError("Benchmark is not running")
             hwnd=benchmark_window(self.child.pid)
             if not hwnd:raise BridgeError("Benchmark main window not ready")
-            state=benchmark_decode(benchmark_message(hwnd,0))
+            state=benchmark_read_state(hwnd)
             if op=="benchmark_reset":
                 if benchmark_message(hwnd,1)!=1:raise BridgeError("Scene reset rejected")
                 deadline=time.monotonic()+10
@@ -688,14 +706,26 @@ class Session:
                 else:raise BridgeError("Scene reset was not consumed by render loop")
             else:
                 if state["fixed_scene"]:raise BridgeError("Fixed scene; use benchmark_restart with new config")
+                # Validate before sending any changes; DLSS's temporal path
+                # cannot be disabled live, including a multi-setting request.
+                if config.get("taa") is False and self.benchmark_config.get("dlss","off")!="off":
+                    raise BridgeError("DLSS requires temporal rendering (taa=true)")
                 for key,value in config.items():
                     n=BENCH_ENUMS[key].index(value) if key in BENCH_ENUMS else int(value)
                     if benchmark_message(hwnd,BENCH_LIVE[key],n)!=1:
                         raise BridgeError("Benchmark setting rejected")
                     if key!="fullscreen":self.benchmark_config[key]=value
-                after=benchmark_decode(benchmark_message(hwnd,0))
-                if any(after.get(k)!=v for k,v in config.items()):
-                    raise BridgeError("Benchmark runtime state did not match request")
+                # F11/Streamline resize is deferred to the render loop.
+                # Wait for the acknowledged state rather than failing before
+                # the resize command can take effect.
+                deadline=time.monotonic()+15
+                while True:
+                    self.check_stop()
+                    after=benchmark_read_state(hwnd)
+                    if all(after.get(k)==v for k,v in config.items()):break
+                    if time.monotonic()>=deadline:
+                        raise BridgeError("Benchmark runtime state did not match request")
+                    self.stop_event.wait(.15)
         return {"status":"ok","benchmark":self.benchmark_state()}
 
     def lease(self,cleanup=False):
@@ -1137,13 +1167,20 @@ def self_test():
     assert validate_job(b,sid,1)==b
     assert benchmark_argv({"framegen":2,"dlss":"quality","fps":60})==["--dlss","quality","--fps","60","--framegen","2","--no-artifact-stress"]
     assert benchmark_decode(0x36000000|1024|16)["camera"]=="static"
-    for config in ({"framegen":2,"mode":"scrgb"},{"dlss":"quality","paused":True},
+    live_sl=benchmark_argv({"dlss":"quality","framegen":2,"paused":True,"patterns":True,"hdr_stats":True,
+                            "fixed_scene_step":True,"width":0,"height":0})
+    assert all(f in live_sl for f in ("--freeze-animation","--patterns","--hdr-stats","--fixed-scene-step","--width","--height"))
+    assert benchmark_decode_features(0,0,0) is None
+    f=benchmark_decode_features(0x37000000|1|2|4|16|(2<<8),2293|(960<<16),3440|(1440<<16))
+    assert f["render_resolution"]==[2293,960] and f["output_resolution"]==[3440,1440] and f["fg_active"] and f["fg_multiplier"]==2
+    assert benchmark_decode_features(0x37000000,0,0)["render_resolution"] is None
+    for config in ({"framegen":2,"mode":"scrgb"},{"dlss":"quality","mode":"sdr"},
                    {"dlss":"quality","taa":False}):
         try:benchmark_argv(config)
         except BridgeError:pass
         else:raise AssertionError("Invalid temporal workload accepted")
     for bad in ({"exe":"cmd.exe"},{"config":{"path":"C:/"}},{"config":{"framegen":True}},
-                {"config":{"dlss":"--image"}},{"config":{"fps":1001}},
+                {"config":{"dlss":"--image"}},{"config":{"fps":1001}},{"config":{"width":1}},
                 {"op":"benchmark_set","config":{"framegen":2}}):
         try:validate_job(b|bad,sid,1)
         except BridgeError:pass

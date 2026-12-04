@@ -246,7 +246,7 @@ monotonically increasing job IDs for ALL jobs. Wait for ready and inspect the
 result.json of each operation before issuing another. Examples (replace SESSION):
 
     {"session":"SESSION","id":1,"op":"benchmark_status"}
-    {"session":"SESSION","id":2,"op":"benchmark_start","config":{"mode":"pq","width":3440,"height":1440,"fps":60,"dlss":"quality","framegen":2,"camera":"pan"}}
+    {"session":"SESSION","id":2,"op":"benchmark_start","config":{"mode":"pq","width":3440,"height":1440,"fps":120,"dlss":"quality","framegen":2,"camera":"static"}}
     {"session":"SESSION","id":3,"op":"benchmark_reset"}
     {"session":"SESSION","id":4,"op":"compare","shader_commit":"FULL_SHA","rounds":5,"seconds":5,"warmup_ms":3000}
     {"session":"SESSION","id":5,"op":"benchmark_restart","config":{"dlss":"off","framegen":1,"fps":120}}
@@ -261,6 +261,11 @@ actual runtime scene flags when supported and add-on connection status. Launch w
 up to 45 seconds for the profiler, then returns the observed connection status;
 if not connected, inspect diagnostics and status before running compare/test.
 A reported launch configuration is requested, not proof of DLSS/FG activation.
+Matching current hosts additionally return runtime.render_resolution and
+runtime.output_resolution (width/height arrays), streamline, dlss_enabled,
+fg_multiplier, fg_active, inspection_zoom, and rendered_frame. These are
+host-reported applied configuration/state, not independent GPU proof of
+the presented-frame ratio. Older hosts omit these optional fields.
 benchmark_reset restarts the live scene timeline and frame index, invalidates
 TAA/DLSS history and shadow/frozen-frame caches without restarting the process;
 it confirms consumption of the reset by the render loop, not a completed GPU frame.
@@ -270,18 +275,25 @@ windows are not automatically phase synchronized by compare.
 
 Start/restart config fields (omitted fields retain the previous configuration):
 
-- mode: pq, scrgb, sdr; width: 640–7680; height: 480–4320; fps: 0–1000 (0 uncapped);
+- mode: pq, scrgb, sdr; width: 640–7680 or 0; height: 480–4320 or 0 (0 automatic monitor-relative size); fps: 0–1000 (0 uncapped);
   peak_nits: 100–10000; camera: pan, static; lighting: sunset, daylight, night.
 - dlss: off, dlaa, quality, balanced, performance, ultraperformance; framegen: 1–6
   (1 off; hardware and runtime support determine which modes actually work).
 - Boolean: taa, ao, bloom, balloons, artifact_stress, patterns, hdr_stats,
-  gpu_profile, paused, flush_l2.
+  gpu_profile, paused, flush_l2, fixed_scene_step, legacy_cloud_shader,
+  legacy_cloud_motion. The last three are restart-only diagnostic options;
+  normally leave them off. fixed_scene_step advances by the requested FPS
+  timestep; the default interactive clock follows elapsed time.
 
 Defaults: PQ, 3440x1440, 120 FPS, 1300 nits, static daylight, DLSS off, FG off,
 TAA/AO/bloom/balloons on; other flags off. Runtime benchmark_set accepts explicit
 boolean values for paused, taa, ao, bloom, balloons, artifact_stress, patterns,
-gpu_profile, hdr_stats, fullscreen and camera/lighting enums. Fixed-scene
-Streamline builds require benchmark_restart to change startup options; runtime
-reset is still supported. Reference-test and image replay are not part of this
-protocol; it controls the landscape host. The benchmark build and Windows
-runtime are required for native control; older builds still support lifecycle.
+gpu_profile, hdr_stats, fullscreen and camera/lighting enums. Current
+Streamline hosts allow these live settings, including patterns, pause and HDR
+statistics; DLSS requires taa=true. FG suspends during pause, patterns and
+inspection zoom. Fullscreen waits for the deferred state transition; a resize
+can still need warmup before measurement. Startup settings (resolution, FPS,
+DLSS mode, FG multiplier, diagnostic flags) require benchmark_restart.
+Reference-test and image replay are not part of this protocol; it controls
+the landscape host. Older fixed-scene builds still support lifecycle and reset.
+Use matching current benchmark and bridge artifacts for the extended controls.
