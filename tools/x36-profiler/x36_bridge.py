@@ -919,6 +919,7 @@ class Session:
         if "precompiled_pair_v1" not in capabilities:
             raise BridgeError("Install the updated comparison-aware profiler add-on")
         phase_hwnd=None
+        phase_workload=None
         if self.benchmark is not None:
             phase_hwnd=benchmark_window(self.child.pid)
             if not phase_hwnd or benchmark_message(phase_hwnd,19)!=0x38000000 or "host_phase_v1" not in capabilities:
@@ -927,6 +928,15 @@ class Session:
             if state.get("hdr_stats") or state.get("gpu_profile") or state.get("inspection_zoom"):
                 raise BridgeError("Disable H/G diagnostics and reset zoom before synchronized comparisons")
             phase_rate=self.benchmark_config.get("fps",120) or 120
+            def workload():
+                current=benchmark_read_state(phase_hwnd)
+                if current.get("reset_pending") or not current.get("rendered_frame"):
+                    raise BridgeError("Benchmark scene not ready")
+                # Exclude transient applied FG/ready flags; require the
+                # same scene settings and actual dimensions across windows.
+                return {k:v for k,v in current.items() if k not in
+                        ("reset_pending","rendered_frame","fg_active")}
+            phase_workload=workload()
         self.remove_candidate()
         original=bounded_read(self.shader,MAX_SHADER)
         if sha(original)!=self.current_hash:raise BridgeError("Baseline shader changed outside bridge")
@@ -956,8 +966,12 @@ class Session:
                 print(f"Compare {i+1}/{rounds}: {label}",flush=True)
                 self.local("pair_select "+label,timeout=15)
                 if phase_hwnd:
+                    if workload()!=phase_workload:
+                        raise BridgeError("Benchmark workload changed between comparison windows")
                     epoch=self.seq+1
                     def begin_phase():
+                        if workload()!=phase_workload:
+                            raise BridgeError("Benchmark workload changed before phase reset")
                         if benchmark_message(phase_hwnd,17,epoch)!=1:
                             raise BridgeError("Benchmark refused synchronized scene reset; close diagnostics/zoom and keep window stable")
                     try:
@@ -971,6 +985,8 @@ class Session:
                 report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
                 if phase_hwnd:
                     signature=phase_signature(raw,epoch,warm_frames,sample_frames)
+                    if workload()!=phase_workload:
+                        raise BridgeError("Benchmark workload changed during comparison")
                     if windows and signature!=windows[0]["scene_phase"]:
                         raise BridgeError("A/B windows have different host-frame submission sequences")
                     report["scene_phase"]=signature
@@ -1012,7 +1028,8 @@ class Session:
                 "windows":windows,"comparison":comparison_report(windows),"restored_baseline":True,
                 "phase_synchronized":bool(phase_hwnd)}
         if phase_hwnd:
-            report.update({"scene_step_fps":phase_rate,"warmup_frames":warm_frames,"sample_host_frames":sample_frames})
+            report.update({"scene_step_fps":phase_rate,"warmup_frames":warm_frames,
+                           "sample_host_frames":sample_frames,"scene_workload":phase_workload})
         self.box.put(base+"summary.json",json_bytes(report))
         return report
     def execute(self,job):
