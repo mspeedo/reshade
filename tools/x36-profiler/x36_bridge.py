@@ -153,6 +153,13 @@ def validate_job(obj, session, last):
     if type(jid) is not int or jid <= last or jid > 1000000000:
         return None
     op = obj.get("op")
+    if isinstance(op,str) and op in BENCH_OPS:
+        allowed={"session","id","op"}
+        if op in ("benchmark_start","benchmark_restart","benchmark_set"):
+            allowed.add("config")
+            validate_benchmark_config(obj.get("config",{}),live=op=="benchmark_set")
+        if set(obj)-allowed:raise BridgeError("Unknown benchmark job fields")
+        return obj
     if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "compare"):
         raise BridgeError("Unsupported operation")
     if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds"}:
@@ -196,6 +203,98 @@ def validate_job(obj, session, last):
     if type(obj.get("raw", False)) is not bool:
         raise BridgeError("Invalid raw flag")
     return obj
+
+# All executable paths are chosen locally, never by a mailbox job.
+BENCH_OPS = {"benchmark_status","benchmark_start","benchmark_close","benchmark_restart",
+             "benchmark_reset","benchmark_set"}
+BENCH_ENUMS = {"mode": ("pq","scrgb","sdr"), "camera": ("pan","static"),
+               "lighting": ("sunset","daylight","night"),
+               "dlss": ("off","dlaa","quality","balanced","performance","ultraperformance")}
+BENCH_INTS = {"width":(640,7680), "height":(480,4320), "fps":(0,1000),
+              "peak_nits":(100,10000), "framegen":(1,6)}
+BENCH_FLAGS = {"taa":"--no-taa", "ao":"--no-ao", "bloom":"--no-bloom",
+               "balloons":"--no-balloons", "artifact_stress":"--artifact-stress",
+               "patterns":"--patterns", "hdr_stats":"--hdr-stats",
+               "gpu_profile":"--gpu-profile", "paused":"--freeze-animation",
+               "flush_l2":"--flush-l2"}
+BENCH_DEFAULTS = {"mode":"pq","width":3440,"height":1440,"fps":120,"peak_nits":1300,
+                  "camera":"static","lighting":"daylight","dlss":"off","framegen":1,
+                  "taa":True,"ao":True,"bloom":True,"balloons":True,
+                  "artifact_stress":False,"patterns":False,"hdr_stats":False,
+                  "gpu_profile":False,"paused":False,"flush_l2":False}
+BENCH_LIVE = {"paused":2,"taa":3,"ao":4,"bloom":5,"balloons":6,"artifact_stress":7,
+              "patterns":8,"gpu_profile":9,"hdr_stats":10,"camera":11,"lighting":12,
+              "fullscreen":13}
+
+def validate_benchmark_config(config, live=False):
+    if not isinstance(config,dict):
+        raise BridgeError("Benchmark config must be an object")
+    for k,v in config.items():
+        if live and k not in BENCH_LIVE:
+            raise BridgeError("Setting requires benchmark restart")
+        if k in BENCH_ENUMS:
+            if type(v) is not str or v not in BENCH_ENUMS[k]:
+                raise BridgeError("Invalid benchmark option")
+        elif k in BENCH_INTS:
+            lo,hi=BENCH_INTS[k]
+            if type(v) is not int or not lo<=v<=hi:
+                raise BridgeError("Benchmark numeric option outside allowed range")
+        elif k in BENCH_FLAGS or (live and k=="fullscreen"):
+            if type(v) is not bool:raise BridgeError("Benchmark flag must be boolean")
+        else:raise BridgeError("Unknown benchmark option")
+
+def benchmark_argv(config):
+    validate_benchmark_config(config)
+    result=[]
+    for k in (*BENCH_ENUMS,*BENCH_INTS):
+        if k in config:result.extend(["--"+k.replace("_","-"),str(config[k])])
+    for k,flag in BENCH_FLAGS.items():
+        if k in config and config[k] != (k in ("taa","ao","bloom","balloons")):
+            result.append(flag)
+    if not config.get("artifact_stress",False):result.append("--no-artifact-stress")
+    return result
+
+def benchmark_window(pid):
+    import ctypes as c
+    from ctypes import wintypes as w
+    u=c.WinDLL("user32",use_last_error=True)
+    cbtype=c.WINFUNCTYPE(w.BOOL,w.HWND,w.LPARAM)
+    u.EnumWindows.argtypes=[cbtype,w.LPARAM];u.EnumWindows.restype=w.BOOL
+    u.GetWindowThreadProcessId.argtypes=[w.HWND,c.POINTER(w.DWORD)]
+    u.GetClassNameW.argtypes=[w.HWND,w.LPWSTR,c.c_int]
+    found=[]
+    @cbtype
+    def visit(hwnd,_):
+        p=w.DWORD();u.GetWindowThreadProcessId(hwnd,c.byref(p))
+        if p.value==pid:
+            name=c.create_unicode_buffer(128)
+            u.GetClassNameW(hwnd,name,len(name))
+            if name.value=="QDOLEDShaderBenchHost":found.append(hwnd)
+        return True
+    u.EnumWindows(visit,0)
+    return found[0] if len(found)==1 else None
+
+def benchmark_message(hwnd,command,value=0,close=False):
+    import ctypes as c
+    from ctypes import wintypes as w
+    u=c.WinDLL("user32",use_last_error=True)
+    fn=u.SendMessageTimeoutW
+    fn.argtypes=[w.HWND,w.UINT,w.WPARAM,w.LPARAM,w.UINT,w.UINT,c.POINTER(c.c_size_t)]
+    fn.restype=w.LPARAM
+    result=c.c_size_t()
+    if not fn(hwnd,0x10 if close else 0x8036,command,value,0x2,2000,c.byref(result)):
+        raise BridgeError("Benchmark window did not acknowledge command")
+    return result.value
+
+def benchmark_decode(bits):
+    if bits & 0xffff0000 != 0x36000000:
+        raise BridgeError("Install the benchmark build supporting bridge control")
+    names=("paused","taa","ao","bloom","balloons","artifact_stress","patterns",
+           "gpu_profile","hdr_stats","fullscreen")
+    return {**{k:bool(bits & (1<<i)) for i,k in enumerate(names)},
+            "camera":"static" if bits & 1024 else "pan",
+            "lighting":("sunset","daylight","night","unknown")[(bits>>11)&3],
+            "fixed_scene":bool(bits&8192),"reset_pending":bool(bits&16384)}
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -435,9 +534,12 @@ def discover_log(shader):
     return max(candidates,key=lambda x:x[0])[1] if candidates else None
 
 class Session:
-    def __init__(self,box,shader,pid,minutes,log_path,recover_original=False):
+    def __init__(self,box,shader,pid,minutes,log_path,recover_original=False,benchmark=None):
         self.box,self.shader,self.pid=box,shader,pid
         self.log_path=log_path
+        self.benchmark=benchmark
+        self.child=None
+        self.benchmark_config=dict(BENCH_DEFAULTS)
         self.last_diagnostics=None
         self.root=check_local(Path(os.environ["LOCALAPPDATA"])/"X36Bridge")
         self.root.mkdir(parents=True,exist_ok=True)
@@ -466,6 +568,109 @@ class Session:
         self.heartbeat_stop=threading.Event()
         self.heartbeat_thread=None
         self.lease_lock=threading.Lock()
+    def benchmark_running(self):
+        return self.child is not None and self.child.poll() is None
+
+    def benchmark_clear_ipc(self):
+        # A newly started add-on begins at sequence zero. Never replay a
+        # previous process's command or trust its ready marker.
+        self.ready=False
+        for name in ("ready.txt","command.txt"):
+            (self.dir/name).unlink(missing_ok=True)
+        for p in self.dir.glob("*.result"):
+            if re.fullmatch(r"[0-9]+\.result",p.name):p.unlink(missing_ok=True)
+
+    def benchmark_stop(self,cleanup=False):
+        if self.child is None:return
+        if self.benchmark_running():
+            # Restore settings before closing when the profiler is connected.
+            if not cleanup and (self.dir/"ready.txt").exists():
+                try:self.local("shutdown 0",timeout=12)
+                except BridgeError:pass
+            hwnd=benchmark_window(self.child.pid)
+            if hwnd:
+                try:benchmark_message(hwnd,0,close=True)
+                except BridgeError:pass
+            try:self.child.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                self.child.terminate()
+                self.child.wait(timeout=8)
+        self.child=None
+        self.pid=0
+        self.benchmark_clear_ipc()
+        self.lease(cleanup)
+
+    def benchmark_state(self):
+        running=self.benchmark_running()
+        result={"running":running,"pid":self.child.pid if running else None,
+                "config":dict(self.benchmark_config),
+                "addon_connected":running and (self.dir/"ready.txt").exists()}
+        if self.child is not None and not running:result["exit_code"]=self.child.poll()
+        if running:
+            hwnd=benchmark_window(self.child.pid)
+            if hwnd:
+                try:result["runtime"]=benchmark_decode(benchmark_message(hwnd,0))
+                except BridgeError:result["runtime_control_available"]=False
+        return result
+
+    def benchmark_execute(self,job):
+        if self.benchmark is None:
+            raise BridgeError("Benchmark mode was not authorized locally")
+        op=job["op"]
+        config=job.get("config",{})
+        if op=="benchmark_close":
+            self.benchmark_stop()
+        elif op in ("benchmark_start","benchmark_restart"):
+            validate_benchmark_config(config)
+            if op=="benchmark_start" and self.benchmark_running():
+                raise BridgeError("Benchmark already running; use benchmark_restart")
+            desired=self.benchmark_config|config
+            argv=benchmark_argv(desired)
+            self.benchmark_stop()
+            self.benchmark_clear_ipc()
+            self.check_stop()
+            # No shell, no remote paths, and no mailbox credentials in child env.
+            env={k:v for k,v in os.environ.items() if k.upper()!="X36_BRIDGE_TOKEN"}
+            exe=check_local(self.benchmark)
+            self.child=subprocess.Popen([str(exe),*argv],cwd=str(exe.parent),env=env,
+                                        stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL,shell=False)
+            self.pid=self.child.pid
+            self.benchmark_config=desired
+            self.lease()
+            deadline=time.monotonic()+45
+            while time.monotonic()<deadline and self.benchmark_running():
+                self.check_stop()
+                if (self.dir/"ready.txt").exists():break
+                self.stop_event.wait(.25)
+            if not self.benchmark_running():
+                raise BridgeError("Benchmark exited during launch; check local executable and runtime dependencies")
+            self.ready=(self.dir/"ready.txt").exists()
+        elif op in ("benchmark_reset","benchmark_set"):
+            if not self.benchmark_running():raise BridgeError("Benchmark is not running")
+            hwnd=benchmark_window(self.child.pid)
+            if not hwnd:raise BridgeError("Benchmark main window not ready")
+            state=benchmark_decode(benchmark_message(hwnd,0))
+            if op=="benchmark_reset":
+                if benchmark_message(hwnd,1)!=1:raise BridgeError("Scene reset rejected")
+                deadline=time.monotonic()+10
+                while time.monotonic()<deadline:
+                    self.check_stop()
+                    if not benchmark_decode(benchmark_message(hwnd,0))["reset_pending"]:break
+                    self.stop_event.wait(.1)
+                else:raise BridgeError("Scene reset was not consumed by render loop")
+            else:
+                if state["fixed_scene"]:raise BridgeError("Fixed scene; use benchmark_restart with new config")
+                for key,value in config.items():
+                    n=BENCH_ENUMS[key].index(value) if key in BENCH_ENUMS else int(value)
+                    if benchmark_message(hwnd,BENCH_LIVE[key],n)!=1:
+                        raise BridgeError("Benchmark setting rejected")
+                    if key!="fullscreen":self.benchmark_config[key]=value
+                after=benchmark_decode(benchmark_message(hwnd,0))
+                if any(after.get(k)!=v for k,v in config.items()):
+                    raise BridgeError("Benchmark runtime state did not match request")
+        return {"status":"ok","benchmark":self.benchmark_state()}
+
     def lease(self,cleanup=False):
         if not cleanup and time.monotonic()>=self.end:
             raise BridgeError("Session expired")
@@ -540,7 +745,9 @@ class Session:
         self.publish("ready",0,addon_connected=False)
         self.diagnostics()
         print("Session:",self.session,flush=True)
-        print("Tell ChatGPT the mailbox repository and session ID. Keep the game running.",flush=True)
+        print("Tell ChatGPT the mailbox repository and session ID.",flush=True)
+        if self.benchmark is not None:print("Benchmark control enabled; the benchmark may be stopped.",flush=True)
+        else:print("Keep the game running.",flush=True)
         print("Press Q or Ctrl+C to stop cleanly (including during a test).",flush=True)
     def diagnostics(self):
         if self.log_path is None:
@@ -572,10 +779,13 @@ class Session:
     def publish(self,state,jid,**extra):
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"shader_sha256":self.current_hash,
-                         "bridge_protocol":2,"comparison_mode":"precompiled_pair_v1",**extra})
+                         "bridge_protocol":3,"comparison_mode":"precompiled_pair_v1",
+                         "benchmark_control":self.benchmark is not None,**extra})
     def local(self,command,timeout=65,cleanup=False):
         if not cleanup:self.check_stop()
         self.lease(cleanup)
+        if self.benchmark is not None and not self.benchmark_running():
+            raise BridgeError("Benchmark is not running")
         if not (self.dir/"ready.txt").exists():
             raise BridgeError("Game add-on not connected; compiler diagnostics remain available")
         self.ready=True
@@ -689,6 +899,7 @@ class Session:
     def execute(self,job):
         self.check_stop()
         op=job["op"]
+        if op in BENCH_OPS:return self.benchmark_execute(job)
         if op=="compare":return self.compare(job)
         if self.recovery_reload and op=="test":
             self.local("reload")
@@ -775,7 +986,7 @@ class Session:
                 self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
                 if job["op"]=="finish":break
                 self.publish("ready",last,result="results/"+self.session+"/"+str(last)+"/result.json")
-            connected=(self.dir/"ready.txt").exists()
+            connected=(self.dir/"ready.txt").exists() and (self.benchmark is None or self.benchmark_running())
             if connected and not self.ready:
                 self.ready=True
                 self.publish("ready",last,addon_connected=True)
@@ -797,7 +1008,9 @@ class Session:
                 if self.current_hash!=sha(self.original):
                     self.replace(self.original)
                 restored=sha(bounded_read(self.shader,MAX_SHADER))==sha(self.original)
-                if (self.dir/"ready.txt").exists():
+                if self.benchmark is not None and not self.benchmark_running():
+                    runtime_restored=True # no live runtime remains
+                elif (self.dir/"ready.txt").exists():
                     try:
                         # Shutdown preempts a pending profile/reload in the new add-on.
                         self.local("shutdown "+str(int(self.touched)),timeout=35,cleanup=True)
@@ -816,6 +1029,9 @@ class Session:
         except Exception:
             print("Automatic restore could not be fully confirmed. Original backup retained.",flush=True)
         finally:
+            if self.benchmark is not None:
+                try:self.benchmark_stop(cleanup=True)
+                except Exception:print("Benchmark process exit could not be confirmed.",flush=True)
             # Release local control first, independent of GitHub availability.
             for path in (self.root/"lease.txt",self.lock):
                 try:path.unlink(missing_ok=True)
@@ -887,6 +1103,16 @@ def self_test():
     assert parse_processes(sample,"Game.exe")==[42,43]
     assert parse_processes(sample,"OtherGame.exe")==[99]
     assert parse_processes("INFO: No tasks are running","Game.exe")==[]
+    b={"session":sid,"id":2,"op":"benchmark_start","config":{"framegen":2,"dlss":"quality","fps":60}}
+    assert validate_job(b,sid,1)==b
+    assert benchmark_argv({"framegen":2,"dlss":"quality","fps":60})==["--dlss","quality","--fps","60","--framegen","2","--no-artifact-stress"]
+    assert benchmark_decode(0x36000000|1024|16)["camera"]=="static"
+    for bad in ({"exe":"cmd.exe"},{"config":{"path":"C:/"}},{"config":{"framegen":True}},
+                {"config":{"dlss":"--image"}},{"config":{"fps":1001}},
+                {"op":"benchmark_set","config":{"framegen":2}}):
+        try:validate_job(b|bad,sid,1)
+        except BridgeError:pass
+        else:raise AssertionError("Unsafe benchmark request accepted")
     print("Bridge self-test passed")
 
 def parse_processes(text, name):
@@ -928,6 +1154,7 @@ def main():
     target=parser.add_mutually_exclusive_group()
     target.add_argument("--game",help="Exact running Windows executable name, e.g. Game.exe")
     target.add_argument("--pid",type=int,help="Explicit running game process ID")
+    target.add_argument("--benchmark",type=Path,help="Locally authorized BenchmarkHost12.exe or BenchmarkHost.exe; start stopped")
     parser.add_argument("--wait-game",type=int,default=0,metavar="SECONDS",help="Wait up to this many seconds for --game (0-300)")
     parser.add_argument("--minutes",type=int,help="Session duration, 1-60 minutes (default 20)")
     parser.add_argument("--log",type=Path,help="Local ReShade log path; auto-detected if omitted")
@@ -944,7 +1171,13 @@ def main():
     shader=check_local(folder/SHADER)
     if not shader.is_file():
         raise BridgeError("Place the bridge beside EOTF_Boost_X36.fx")
+    benchmark=None
+    if args.benchmark:
+        benchmark=check_local(args.benchmark.expanduser().absolute())
+        if benchmark.name.casefold() not in ("benchmarkhost12.exe","benchmarkhost.exe") or not benchmark.is_file():
+            raise BridgeError("Select the installed BenchmarkHost12.exe or BenchmarkHost.exe locally")
     print("X36 Bridge: only this shader and its supported ReShade settings can be changed.")
+    if benchmark:print("Benchmark mode: mailbox can launch, configure and close only the locally selected benchmark.")
     print("Private mailbox receives profile timing data and compiler diagnostics. No screen captures, other files or shell access.")
     repo=args.repo
     if not repo:
@@ -958,7 +1191,9 @@ def main():
         if args.yes:raise BridgeError("Set X36_BRIDGE_TOKEN or use --token-file")
         token=getpass.getpass("Fine-grained GitHub token (mailbox Contents read/write): ").strip()
     if not token or any(c.isspace() for c in token):raise BridgeError("Invalid token")
-    if args.pid is not None:
+    if benchmark is not None:
+        pid=0
+    elif args.pid is not None:
         pid=args.pid
     elif args.game:
         print("Looking for game:",args.game,flush=True)
@@ -968,9 +1203,9 @@ def main():
         if args.yes:raise BridgeError("--yes requires --game or --pid")
         pid=int(input("Game process ID (Task Manager > Details): ").strip())
     minutes=args.minutes if args.minutes is not None else (20 if args.yes else int(input("Session minutes (1-60, default 20): ").strip() or "20"))
-    if not 1<=minutes<=60 or not 1<=pid<=0xffffffff:
+    if not 1<=minutes<=60 or not (pid==0 if benchmark is not None else 1<=pid<=0xffffffff):
         raise BridgeError("Invalid session settings")
-    log=check_local(args.log.expanduser().absolute()) if args.log else discover_log(shader)
+    log=check_local(args.log.expanduser().absolute()) if args.log else (check_local(benchmark.parent/"ReShade.log") if benchmark else discover_log(shader))
     if not args.yes and args.log is None:
         chosen=input("ReShade log path (Enter = "+(str(log) if log else "no log") + "): ").strip().strip('"')
         if chosen:log=check_local(Path(chosen).expanduser().absolute())
@@ -978,7 +1213,7 @@ def main():
     if not args.yes and input("Type START to authorize this temporary session: ").strip().casefold()!="start":
         return
     box=Mailbox(repo,token)
-    session=Session(box,shader,pid,minutes,log,args.recover_original)
+    session=Session(box,shader,pid,minutes,log,args.recover_original,benchmark)
     # Cooperative shutdown also works in a CMD batch: no asynchronous Python
     # exception can interrupt an atomic file transaction or the rollback.
     signals=[signal.SIGINT]
