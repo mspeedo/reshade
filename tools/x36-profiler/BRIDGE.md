@@ -169,7 +169,7 @@ bridge does not modify ReShade profiles or global preprocessor settings.
    Optional settings uses the existing allowlist and is applied to baseline
    before its scalar user uniforms are snapshotted. Unspecified settings are
    preserved. rounds must be 3,5,7,9; seconds 1–30, warmup_ms 0–10000.
-   Defaults are five windows of five seconds with 3000 ms warm-up.
+   Defaults are five windows of five seconds with 2000 ms warm-up.
    Ensure enough session time remains for preparation and capture.
 4. The bridge creates only the reserved EOTF_Boost_X36_BridgeCandidate.fx
    file beside the canonical effect. ReShade shares same-named texture resources,
@@ -220,7 +220,7 @@ Effective preprocessor definitions are checked both before and after the
 initial discovery reload; files are hash-checked again after the last window.
 
 
-## Benchmark mode (bridge protocol 3)
+## Benchmark mode (bridge protocol 4)
 
 Install the current BenchmarkHost12.exe from the QD-OLED-APL-FIXER
 `tools/shader-benchmark` branch, with the X36 profiler add-on and appropriate
@@ -246,9 +246,9 @@ monotonically increasing job IDs for ALL jobs. Wait for ready and inspect the
 result.json of each operation before issuing another. Examples (replace SESSION):
 
     {"session":"SESSION","id":1,"op":"benchmark_status"}
-    {"session":"SESSION","id":2,"op":"benchmark_start","config":{"mode":"pq","width":3440,"height":1440,"fps":120,"dlss":"quality","framegen":2,"camera":"static"}}
-    {"session":"SESSION","id":3,"op":"benchmark_reset"}
-    {"session":"SESSION","id":4,"op":"compare","shader_commit":"FULL_SHA","rounds":5,"seconds":5,"warmup_ms":3000}
+    {"session":"SESSION","id":2,"op":"compare","shader_commit":"FULL_SHA","rounds":5,"seconds":5,"config":{"mode":"pq","width":3440,"height":1440,"fps":120,"dlss":"quality","framegen":2,"camera":"static"}}
+    {"session":"SESSION","id":3,"op":"compare","shader_commit":"OTHER_FULL_SHA","rounds":5,"seconds":5}
+    {"session":"SESSION","id":4,"op":"test","shader_commit":"THIRD_FULL_SHA","seconds":5}
     {"session":"SESSION","id":5,"op":"benchmark_restart","config":{"dlss":"off","framegen":1,"fps":120}}
     {"session":"SESSION","id":6,"op":"benchmark_set","config":{"paused":true,"camera":"static","lighting":"daylight","artifact_stress":true}}
     {"session":"SESSION","id":7,"op":"benchmark_close"}
@@ -321,16 +321,34 @@ Scene-reset comparisons use the existing benchmark reset control and standard
 profiler command. The experimental host phase interface is no longer used.
 Direct fullscreen startup requires the updated benchmark host and bridge.
 
-Benchmark-owned test/compare jobs automatically launch a stopped benchmark
-using the retained launch configuration, then close the owned process after
-the full measurement job (not between A/B windows), before uploading timing
-files. The original source is restored after exit, including reload-based test
-jobs. Error paths attempt the same cleanup; the bridge stays ready for the
-next measurement. The test report retains the measured shader hash, while
-session status reflects the restored baseline. Explicit benchmark_start and
-benchmark_restart keep the process open for inspection/control until a
-measurement job, benchmark_close or session shutdown. Game mode never
-auto-launches or auto-closes a game.
+There is one benchmark lifecycle: a successful test or compare automatically
+starts the owned process if stopped, then keeps it running for subsequent jobs.
+The agent must issue benchmark_close when measurements are complete (or finish
+to close the entire bridge). Session expiry and local shutdown also close it.
+A failed measurement closes the owned process and attempts verified restoration
+before another job. Compare jobs restore A and remove the reserved candidate
+source before uploading, but do not close the process. Subsequent comparisons
+stage the next candidate and perform one discovery reload before priming; no
+reload between timed windows. Standalone test jobs use the canonical shader
+path and no pair preparation or baseline timing. If a standalone revision is
+requested while stopped, stage it before launch; otherwise reload the changed
+source in place. The measured candidate remains active after a successful test.
+Omit shader_commit to measure the current canonical source. The first standalone
+replacement saves the current comparison baseline; the next compare restores
+that baseline before preparing B (this may require an extra targeted reload).
+A successful explicit reload with shader_commit establishes a new comparison
+baseline. Explicit restore, benchmark_close, benchmark_restart and session
+shutdown restore the session original source as applicable. Never assume that
+an installed baseline equals main. Scoped per-job settings are restored after
+each benchmark test/compare, so temporary overrides do not leak to later jobs.
+Game mode never auto-launches or auto-closes a game; its legacy semantics remain.
+Reports include benchmark_pid, benchmark_reused and benchmark_closed; status
+advertises benchmark_persistent=true, benchmark_auto_close=false, and current
+benchmark_running/benchmark_pid. Use matching bridge EXE and profiler add-on
+with job_settings_v1. The first test/compare can supply optional config to set
+launch settings without a preliminary benchmark_start; later jobs inherit that
+configuration. A different startup config on a running process is rejected;
+use explicit benchmark_restart for a deliberate workload change.
 
 Pair preparation v2: the profiler validates each gate separately (effect-local
 preprocessor definitions, baseline/candidate scalar schema, readback and
@@ -409,7 +427,6 @@ fallback on a matching add-on. Older add-ons use the existing pair_load path.
 If the benchmark is already running (or in game mode), the existing discovery
 reload is still required. Initial GPU creation of a disabled candidate can still
 cause a brief startup/priming interruption; no reload between measurement windows.
-Reports record candidate_staged_before_launch and pair_reload_skipped. The outer
-measurement cleanup removes the owned candidate on success, failed launch, or
-cancellation. Local scene-reset polling is also 50 ms; warmup/capture add-on disk
+Reports record candidate_staged_before_launch and pair_reload_skipped. The comparison cleanup removes the owned candidate on success; failed launch or
+cancellation closes the owned process and restores the original source. Local scene-reset polling is also 50 ms; warmup/capture add-on disk
 polling remains 250 ms and per-present state transitions are unchanged.

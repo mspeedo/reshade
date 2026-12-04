@@ -66,6 +66,7 @@ struct LocalControl {
     bool pairReset=false;
     Clock::time_point poll{},deadline{},warmup{};
     std::array<double,SettingCount> original{};
+    std::map<size_t,double> jobOriginal;
     bool pair=false,pairInvalid=false,pairPreparing=false;
     char variant='A';
     PairUniforms pairSettings;
@@ -347,8 +348,20 @@ static void writeSetting(effect_runtime* rt,effect_uniform_variable h,size_t i,d
     else if(settings[i].kind=='i'){int32_t x=int32_t(v);rt->set_uniform_value_int(h,&x,1);}
     else {float x=float(v);rt->set_uniform_value_float(h,&x,1);}
 }
-static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
+static bool restoreJobSettings(effect_runtime* rt,LocalControl& c) {
     bool ok=true;
+    for(const auto& item:c.jobOriginal){
+        auto h=controlHandle(rt,item.first);
+        if(!h.handle){ok=false;continue;}
+        writeSetting(rt,h,item.first,item.second);
+        const double actual=settingValue(rt,h,settings[item.first].kind);
+        if(!std::isfinite(actual)||std::abs(actual-item.second)>1e-5)ok=false;
+    }
+    if(ok)c.jobOriginal.clear();
+    return ok;
+}
+static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
+    bool ok=restoreJobSettings(rt,c);
     for(size_t i=0;i<SettingCount;++i) {
         if(!controllable(i)||!std::isfinite(c.original[i]))continue;
         auto h=controlHandle(rt,i);
@@ -523,6 +536,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(!localOwner.compare_exchange_strong(expected,rt))return;
         c.session=sid;c.dir=root/sid;c.last=0;c.originalSeconds=s.seconds;
         c.original.fill(std::numeric_limits<double>::quiet_NaN());
+        c.jobOriginal.clear();
         for(size_t i=0;i<SettingCount;++i)if(controllable(i))
             c.original[i]=settingValue(rt,controlHandle(rt,i),settings[i].kind);
         if(!reply(c.dir/L"ready.txt","ready\n")){releaseControl(rt,s);return;}
@@ -796,7 +810,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
@@ -810,7 +824,13 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     if(op=="restore") {
         const bool ok=restoreSettings(rt,c);respond(c,ok,ok?"Original settings restored":"Original settings not fully restored");return;
     }
-    if(op=="set") {
+    if(op=="restore_job"){
+        const bool ok=restoreJobSettings(rt,c);
+        respond(c,ok,ok?"Job settings restored":"Job settings not fully restored");return;
+    }
+    if(op=="set"||op=="set_job") {
+        const bool scoped=op=="set_job";
+        if(scoped&&!c.jobOriginal.empty()){respond(c,false,"Job settings already active");return;}
         std::string name;double value=0;
         std::map<size_t,std::pair<effect_uniform_variable,double>> changes;
         while(in>>name) {
@@ -822,6 +842,15 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             changes[i]={h,value};
         }
         if(changes.empty()){respond(c,false,"No settings");return;}
+        if(scoped){
+            std::map<size_t,double> originals;
+            for(const auto& item:changes){
+                const double previous=settingValue(rt,item.second.first,settings[item.first].kind);
+                if(!std::isfinite(previous)){respond(c,false,"Setting readback mismatch");return;}
+                originals.emplace(item.first,previous);
+            }
+            c.jobOriginal=std::move(originals);
+        }
         for(const auto& item:changes)writeSetting(rt,item.second.first,item.first,item.second.second);
         for(const auto& item:changes) {
             const double actual=settingValue(rt,item.second.first,settings[item.first].kind);

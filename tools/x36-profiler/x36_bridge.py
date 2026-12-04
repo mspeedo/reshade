@@ -162,7 +162,7 @@ def validate_job(obj, session, last):
         return obj
     if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "compare"):
         raise BridgeError("Unsupported operation")
-    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds"}:
+    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config"}:
         raise BridgeError("Unknown job fields")
     if op == "reload":
         if set(obj)-{"session","id","op","shader_commit"}:
@@ -183,6 +183,7 @@ def validate_job(obj, session, last):
         if set(obj) != {"session", "id", "op"}:
             raise BridgeError("Unexpected job fields")
         return obj
+    if "config" in obj:validate_benchmark_config(obj["config"])
     commit = obj.get("shader_commit")
     if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
         raise BridgeError("Shader commit must be a full lowercase Git SHA")
@@ -571,6 +572,7 @@ class Session:
         self.benchmark=benchmark
         self.child=None
         self.benchmark_config=dict(BENCH_DEFAULTS)
+        self.standalone_base=None # comparison baseline saved before standalone revisions
         self.last_diagnostics=None
         self.root=check_local(Path(os.environ["LOCALAPPDATA"])/"X36Bridge")
         self.root.mkdir(parents=True,exist_ok=True)
@@ -656,20 +658,21 @@ class Session:
             self.stop_event.wait(.05)
         raise BridgeError("Scene reset was not consumed by render loop")
 
-    def benchmark_execute(self,job):
+    def benchmark_execute(self,job,staged=False):
         if self.benchmark is None:
             raise BridgeError("Benchmark mode was not authorized locally")
         op=job["op"]
         config=job.get("config",{})
         if op=="benchmark_close":
-            self.benchmark_stop()
+            self.close_benchmark_and_restore()
         elif op in ("benchmark_start","benchmark_restart"):
             validate_benchmark_config(config)
             if op=="benchmark_start" and self.benchmark_running():
                 raise BridgeError("Benchmark already running; use benchmark_restart")
             desired=self.benchmark_config|config
             argv=benchmark_argv(desired)
-            self.benchmark_stop()
+            if staged:self.benchmark_stop()
+            else:self.close_benchmark_and_restore()
             self.benchmark_clear_ipc()
             self.check_stop()
             # No shell, no remote paths, and no mailbox credentials in child env.
@@ -861,15 +864,18 @@ class Session:
     def publish(self,state,jid,**extra):
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"shader_sha256":self.current_hash,
-                         "bridge_protocol":3,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":4,"comparison_mode":"precompiled_pair_v1",
                          "benchmark_control":self.benchmark is not None,
                          "benchmark_phase_sync":False,
                          "benchmark_scene_reset":self.benchmark is not None,
-                         "benchmark_auto_close":self.benchmark is not None,
+                         "benchmark_auto_close":False,
+                         "benchmark_persistent":self.benchmark is not None,
+                         "benchmark_running":self.benchmark_running(),
+                         "benchmark_pid":self.child.pid if self.benchmark_running() else None,
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated",Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -949,11 +955,9 @@ class Session:
             self.stop_event.wait(.25)
         raise BridgeError("X36 technique did not become active and render; inspect preset and compiler diagnostics")
 
-    def finish_benchmark_measurement(self):
-        # Close only the child this session owns. Restore settings via local
-        # shutdown while possible, then restore the canonical source after
-        # exit (no redundant reload of a shader in a process about to close).
-        # Idempotent: the outer measurement guard also invokes this on errors.
+    def close_benchmark_and_restore(self):
+        # Explicit close/restart, or a failed measurement. Successful jobs
+        # keep the owned benchmark alive. Restore canonical bytes after exit.
         if self.benchmark is None:return
         try:
             self.benchmark_stop(cleanup=self.stop_event.is_set() or time.monotonic()>=self.end)
@@ -961,6 +965,27 @@ class Session:
             if not self.benchmark_running():
                 self.restore(cleanup=True)
                 self.remove_candidate()
+                self.standalone_base=None
+
+    def prepare_standalone(self,job,running):
+        commit=job.get("shader_commit")
+        if not commit:return False
+        data=fetch_shader(commit)
+        self.check_stop()
+        current=bounded_read(self.shader,MAX_SHADER)
+        if sha(current)!=self.current_hash:raise BridgeError("Shader changed outside bridge")
+        if data==current:return False
+        if self.standalone_base is None:self.standalone_base=current
+        self.replace(data)
+        if running:self.local("reload")
+        return running
+
+    def restore_comparison_base(self,running):
+        if self.standalone_base is None:return
+        if self.current_hash!=sha(self.standalone_base):
+            self.replace(self.standalone_base)
+            if running:self.local("reload")
+        self.standalone_base=None
 
     def stage_pair(self,job):
         self.remove_candidate()
@@ -983,6 +1008,8 @@ class Session:
         if "precompiled_pair_v1" not in capabilities:
             raise BridgeError("Install the updated comparison-aware profiler add-on")
         combined_window="pair_window_v1" in capabilities
+        if self.benchmark is not None and "job_settings_v1" not in capabilities:
+            raise BridgeError("Install matching persistent bridge profiler add-on")
         scene_hwnd=None
         scene_workload=None
         if self.benchmark is not None:
@@ -1012,7 +1039,8 @@ class Session:
         rounds=job.get("rounds",5)
         try:
             if settings:
-                self.local("set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
+                command="set_job" if scene_hwnd else "set"
+                self.local(command+" "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
             self.local("pair_load_preloaded" if preloaded else "pair_load",timeout=125)
             for i in range(rounds):
                 self.check_stop()
@@ -1064,10 +1092,9 @@ class Session:
             # Even a failed/aborted comparison must return to the original technique.
             # Cleanup does not require the remote mailbox or wait for uploads.
             self.local("pair_end",timeout=15,cleanup=True)
+            if scene_hwnd and settings:self.local("restore_job",timeout=10,cleanup=True)
             self.remove_candidate()
-        # Release the GPU/display before network uploads. Only benchmark
-        # sessions auto-close; ordinary game comparisons remain unchanged.
-        self.finish_benchmark_measurement()
+        # Keep the owned benchmark alive; A is active before network uploads.
         # Upload only after all windows: no GitHub round trips between A/B captures.
         base="results/"+self.session+"/"+str(job["id"])+"/"
         for i,(report,(compact,raw)) in enumerate(zip(windows,pending),1):
@@ -1086,32 +1113,49 @@ class Session:
                 "candidate_staged_before_launch":staged_before_launch,"pair_reload_skipped":preloaded}
         if scene_hwnd:
             report["scene_workload"]=scene_workload
-            report["benchmark_closed"]=True
+            report.update({"benchmark_closed":False,"benchmark_pid":self.child.pid,
+                           "benchmark_reused":not staged_before_launch})
         self.box.put(base+"summary.json",json_bytes(report))
         return report
     def execute(self,job):
         self.check_stop()
-        # A stopped benchmark is a normal idle state after a measurement.
-        # Subsequent measurements reuse its last locally authorized config.
+        if "config" in job and job["op"] in ("test","compare") and self.benchmark is None:
+            raise BridgeError("Benchmark config requires locally authorized benchmark mode")
         if self.benchmark is not None and job["op"] in ("test","compare"):
+            running=self.benchmark_running()
+            config=job.get("config",{})
+            validate_benchmark_config(config)
+            benchmark_argv(self.benchmark_config|config)
+            if running and any(self.benchmark_config.get(k)!=v for k,v in config.items()):
+                raise BridgeError("Benchmark launch config changed; use benchmark_restart explicitly")
             try:
+                # Recover an unexpectedly exited owned process before staging.
+                if not running and self.child is not None:
+                    self.close_benchmark_and_restore()
                 prepared=None
-                if not self.benchmark_running():
-                    if job["op"]=="compare":
-                        # Stage before the initial discovery; outer finally owns rollback.
-                        prepared=self.stage_pair(job)
-                    state=self.benchmark_execute({"op":"benchmark_start","config":{}})
+                reload_performed=False
+                if job["op"]=="compare":
+                    self.restore_comparison_base(running)
+                    if not running:prepared=self.stage_pair(job)
+                else:
+                    reload_performed=self.prepare_standalone(job,running)
+                if not running:
+                    state=self.benchmark_execute({"op":"benchmark_start","config":config},staged=True)
                     if not state["benchmark"]["addon_connected"]:
                         raise BridgeError("Benchmark profiler did not connect")
                 self.wait_baseline_ready()
-                result=self.compare(job,prepared) if prepared is not None else self.execute_job(job)
-                result["benchmark_closed"]=not self.benchmark_running()
-                return result
-            finally:
-                self.finish_benchmark_measurement()
+                self.recovery_reload=False
+                if job["op"]=="compare":
+                    return self.compare(job,prepared)
+                return self.execute_job(job,benchmark_test=(not running,reload_performed))
+            except BaseException:
+                # Fail closed: never leave a partially prepared candidate or
+                # pending profiler operation running after a failed job.
+                self.close_benchmark_and_restore()
+                raise
         return self.execute_job(job)
 
-    def execute_job(self,job):
+    def execute_job(self,job,benchmark_test=None):
         self.check_stop()
         op=job["op"]
         if op in BENCH_OPS:return self.benchmark_execute(job)
@@ -1137,16 +1181,18 @@ class Session:
             try:
                 status=self.local("reload")
                 self.recovery_reload=False
+                if commit and self.benchmark is not None:self.standalone_base=None
                 return {"status":"ok","reload":status,"shader_commit":commit,**self.diagnostics()}
             except BridgeError as e:
                 return {"status":"error","message":str(e),"shader_commit":commit,**self.diagnostics()}
         if op=="restore":
             self.restore()
+            self.standalone_base=None
             return {"status":"ok","restored":True}
         if op=="finish":
             return {"status":"ok","finish":True}
         commit=job.get("shader_commit")
-        if commit:
+        if commit and benchmark_test is None:
             data=fetch_shader(commit)
             self.check_stop()
             if sha(data)!=self.current_hash:
@@ -1158,14 +1204,25 @@ class Session:
                     raise BridgeError("Candidate failed reload; original restored")
         settings=job.get("settings",{})
         self.check_stop()
+        if benchmark_test is not None:
+            caps=self.local("status",timeout=10).split()
+            if "job_settings_v1" not in caps:
+                raise BridgeError("Install matching persistent bridge profiler add-on")
         if settings:
-            command="set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
+            command=("set_job " if benchmark_test is not None else "set ")+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
             self.local(command,timeout=10)
         seconds=job.get("seconds",10);warm=job.get("warmup_ms",2000)
-        if self.benchmark is not None:
-            self.wait_baseline_ready()
+        if benchmark_test is not None:
             hwnd=benchmark_window(self.child.pid)
             if not hwnd:raise BridgeError("Benchmark main window not ready")
+            def workload():
+                current=benchmark_read_state(hwnd)
+                if current.get("reset_pending") or not current.get("rendered_frame",True):
+                    raise BridgeError("Benchmark scene not ready")
+                if any(current.get(k) for k in ("hdr_stats","gpu_profile","inspection_zoom")):
+                    raise BridgeError("Disable H/G diagnostics and reset zoom before tests")
+                return {k:v for k,v in current.items() if k not in ("reset_pending","rendered_frame","fg_active")}
+            scene_workload=workload()
             self.reset_benchmark_scene(hwnd)
             print(f"Scene reset confirmed: test; warmup {warm} ms",flush=True)
         folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
@@ -1176,9 +1233,23 @@ class Session:
         # Write summary first, so it remains accessible even if optional raw transfer fails.
         report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
                        "requested_settings":settings,"seconds":seconds,"warmup_ms":warm})
-        self.finish_benchmark_measurement()
-        if self.benchmark is not None:
-            report.update({"benchmark_closed":True,"restored_baseline":True,"scene_reset":True})
+        if benchmark_test is not None:
+            if workload()!=scene_workload:raise BridgeError("Benchmark workload changed during test")
+            if ("Effect: "+SHADER) not in raw["session.txt"].decode("utf-8-sig").splitlines():
+                raise BridgeError("Captured the wrong effect")
+            if report["valid_without_overlay"]!=report["submitted"] or report["first_settings"]!=report["last_settings"]:
+                raise BridgeError("Test contains invalid samples or changed settings")
+            if sha(bounded_read(self.shader,MAX_SHADER))!=self.current_hash:
+                raise BridgeError("Shader source changed during test")
+            if settings:self.local("restore_job",timeout=10)
+            cold,reloaded=benchmark_test
+            report.update({"benchmark_closed":False,"benchmark_pid":self.child.pid,
+                           "benchmark_reused":not cold,"candidate_staged_before_launch":bool(cold and commit),
+                           "shader_reload_performed":reloaded,"scene_reset":True,
+                           "scene_workload":scene_workload,
+                           "restored_baseline":self.standalone_base is None,
+                           "measurement_mode":"standalone"})
+
         self.box.put(base+"summary.json",json_bytes(report))
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
         if job.get("raw",False):
@@ -1362,29 +1433,56 @@ def self_test():
         try:validate_job(b|bad,sid,1)
         except BridgeError:pass
         else:raise AssertionError("Unsafe benchmark request accepted")
-    # Verify automatic launch ordering and cleanup without starting a process.
+    # Persistent launch ordering, reuse, standalone dispatch and failure cleanup.
     from types import SimpleNamespace
     events=[]
     prepared=(b"A",b"B",b"isolated",["TexA"])
-    job={"op":"compare"}
-    fake=SimpleNamespace(benchmark=object(),check_stop=lambda:None,
-        benchmark_running=lambda:False,
+    running=False
+    def launch(j,staged=False):
+        nonlocal running
+        assert staged
+        events.append("launch")
+        running=True
+        return {"benchmark":{"addon_connected":True}}
+    def cleanup():
+        nonlocal running
+        events.append("cleanup")
+        running=False
+    fake=SimpleNamespace(benchmark=object(),child=None,benchmark_config=dict(BENCH_DEFAULTS),
+        recovery_reload=False,check_stop=lambda:None,benchmark_running=lambda:running,
+        restore_comparison_base=lambda r:events.append(("base",r)),
         stage_pair=lambda j:(events.append("stage"),prepared)[1],
-        benchmark_execute=lambda j:(events.append("launch"),{"benchmark":{"addon_connected":True}})[1],
-        wait_baseline_ready=lambda:events.append("ready"),
+        benchmark_execute=launch,wait_baseline_ready=lambda:events.append("ready"),
         compare=lambda j,p:(events.append("compare"),{"prepared":p})[1],
-        finish_benchmark_measurement=lambda:events.append("cleanup"))
-    assert Session.execute(fake,job)["prepared"]==prepared
-    assert events==["stage","launch","ready","compare","cleanup"]
+        prepare_standalone=lambda j,r:(events.append(("test_stage",r)),r)[1],
+        execute_job=lambda j,benchmark_test:{"test":benchmark_test},
+        close_benchmark_and_restore=cleanup)
+    assert Session.execute(fake,{"op":"compare"})["prepared"]==prepared
+    assert events==[("base",False),"stage","launch","ready","compare"]
     events.clear()
-    def fail_launch(j):
+    assert Session.execute(fake,{"op":"compare"})["prepared"] is None
+    assert events==[("base",True),"ready","compare"]
+    events.clear()
+    assert Session.execute(fake,{"op":"test"})["test"]==(False,True)
+    assert events==[("test_stage",True),"ready"]
+    events.clear()
+    running=False
+    assert Session.execute(fake,{"op":"test"})["test"]==(True,False)
+    assert events==[("test_stage",False),"launch","ready"]
+    events.clear()
+    running=False
+    def fail_launch(j,staged=False):
         events.append("launch")
         raise BridgeError("test launch failure")
     fake.benchmark_execute=fail_launch
-    try:Session.execute(fake,job)
+    try:Session.execute(fake,{"op":"compare"})
     except BridgeError:pass
     else:raise AssertionError("Launch failure swallowed")
-    assert events==["stage","launch","cleanup"]
+    assert events==[("base",False),"stage","launch","cleanup"]
+    assert validate_job(pair|{"config":{"dlss":"quality","framegen":2}},sid,1)
+    try:validate_job(pair|{"config":{"path":"C:/"}},sid,1)
+    except BridgeError:pass
+    else:raise AssertionError("Unsafe measurement config accepted")
     print("Bridge self-test passed")
 
 def parse_processes(text, name):
