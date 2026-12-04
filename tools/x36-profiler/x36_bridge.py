@@ -155,7 +155,7 @@ def validate_job(obj, session, last):
     if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "batch", "compiler_stats"):
         raise BridgeError("Unsupported operation")
     if op == "batch":
-        allowed = {"session","id","op","baseline","candidates","settings","seconds","warmup_ms","raw","repeat_promising","target_metric"}
+        allowed = {"session","id","op","baseline","candidates","settings","seconds","warmup_ms","raw","repeat_promising","target_metric","timings"}
         if set(obj)-allowed:
             raise BridgeError("Unknown batch fields")
         baseline=obj.get("baseline")
@@ -168,8 +168,8 @@ def validate_job(obj, session, last):
             raise BridgeError("Invalid batch candidate commit")
         if baseline in candidates or len(set(candidates))!=len(candidates):
             raise BridgeError("Batch commits must be distinct")
-        if type(obj.get("repeat_promising",True)) is not bool:
-            raise BridgeError("Invalid repeat flag")
+        if type(obj.get("repeat_promising",True)) is not bool or type(obj.get("timings",False)) is not bool:
+            raise BridgeError("Invalid repeat or timings flag")
         target=obj.get("target_metric","technique_ms")
         if not isinstance(target,str) or not re.fullmatch(r"technique_ms|pass:[A-Za-z0-9_]{1,64}",target):
             raise BridgeError("Invalid target metric")
@@ -369,6 +369,8 @@ def profile_report(folder, root):
     signature={k:valid[0].get(k,"") for k in context_keys} if valid else {}
     stable=bool(valid) and all(all(r.get(k,"")==v for k,v in signature.items()) for r in valid)
     data=benchmark.capture_metrics(valid,by_frame,names)
+    api=re.search(r"^API: (DX11|DX12|other)\r?$",files["session.txt"].decode("utf-8-sig",errors="replace"),re.M)
+    signature["api"]=api.group(1) if api else "unknown"
     report["capture_context"]=signature
     report["capture_context_stable"]=stable
     report["robust_metrics_ms"]=benchmark.metric_stats(data)
@@ -637,7 +639,7 @@ class Session:
             return self.execute_batch(job)
         report,_=self.capture_test(job,"results/"+self.session+"/"+str(job["id"])+"/")
         return report
-    def capture_test(self,job,base,reset_settings=False):
+    def capture_test(self,job,base,reset_settings=False,upload_timings=True):
         self.check_stop()
         if self.recovery_reload:
             self.local("reload")
@@ -663,14 +665,14 @@ class Session:
         seconds=job.get("seconds",10);warm=job.get("warmup_ms",1000)
         folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
         report,compact,raw,analysis=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
-        if report["valid_without_overlay"]==0:
+        if report["valid_without_overlay"]==0 or not report["robust_metrics_ms"].get("technique_ms"):
             raise BridgeError("No valid gameplay timing samples")
         # Write summary first, so it remains accessible even if optional raw transfer fails.
         report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
                        "requested_settings":settings,"seconds":seconds,"warmup_ms":warm,
                        "compiled_shader_stats":compiled})
         self.box.put(base+"summary.json",json_bytes(report))
-        report["timing_files"]=self.box.upload(base+"timings.csv",compact)
+        report["timing_files"]=self.box.upload(base+"timings.csv",compact) if upload_timings else []
         if job.get("raw",False):
             report["raw_files"]={n:self.box.upload(base+n,data) for n,data in raw.items()}
         return report,analysis
@@ -695,12 +697,12 @@ class Session:
             print("Batch capture",index,label,commit[:12],flush=True)
             test={"shader_commit":commit,"settings":settings,"seconds":seconds,"warmup_ms":warm,
                   "raw":job.get("raw",False)}
-            report,analysis=self.capture_test(test,base,reset_settings=True)
+            report,analysis=self.capture_test(test,base,reset_settings=True,upload_timings=job.get("timings",False))
             step={"index":index,"label":label,"shader_commit":commit,"shader_sha256":report["shader_sha256"],
                   "summary":PREFIX+"/"+base+"summary.json","timing_files":report["timing_files"],
                   "valid_without_overlay":report["valid_without_overlay"],
                   "total_median_ms":report["metrics_ms"]["technique_ms"]["median"],
-                  "target_median_ms":report["robust_metrics_ms"].get(target,{}).get("median")}
+                  "target_median_ms":(report["robust_metrics_ms"].get(target) or {}).get("median")}
             if "compiled_shader_stats" in report:step["compiler_stats_available"]=report["compiled_shader_stats"]["available"]
             if "raw_files" in report:step["raw_files"]=report["raw_files"]
             steps.append(step)
@@ -870,6 +872,7 @@ def self_test():
         try:validate_job(batch|bad,sid,1)
         except BridgeError:pass
         else:raise AssertionError("Unsafe batch accepted")
+    batch_self_test()
     assert summarize([1,2,3])["median"]==2
     sample="12:00:00:001 [ 1234] | INFO  | unrelated\n12:00:00:002 [ 1234] | ERROR | Failed to compile 'X.fx':\nX.fx(10, 4): error X3000\n12:00:00:003 [ 1234] | WARN  | Successfully compiled 'Y.fx' with warnings:\nwarning X4000\n12:00:00:004 [ 1234] | INFO  | unrelated secret"
     diag=compiler_diagnostics(sample)
@@ -882,6 +885,55 @@ def self_test():
     assert parse_processes(sample,"OtherGame.exe")==[99]
     assert parse_processes("INFO: No tasks are running","Game.exe")==[]
     print("Bridge self-test passed")
+
+def batch_self_test():
+    from types import SimpleNamespace
+    A="a"*40;B="b"*40;C="c"*40
+    class Mock:
+        def __init__(self,fail=None,rollback_fail=False):
+            self.session="d"*32
+            self.end=time.monotonic()+3600
+            self.stop_event=threading.Event()
+            self.calls=[]
+            self.writes={}
+            self.box=SimpleNamespace(put=lambda p,d:self.writes.update({p:json.loads(d)}))
+            self.fail=fail
+            self.rollback_fail=rollback_fail
+            self.restored=False
+        def check_stop(self):
+            if self.stop_event.is_set():raise StopRequested()
+        def restore(self):
+            if self.rollback_fail:raise BridgeError("simulated rollback error")
+            self.restored=True
+        def capture_test(self,job,base,reset_settings=False,upload_timings=True):
+            assert reset_settings and not upload_timings
+            commit=job["shader_commit"]
+            self.calls.append(commit)
+            if commit==self.fail:raise BridgeError("simulated capture error")
+            t={A:.24,B:.23,C:.25}[commit]
+            rows=[{"technique_ms":t,"pass:Main_Boost":t/2} for _ in range(150)]
+            analysis={"data":rows,"signature":{"mode":"test"},"stable":True}
+            return {"shader_sha256":sha(commit.encode()),"timing_files":[],"valid_without_overlay":150,
+                    "metrics_ms":{"technique_ms":{"median":t}},"robust_metrics_ms":benchmark.metric_stats(rows)},analysis
+    job={"id":1,"baseline":A,"candidates":[B,C],"settings":{}}
+    mock=Mock()
+    result=Session.execute_batch(mock,job)
+    assert mock.calls==[A,B,A,B,A,C,A]
+    assert result["status"]=="ok" and result["restored"] and mock.restored
+    assert [r["decision"] for r in result["comparisons"]]==["repeatable_gain","regression"]
+    assert result["completed_captures"]==7
+    mock=Mock(fail=B)
+    result=Session.execute_batch(mock,job)
+    assert result["status"]=="error" and result["restored"] and mock.restored
+    assert mock.calls==[A,B]
+    mock=Mock(rollback_fail=True)
+    try:Session.execute_batch(mock,job)
+    except StopRequested:assert mock.stop_event.is_set()
+    else:raise AssertionError("Batch rollback failure did not stop session")
+    mock=Mock();mock.end=time.monotonic()+1
+    try:Session.execute_batch(mock,job)
+    except BridgeError:assert not mock.calls
+    else:raise AssertionError("Batch accepted insufficient session budget")
 
 def parse_processes(text, name):
     """Match exact executable image names, not substrings or localized status text."""

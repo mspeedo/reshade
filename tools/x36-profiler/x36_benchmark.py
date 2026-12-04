@@ -53,6 +53,29 @@ def metric_stats(data, cutoff=None):
     keys = sorted({k for r in data for k in r})
     return {k:describe([r[k] for r in data if r.get(k) is not None]) for k in keys}
 
+def spike_contributors(data, controls, cutoff):
+    """Dominant excess timestamp component, not a FrameGen identity claim."""
+    medians={k:v["median"] for k,v in controls.items() if v and (k.startswith("pass:") or k=="outside_pass_ms")}
+    counts={}
+    for row in data:
+        if row["technique_ms"]<=cutoff:continue
+        excess={k:row[k]-v for k,v in medians.items() if row.get(k) is not None}
+        dominant=max(excess,key=excess.get) if excess else "unattributed"
+        if not excess or excess[dominant]<=0:dominant="unattributed"
+        counts[dominant]=counts.get(dominant,0)+1
+    return counts
+
+def block_medians(data,key):
+    # Contiguous blocks expose within-capture variation without treating
+    # thousands of correlated GPU frames as independent experiments.
+    n=len(data)
+    if n<MIN_SAMPLES:return None
+    blocks=[]
+    for i in range(8):
+        v=[r[key] for r in data[n*i//8:n*(i+1)//8] if r.get(key) is not None]
+        if v:blocks.append(statistics.median(v))
+    return describe(blocks)
+
 def compare(a, b, c, target="technique_ms"):
     """A/B/A comparison with a common baseline-derived spike cutoff."""
     raw = [metric_stats(x["data"]) for x in (a,b,c)]
@@ -80,7 +103,9 @@ def compare(a, b, c, target="technique_ms"):
                   total_gain_ms=total_base-tb, total_gain_pct=(total_base-tb)/total_base*100,
                   spike_cutoff_ms=cutoff,
                   filtered=[metric_stats(x["data"],cutoff) for x in (a,b,c)],
-                  spike_counts=[sum(r["technique_ms"]>cutoff for r in x["data"]) for x in (a,b,c)])
+                  spike_counts=[sum(r["technique_ms"]>cutoff for r in x["data"]) for x in (a,b,c)],
+                  spike_contributors=[spike_contributors(x["data"],metric_stats(a["data"]+c["data"]),cutoff) for x in (a,b,c)],
+                  target_block_medians=[block_medians(x["data"],target) for x in (a,b,c)])
     signatures = [x["signature"] for x in (a,b,c)]
     if not all(x["stable"] for x in (a,b,c)) or signatures[0]!=signatures[1] or signatures[1]!=signatures[2]:
         result["reason"]="settings_or_capture_context_changed"

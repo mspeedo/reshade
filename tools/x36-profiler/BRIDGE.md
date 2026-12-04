@@ -155,6 +155,7 @@ Example job (replace placeholders with exact 40-character lowercase commit SHAs)
   "warmup_ms": 2000,
   "target_metric": "pass:Main_Boost",
   "repeat_promising": true,
+  "timings": false,
   "raw": false
 }
 ```
@@ -168,7 +169,10 @@ beyond the local deadline. Q or Ctrl+C still cancels and restores. No candidate
 is installed permanently by a batch. A failed restoration closes the session
 and retains the backup for recovery.
 
-Each capture writes steps/NN/summary.json and its compact timing CSV.
+Each capture writes steps/NN/summary.json. To reduce mailbox commits, batches omit
+compact per-frame timing uploads by default; set "timings": true to upload them.
+The original profiler CSVs remain local. Single-test jobs retain their existing
+compact CSV upload behavior; raw=true independently uploads full profiler CSVs.
 progress.json records completed captures; comparisons.json lists paired
 decisions with links to detailed comparison files. The final result.json
 contains compact step summaries, repeatability decisions and restoration status.
@@ -178,7 +182,9 @@ before submitting another job.
 Statistics: raw median and 10% trimmed mean, MAD, p95/p99, sample count,
 baseline drift and target/total gains. The baseline-derived spike cutoff is
 median + max(0.060 ms, 8*MAD), used unchanged on all three runs. This describes
-timing outliers, not proof of generated-frame identity. Acceptance is based on
+timing outliers, not proof of generated-frame identity. Dominant excess pass/gap
+counts and contiguous block-median spread help distinguish scheduling spikes
+from consistent regressions. Acceptance is based on
 unfiltered medians: at least 120 valid samples per metric, stable captured
 settings/dimensions/frequency, <=1% total baseline drift, target drift no more
 than max(0.001 ms, 1%), candidate beating both target controls by >=0.001 ms,

@@ -288,7 +288,9 @@ static bool compilerCallback(effect_runtime* rt,const char* pass,const char* sta
         auto reflect=lib?reinterpret_cast<ReflectFn>(GetProcAddress(lib,"D3DReflect")):nullptr;
         ID3D11ShaderReflection* reflection=nullptr;
         D3D11_SHADER_DESC desc={};
-        const bool ok=reflect&&code&&codeSize&&SUCCEEDED(reflect(code,codeSize,__uuidof(ID3D11ShaderReflection),reinterpret_cast<void**>(&reflection)))
+        // IID_ID3D11ShaderReflection for D3DCompiler 47; avoid an extra dxguid import.
+        const GUID reflectionIID={0x8d536ca1,0x0cca,0x4956,{0xa8,0x37,0x78,0x69,0x63,0x75,0x55,0x84}};
+        const bool ok=reflect&&code&&codeSize&&SUCCEEDED(reflect(code,codeSize,reflectionIID,reinterpret_cast<void**>(&reflection)))
             &&reflection&&SUCCEEDED(reflection->GetDesc(&desc));
         UINT x=0,y=0,z=0;
         if(ok&&std::string(stage)=="cs")reflection->GetThreadGroupSize(&x,&y,&z);
