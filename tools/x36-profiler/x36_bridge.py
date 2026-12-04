@@ -24,6 +24,8 @@ import urllib.request
 
 SOURCE = "mspeedo/QD-OLED-APL-FIXER"
 SHADER = "EOTF_Boost_X36.fx"
+CANDIDATE = "EOTF_Boost_X36_BridgeCandidate.fx"
+CANDIDATE_TECHNIQUE = "EOTF_Boost_1D_APL_LUT_BridgeCandidate"
 PREFIX = "x36-bridge"
 MAX_SHADER = 1024 * 1024
 MAX_REPLY = 32 * 1024 * 1024
@@ -151,9 +153,9 @@ def validate_job(obj, session, last):
     if type(jid) is not int or jid <= last or jid > 1000000000:
         return None
     op = obj.get("op")
-    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload"):
+    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "compare"):
         raise BridgeError("Unsupported operation")
-    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw"}:
+    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds"}:
         raise BridgeError("Unknown job fields")
     if op == "reload":
         if set(obj)-{"session","id","op","shader_commit"}:
@@ -162,7 +164,15 @@ def validate_job(obj, session, last):
         if commit is not None and (not isinstance(commit,str) or not re.fullmatch(r"[a-f0-9]{40}",commit)):
             raise BridgeError("Invalid shader commit")
         return obj
-    if op != "test":
+    if op == "compare":
+        if "shader_commit" not in obj or not isinstance(obj["shader_commit"],str) or not re.fullmatch(r"[a-f0-9]{40}",obj["shader_commit"]):
+            raise BridgeError("Compare requires a full candidate shader commit")
+        rounds=obj.get("rounds",5)
+        if type(rounds) is not int or rounds not in (3,5,7,9):
+            raise BridgeError("Compare rounds must be 3, 5, 7 or 9 (A-B-...-A)")
+    elif "rounds" in obj:
+        raise BridgeError("rounds only applies to compare")
+    if op not in ("test","compare"):
         if set(obj) != {"session", "id", "op"}:
             raise BridgeError("Unexpected job fields")
         return obj
@@ -180,7 +190,7 @@ def validate_job(obj, session, last):
             raise BridgeError("Setting outside allowed range")
         if type(value) is bool and kind != "b":
             raise BridgeError("Boolean supplied for numeric setting")
-    seconds, warm = obj.get("seconds", 10), obj.get("warmup_ms", 1000)
+    seconds, warm = obj.get("seconds", 5 if op=="compare" else 10), obj.get("warmup_ms", 3000 if op=="compare" else 1000)
     if type(seconds) is not int or not 1 <= seconds <= 30 or type(warm) is not int or not 0 <= warm <= 10000:
         raise BridgeError("Invalid profile duration or warmup")
     if type(obj.get("raw", False)) is not bool:
@@ -286,6 +296,62 @@ def fetch_shader(commit):
     data.decode("utf-8-sig")
     return data
 
+def candidate_source(data):
+    """Rename candidate-owned texture identifiers and the technique, never pass names.
+    Restrict to the known standalone X36 source shape; do not rewrite comments/strings.
+    ReShade shares same-named textures across effects, even without pooled=true.
+    """
+    src=data.decode("utf-8-sig")
+    token=re.compile(r'//[^\r\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|[A-Za-z_]\w*|[^\w\s]|\s+')
+    chunks=token.findall(src)
+    if "".join(chunks)!=src:
+        raise BridgeError("Unsupported candidate source token")
+    masked="".join(" "*len(t) if t.startswith(("//","/*",'"')) else t for t in chunks)
+    if re.search(r"\bpooled\s*=",masked) or "##" in masked or re.search(r"\bnamespace\b",masked):
+        raise BridgeError("Compare refuses pooled textures, namespaces or token-pasted resources")
+    if re.search(r"(?m)^\s*#\s*include\b",masked):
+        # Check each real include directive against the original text at the same offset.
+        for m in re.finditer(r"(?m)^[ \t]*#[ \t]*include\b[^\r\n]*",masked):
+            if not re.fullmatch(r'[ \t]*#[ \t]*include[ \t]+"ReShade\.fxh"[ \t]*(?://[^\r\n]*)?',src[m.start():m.end()].rstrip()):
+                raise BridgeError("Compare only supports the standard ReShade.fxh include")
+    names=set(re.findall(r"\btexture(?:[123][Dd])?\s+([A-Za-z_]\w*)\s*(?=[<:{;])",masked))
+    # Fail closed for declarations this deliberately narrow transformer cannot isolate.
+    decls=re.findall(r"\btexture(?:[123][Dd])?\s+([A-Za-z_]\w*)",masked)
+    if not names or any(x not in names for x in decls):
+        raise BridgeError("Unrecognized X36 texture declaration")
+    if re.findall(r"\btechnique\s+([A-Za-z_]\w*)",masked)!=["EOTF_Boost_1D_APL_LUT"]:
+        raise BridgeError("Compare requires exactly the canonical X36 technique")
+    if any(t.startswith("X36BridgeB_") or t==CANDIDATE_TECHNIQUE for t in chunks):
+        raise BridgeError("Reserved comparison identifier already used")
+    replacements={n:"X36BridgeB_"+n for n in names}
+    replacements["EOTF_Boost_1D_APL_LUT"]=CANDIDATE_TECHNIQUE
+    out="".join(replacements.get(t,t) for t in chunks).encode("utf-8")
+    if len(out)>MAX_SHADER:raise BridgeError("Isolated candidate exceeds shader limit")
+    return out,sorted(names)
+
+def comparison_report(windows):
+    # Each B is compared with the mean of the immediately adjacent A medians.
+    # This is a local drift estimate, not a significance test.
+    pairs=[]
+    for i in range(1,len(windows)-1,2):
+        a,b,z=windows[i-1:i+2]
+        row={"candidate_window":i+1}
+        for key in ("technique_ms","sum_pass_ms","outside_pass_ms"):
+            x=a["metrics_ms"][key]["median"];y=b["metrics_ms"][key]["median"];v=z["metrics_ms"][key]["median"]
+            baseline=(x+v)/2
+            row[key]={"baseline_ms":baseline,"candidate_ms":y,"saving_ms":baseline-y,
+                      "saving_percent":100*(baseline-y)/baseline if baseline>0 else None,
+                      "baseline_drift_ms":abs(x-v)}
+        pairs.append(row)
+    result={}
+    for key in ("technique_ms","sum_pass_ms","outside_pass_ms"):
+        vals=[x[key]["saving_ms"] for x in pairs]
+        drift=[x[key]["baseline_drift_ms"] for x in pairs]
+        result[key]={"median_saving_ms":statistics.median(vals),"min_saving_ms":min(vals),
+                     "max_saving_ms":max(vals),"max_baseline_drift_ms":max(drift),
+                     "all_pairs_improved":all(v>0 for v in vals)}
+    return {"pairs":pairs,"aggregate":result}
+
 def percentile(values, p):
     s=sorted(values)
     i=(len(s)-1)*p
@@ -382,6 +448,8 @@ class Session:
         self.guard=SessionGuard(self.root/"session.guard")
         self.backup=shader.with_name("."+SHADER+".bridge-original.bak")
         self.journal=shader.with_name("."+SHADER+".bridge-state.json")
+        self.candidate=shader.with_name(CANDIDATE)
+        self.candidate_journal=shader.with_name("."+CANDIDATE+".bridge-state.json")
         self.recover_original=recover_original
         self.recovery_reload=False
         self.touched=False
@@ -415,6 +483,20 @@ class Session:
         atomic_write(self.journal,json_bytes({"schema":1,"original_sha256":sha(self.original),
                                               "allowed_current":list(dict.fromkeys(hashes)),
                                               "touched":self.touched}))
+    def remove_candidate(self):
+        if not self.candidate.exists():
+            if self.candidate_journal.exists():
+                check_local(self.candidate_journal)
+                self.candidate_journal.unlink()
+            return
+        try:
+            journal=json.loads(bounded_read(self.candidate_journal,8192))
+            if journal.get("schema")!=1 or journal.get("sha256")!=sha(bounded_read(self.candidate,MAX_SHADER)):
+                raise BridgeError("Candidate ownership cannot be verified")
+        except (OSError,ValueError,AttributeError,BridgeError):
+            raise BridgeError("Reserved candidate file is not a verified bridge file; inspect it locally before removing") from None
+        self.candidate.unlink()
+        self.candidate_journal.unlink(missing_ok=True)
     def start(self):
         self.guard.acquire()
         if self.lock.exists():
@@ -431,6 +513,7 @@ class Session:
         self.owns_lock=True
         with os.fdopen(fd,"w") as f:
             f.write("v2 "+self.session)
+        self.remove_candidate()
         data=bounded_read(self.shader,MAX_SHADER)
         if self.backup.exists():
             backup=bounded_read(self.backup,MAX_SHADER)
@@ -533,9 +616,75 @@ class Session:
             self.replace(self.original)
             if self.ready:self.local("reload",cleanup=cleanup)
         if self.ready:self.local("restore",timeout=10,cleanup=cleanup)
+    def compare(self,job):
+        # The canonical shader stays untouched throughout the pair.
+        self.check_stop()
+        self.remove_candidate()
+        original=bounded_read(self.shader,MAX_SHADER)
+        if sha(original)!=self.current_hash:raise BridgeError("Baseline shader changed outside bridge")
+        candidate=fetch_shader(job["shader_commit"])
+        if candidate==original:raise BridgeError("Candidate and baseline are identical; use distinct revisions")
+        isolated,resources=candidate_source(candidate)
+        self.check_stop()
+        check_local(self.candidate)
+        # Journal ownership before publishing the temporary effect.
+        atomic_write(self.candidate_journal,json_bytes({"schema":1,"sha256":sha(isolated)}))
+        atomic_write(self.candidate,isolated)
+        windows=[]
+        pending=[]
+        seconds=job.get("seconds",5);warm=job.get("warmup_ms",3000)
+        settings=job.get("settings",{})
+        rounds=job.get("rounds",5)
+        try:
+            if settings:
+                self.local("set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
+            self.local("pair_load",timeout=125)
+            for i in range(rounds):
+                self.check_stop()
+                label="A" if i%2==0 else "B"
+                print(f"Compare {i+1}/{rounds}: {label}",flush=True)
+                self.local("pair_select "+label,timeout=15)
+                folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
+                report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
+                # ReShade's raw metadata identifies the actual captured effect.
+                meta=raw["session.txt"].decode("utf-8-sig")
+                expected=SHADER if label=="A" else CANDIDATE
+                if ("Effect: "+expected) not in meta.splitlines():
+                    raise BridgeError("Captured the wrong effect")
+                if not report["valid_without_overlay"] or report["valid_without_overlay"]!=report["submitted"]:
+                    raise BridgeError("Comparison window contains invalid or overlay samples; repeat with a stationary scene and closed overlay")
+                if report["first_settings"]!=report["last_settings"]:
+                    raise BridgeError("Settings changed during capture")
+                if windows and report["first_settings"]!=windows[0]["first_settings"]:
+                    raise BridgeError("Comparison windows have different recorded settings")
+                report.update({"variant":label,"window":i+1,"shader_sha256":sha(original if label=="A" else candidate),
+                               "loaded_sha256":sha(original if label=="A" else isolated)})
+                windows.append(report);pending.append((compact,raw))
+            self.local("pair_verify",timeout=10)
+        finally:
+            # Even a failed/aborted comparison must return to the original technique.
+            # Cleanup does not require the remote mailbox or wait for uploads.
+            self.local("pair_end",timeout=15,cleanup=True)
+            self.remove_candidate()
+        # Upload only after all windows: no GitHub round trips between A/B captures.
+        base="results/"+self.session+"/"+str(job["id"])+"/"
+        for i,(report,(compact,raw)) in enumerate(zip(windows,pending),1):
+            path=base+"windows/"+str(i)+"/"
+            report["timing_files"]=self.box.upload(path+"timings.csv",compact)
+            if job.get("raw",False):
+                report["raw_files"]={n:self.box.upload(path+n,data) for n,data in raw.items()}
+            self.box.put(path+"summary.json",json_bytes(report))
+        report={"status":"ok","comparison_mode":"precompiled_pair_v1","baseline_sha256":sha(original),
+                "candidate_commit":job["shader_commit"],"candidate_sha256":sha(candidate),
+                "candidate_loaded_sha256":sha(isolated),"isolated_textures":resources,
+                "seconds":seconds,"warmup_ms":warm,"rounds":rounds,"requested_settings":settings,
+                "windows":windows,"comparison":comparison_report(windows),"restored_baseline":True}
+        self.box.put(base+"summary.json",json_bytes(report))
+        return report
     def execute(self,job):
         self.check_stop()
         op=job["op"]
+        if op=="compare":return self.compare(job)
         if self.recovery_reload and op=="test":
             self.local("reload")
             self.recovery_reload=False
@@ -653,6 +802,8 @@ class Session:
                 elif self.touched:
                     runtime_restored=False
                     print("Game add-on disconnected; reload ReShade to use the restored file.",flush=True)
+                if runtime_restored is not False:
+                    self.remove_candidate()
                 if restored and runtime_restored is not False:
                     self.backup.unlink(missing_ok=True)
                     self.journal.unlink(missing_ok=True)
@@ -704,6 +855,22 @@ def self_test():
             finally:first.release()
             second.acquire();second.release()
             assert guard_path.exists()
+    sample=b'#include "ReShade.fxh"\ntexture TexA { Width=1; }; // TexA\ntexture3D TexB < source="TexA"; > { Width=2; };\ntechnique EOTF_Boost_1D_APL_LUT { pass Main_Boost { RenderTarget=TexA; } }\n'
+    isolated,names=candidate_source(sample)
+    assert names==["TexA","TexB"] and b"RenderTarget=X36BridgeB_TexA" in isolated
+    assert b'// TexA' in isolated and b'source="TexA"' in isolated
+    assert b"pass Main_Boost" in isolated and CANDIDATE_TECHNIQUE.encode() in isolated
+    for bad in (sample.replace(b"Width=1",b"pooled=true"),sample.replace(b"ReShade.fxh",b"Other.fxh")):
+        try:candidate_source(bad)
+        except BridgeError:pass
+        else:raise AssertionError("Unsafe pair source accepted")
+    pair={"session":sid,"id":2,"op":"compare","shader_commit":"b"*40,"rounds":5}
+    assert validate_job(pair,sid,1)==pair
+    try:validate_job(pair|{"rounds":4},sid,1)
+    except BridgeError:pass
+    else:raise AssertionError("Non-bracketed comparison accepted")
+    windows=[{"metrics_ms":{k:{"median":v} for k in ("technique_ms","sum_pass_ms","outside_pass_ms")}} for v in (.2,.17,.22)]
+    assert abs(comparison_report(windows)["aggregate"]["technique_ms"]["median_saving_ms"]-.04)<1e-9
     assert summarize([1,2,3])["median"]==2
     sample="12:00:00:001 [ 1234] | INFO  | unrelated\n12:00:00:002 [ 1234] | ERROR | Failed to compile 'X.fx':\nX.fx(10, 4): error X3000\n12:00:00:003 [ 1234] | WARN  | Successfully compiled 'Y.fx' with warnings:\nwarning X4000\n12:00:00:004 [ 1234] | INFO  | unrelated secret"
     diag=compiler_diagnostics(sample)

@@ -9,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
@@ -51,6 +52,8 @@ struct Row {
     std::vector<uint64_t> ticks;
     std::string status="pending";
 };
+struct PairUniform { format type=format::unknown; double value=0; };
+using PairUniforms=std::map<std::string,PairUniform>;
 struct LocalControl {
     std::string session, retired;
     fs::path dir;
@@ -60,6 +63,10 @@ struct LocalControl {
     int profileSeconds=0,originalSeconds=20;
     Clock::time_point poll{},deadline{},warmup{};
     std::array<double,SettingCount> original{};
+    bool pair=false,pairInvalid=false,pairPreparing=false;
+    char variant='A';
+    PairUniforms pairSettings;
+    uint64_t reloadGeneration=0,pairGeneration=0;
 };
 struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     bool recording=false, draining=false, overlay=false;
@@ -138,7 +145,8 @@ static void save(effect_runtime* rt,State& s,const char* why) {
         for(double v:row.values){frames<<',';field(frames,v);}
         frames<<'\n';
     }
-    meta<<"Profiler schema: 1\nEffect: "<<s.effectName<<"\nTechnique: EOTF_Boost_1D_APL_LUT\n"
+    meta<<"Profiler schema: 1\nEffect: "<<s.effectName<<"\nTechnique: "<<
+        (s.effectName=="EOTF_Boost_X36_BridgeCandidate.fx"?"EOTF_Boost_1D_APL_LUT_BridgeCandidate":"EOTF_Boost_1D_APL_LUT")<<"\n"
         <<"API: "<<(rt->get_device()->get_api()==device_api::d3d12?"DX12":rt->get_device()->get_api()==device_api::d3d11?"DX11":"other")
         <<"\nStop reason: "<<why<<"\nSubmitted: "<<s.rows.size()<<"\nValid: "<<valid
         <<"\nUnavailable: "<<s.rows.size()-valid<<"\nPresent callbacks without target submission: "<<s.missingTechniqueFrames
@@ -167,6 +175,12 @@ static double settingValue(effect_runtime* rt,effect_uniform_variable h,char typ
     if(type=='i'){int32_t v=0;rt->get_uniform_value_int(h,&v,1);return v;}
     float v=0;rt->get_uniform_value_float(h,&v,1);return v;
 }
+constexpr char TargetEffect[]="EOTF_Boost_X36.fx";
+constexpr char TargetTechnique[]="EOTF_Boost_1D_APL_LUT";
+constexpr char CandidateEffect[]="EOTF_Boost_X36_BridgeCandidate.fx";
+constexpr char CandidateTechnique[]="EOTF_Boost_1D_APL_LUT_BridgeCandidate";
+static const char* activeEffect(const LocalControl& c) {return c.variant=='B'?CandidateEffect:TargetEffect;}
+static const char* activeTechnique(const LocalControl& c) {return c.variant=='B'?CandidateTechnique:TargetTechnique;}
 static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uint64_t frame,uint64_t heap,
                      uint32_t slot,uint64_t hz,uint32_t count,const uint64_t* ticks,const char*const* names) {
     auto* s=rt->get_private_data<State>();
@@ -178,7 +192,10 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
                 // Capture one technique only. Filename need not be the canonical X36 name.
                 char effect[1024]={};size_t len=sizeof(effect);
                 rt->get_technique_effect_name(tech,effect,&len);
-                if(!s->control.session.empty()&&std::string(effect)!="EOTF_Boost_X36.fx")return false;
+                if(!s->control.session.empty()) {
+                    if(std::string(effect)!=activeEffect(s->control))return false;
+                    if(rt->find_technique(activeEffect(s->control),activeTechnique(s->control)).handle!=tech.handle)return false;
+                }
                 s->effectName=effect;s->target=tech;
                 for(size_t i=0;i<SettingCount;++i)
                     s->handles[i]=rt->find_uniform_variable(effect,settings[i].name);
@@ -235,8 +252,7 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
 // Optional, explicitly leased local IPC for a manually started profiling session.
 // Only the named X36 effect and bounded numeric controls are accessible.
 static std::atomic<effect_runtime*> localOwner{nullptr};
-constexpr char TargetEffect[]="EOTF_Boost_X36.fx";
-constexpr char TargetTechnique[]="EOTF_Boost_1D_APL_LUT";
+
 static fs::path ipcRoot() {
     wchar_t root[32768]={};
     DWORD n=GetEnvironmentVariableW(L"LOCALAPPDATA",root,DWORD(sizeof(root)/sizeof(root[0])));
@@ -297,11 +313,110 @@ static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
     }
     return ok;
 }
+static bool readPairUniforms(effect_runtime* rt,const char* effect,PairUniforms& out) {
+    bool ok=true;out.clear();
+    rt->enumerate_uniform_variables(effect,[&](effect_runtime*,effect_uniform_variable h) {
+        char source[256]={};
+        if(rt->get_annotation_string_from_uniform_variable(h,"source",source)&&source[0])return;
+        char name[256]={};rt->get_uniform_variable_name(h,name);
+        format type=format::unknown;uint32_t rows=0,cols=0,arr=0;
+        rt->get_uniform_variable_type(h,&type,&rows,&cols,&arr);
+        if(rows!=1||cols!=1||arr!=0||!name[0]){ok=false;return;}
+        double v=0;
+        switch(type){
+        case format::r32_typeless:v=settingValue(rt,h,'b');break;
+        case format::r32_sint:v=settingValue(rt,h,'i');break;
+        case format::r32_float:v=settingValue(rt,h,'f');break;
+        case format::r32_uint:{uint32_t x=0;rt->get_uniform_value_uint(h,&x,1);v=x;break;}
+        default:ok=false;return;
+        }
+        if(!std::isfinite(v)||!out.emplace(name,PairUniform{type,v}).second)ok=false;
+    });
+    return ok&&!out.empty();
+}
+static bool samePairUniforms(const PairUniforms& a,const PairUniforms& b,bool values) {
+    if(a.size()!=b.size())return false;
+    for(const auto& item:a){
+        const auto it=b.find(item.first);
+        if(it==b.end()||it->second.type!=item.second.type)return false;
+        if(values&&std::abs(it->second.value-item.second.value)>1e-5)return false;
+    }
+    return true;
+}
+static bool applyPairUniforms(effect_runtime* rt,const char* effect,const PairUniforms& desired) {
+    PairUniforms current;
+    if(!readPairUniforms(rt,effect,current)||!samePairUniforms(current,desired,false))return false;
+    for(const auto& item:desired){
+        const auto h=rt->find_uniform_variable(effect,item.first.c_str());
+        if(!h.handle)return false;
+        const double v=item.second.value;
+        switch(item.second.type){
+        case format::r32_typeless:{bool x=v!=0;rt->set_uniform_value_bool(h,&x,1);break;}
+        case format::r32_sint:{int32_t x=int32_t(v);rt->set_uniform_value_int(h,&x,1);break;}
+        case format::r32_float:{float x=float(v);rt->set_uniform_value_float(h,&x,1);break;}
+        case format::r32_uint:{uint32_t x=uint32_t(v);rt->set_uniform_value_uint(h,&x,1);break;}
+        default:return false;
+        }
+    }
+    return readPairUniforms(rt,effect,current)&&samePairUniforms(current,desired,true);
+}
+static std::map<std::string,std::string> pairDefinitions(effect_runtime* rt,const char* effect) {
+    std::map<std::string,std::string> result;
+    size_t size=0;
+    rt->get_preprocessor_definition_for_effect(effect,nullptr,nullptr,&size);
+    if(!size||size>65536)return result;
+    std::vector<char> names(size,0);
+    rt->get_preprocessor_definition_for_effect(effect,nullptr,names.data(),&size);
+    for(const char* p=names.data();*p;p+=std::strlen(p)+1){
+        size_t n=0;
+        if(!rt->get_preprocessor_definition_for_effect(effect,p,nullptr,&n)||!n||n>65536)continue;
+        std::vector<char> value(n,0);
+        if(rt->get_preprocessor_definition_for_effect(effect,p,value.data(),&n))result.emplace(p,value.data());
+    }
+    return result;
+}
+static bool onlyPairEnabled(effect_runtime* rt,LocalControl& c) {
+    auto a=rt->find_technique(TargetEffect,TargetTechnique),b=rt->find_technique(CandidateEffect,CandidateTechnique);
+    if(!a.handle||!b.handle||!rt->get_effects_state())return false;
+    bool ok=true;
+    rt->enumerate_techniques(nullptr,[&](effect_runtime*,effect_technique h){
+        if(rt->get_technique_state(h)&&h.handle!=(c.variant=='A'?a.handle:b.handle))ok=false;
+    });
+    return ok&&rt->get_technique_state(c.variant=='A'?a:b)&&!rt->get_technique_state(c.variant=='A'?b:a);
+}
+static bool selectPair(effect_runtime* rt,LocalControl& c,char variant) {
+    auto a=rt->find_technique(TargetEffect,TargetTechnique),b=rt->find_technique(CandidateEffect,CandidateTechnique);
+    if(!a.handle||!b.handle)return false;
+    rt->set_technique_state(variant=='A'?b:a,false);
+    rt->set_technique_state(variant=='A'?a:b,true);
+    c.variant=variant;c.renderSeen=false;
+    return onlyPairEnabled(rt,c);
+}
+static bool endPair(effect_runtime* rt,LocalControl& c) {
+    const auto b=rt->find_technique(CandidateEffect,CandidateTechnique);
+    if(b.handle)rt->set_technique_state(b,false);
+    const auto a=rt->find_technique(TargetEffect,TargetTechnique);
+    if(a.handle)rt->set_technique_state(a,true);
+    c.variant='A';
+    const bool ok=a.handle&&rt->get_technique_state(a)&&(!b.handle||!rt->get_technique_state(b))
+        &&(c.pairSettings.empty()||applyPairUniforms(rt,TargetEffect,c.pairSettings));
+    c.pair=false;c.pairPreparing=false;c.pairInvalid=false;c.pairSettings.clear();
+    return ok;
+}
+static bool verifyPair(effect_runtime* rt,LocalControl& c) {
+    if(!c.pair||c.pairInvalid||c.reloadGeneration!=c.pairGeneration||!onlyPairEnabled(rt,c))return false;
+    PairUniforms a,b;
+    return readPairUniforms(rt,TargetEffect,a)&&readPairUniforms(rt,CandidateEffect,b)
+        &&samePairUniforms(a,c.pairSettings,true)&&samePairUniforms(b,c.pairSettings,true);
+}
 static void releaseControl(effect_runtime* rt,State& s,bool restore=true) {
     auto& c=s.control;
     if(c.session.empty())return;
     if(s.recording)stop(s);
-    if(restore)restoreSettings(rt,c);
+    if(restore){
+        if(c.pair||c.pairPreparing||c.variant=='B')endPair(rt,c);
+        restoreSettings(rt,c);
+    }
     if(c.pending)respond(c,false,"Local lease ended");
     s.seconds=c.originalSeconds;
     c.retired=c.session;c.session.clear();c.dir.clear();c.action.clear();c.last=0;c.pending=0;
@@ -312,6 +427,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     // No disk reads on most frames. The lease is short-lived and only local.
     if(now<c.poll)return;
     c.poll=now+std::chrono::milliseconds(250);
+    if(c.pair&&!verifyPair(rt,c))c.pairInvalid=true;
     const auto root=ipcRoot();if(root.empty())return;
     std::string sid;uint64_t pid=0,expiry=0;
     {std::ifstream lease(root/L"lease.txt");lease>>sid>>pid>>expiry;}
@@ -344,6 +460,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 if(c.pending)respond(c,false,"Cancelled by local shutdown");
                 c.last=seq;c.pending=seq;c.action="shutdown";c.deadline=now+std::chrono::seconds(30);
                 if(s.recording||s.draining)save(rt,s,"bridge shutdown");
+                if(c.pair||c.pairPreparing||c.variant=='B')endPair(rt,c);
                 if(reloadOriginal) {
                     c.action="shutdown_reload";c.reloadSeen=false;c.renderSeen=false;
                     rt->reload_effect_next_frame(rt->find_technique(TargetEffect,TargetTechnique).handle?TargetEffect:nullptr);
@@ -356,7 +473,43 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             }
         }
     }
+    // Pair cleanup can supersede an in-flight capture, even on cancellation.
+    {
+        std::ifstream in(c.dir/L"command.txt");uint64_t seq=0;std::string op,extra;
+        if((in>>seq>>op)&&seq>c.last&&op=="pair_end"&&!(in>>extra)){
+            if(c.pending)respond(c,false,"Cancelled by pair cleanup");
+            c.last=seq;c.pending=seq;
+            if(s.recording||s.draining)save(rt,s,"pair cleanup");
+            const bool ok=endPair(rt,c);
+            respond(c,ok,ok?"Baseline technique and settings restored":"Baseline restoration not verified");
+            return;
+        }
+    }
     if(c.pending) {
+        if(c.action=="pair_load"||c.action=="pair_prime_b"||c.action=="pair_prime_a"||c.action=="pair_select"){
+            if(now>=c.deadline){respond(c,false,"Pair preparation/switch timed out; inspect diagnostics and effect loading settings");return;}
+            if(!c.renderSeen)return;
+            if(c.action=="pair_load"){
+                if(!c.reloadSeen)return;
+                if(!applyPairUniforms(rt,TargetEffect,c.pairSettings)||
+                   !applyPairUniforms(rt,CandidateEffect,c.pairSettings)||
+                   !selectPair(rt,c,'B')){
+                    respond(c,false,"Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled");return;
+                }
+                c.action="pair_prime_b";return;
+            }
+            if(c.action=="pair_prime_b"){
+                if(!selectPair(rt,c,'A')){respond(c,false,"Baseline reactivation failed");return;}
+                c.action="pair_prime_a";return;
+            }
+            if(c.action=="pair_prime_a"){
+                c.pair=true;c.pairPreparing=false;c.pairGeneration=c.reloadGeneration;
+                const bool ok=verifyPair(rt,c);
+                respond(c,ok,ok?"Both techniques rendered and resident; baseline active":"Pair verification failed");return;
+            }
+            const bool ok=verifyPair(rt,c);
+            respond(c,ok,ok?"Selected resident technique rendered":"Pair changed or reloaded unexpectedly");return;
+        }
         if(c.action=="shutdown_reload") {
             if(c.reloadSeen&&(c.renderSeen||now>=c.warmup)) {
                 auto tech=rt->find_technique(TargetEffect,TargetTechnique);
@@ -387,7 +540,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         }
         if(c.action=="warmup") {
             if(now>=c.warmup&&!s.overlay) {
-                if(!rt->get_effects_state()||!rt->find_technique(TargetEffect,TargetTechnique).handle) {
+                if(!rt->get_effects_state()||!rt->find_technique(activeEffect(c),activeTechnique(c)).handle||
+                   (c.pair&&!verifyPair(rt,c))) {
                     respond(c,false,"Target effect not ready");return;
                 }
                 s.seconds=c.profileSeconds;start(s);c.action="profile";
@@ -397,7 +551,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(c.action=="profile") {
             if(!s.recording&&!s.draining) {
                 s.seconds=c.originalSeconds;
-                if(s.status.rfind("Saved ",0)==0&&!s.output.empty())respond(c,true,s.output.u8string());
+                if(c.pair&&!verifyPair(rt,c))respond(c,false,"Comparison invalidated by reload or settings change");
+                else if(s.status.rfind("Saved ",0)==0&&!s.output.empty())respond(c,true,s.output.u8string());
                 else respond(c,false,"Profiler did not save valid logs");
             }
             return;
@@ -412,6 +567,33 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     if(!(in>>seq>>op)||seq<=c.last)return;
     c.last=seq;c.pending=seq;c.action=op;c.deadline=now+std::chrono::seconds(60);
     if(s.recording||s.draining){respond(c,false,"Profiler is busy");return;}
+    if(op=="pair_load") {
+        auto a=rt->find_technique(TargetEffect,TargetTechnique);
+        bool skip=false,performance=false;
+        reshade::get_config_value(rt,"GENERAL","SkipLoadingDisabledEffects",skip);
+        reshade::get_config_value(rt,"GENERAL","PerformanceMode",performance);
+        bool only=a.handle&&rt->get_technique_state(a)&&rt->get_effects_state();
+        rt->enumerate_techniques(nullptr,[&](effect_runtime*,effect_technique h){
+            if(rt->get_technique_state(h)&&h.handle!=a.handle)only=false;
+        });
+        if(skip||performance||!only||pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)||
+           !readPairUniforms(rt,TargetEffect,c.pairSettings)){
+            respond(c,false,"Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions");return;
+        }
+        c.variant='A';c.pairPreparing=true;c.pairInvalid=false;c.reloadSeen=false;c.renderSeen=false;
+        c.deadline=now+std::chrono::seconds(120);
+        rt->reload_effect_next_frame(nullptr);return;
+    }
+    if(op=="pair_select"){
+        std::string variant,extra;
+        if(!(in>>variant)||(in>>extra)||(variant!="A"&&variant!="B")||!verifyPair(rt,c)||!selectPair(rt,c,variant[0])){
+            respond(c,false,"Pair invalid or technique switch failed");return;
+        }
+        c.deadline=now+std::chrono::seconds(12);return;
+    }
+    if(op=="pair_verify"){
+        const bool ok=verifyPair(rt,c);respond(c,ok,ok?"No reloads since priming; settings verified":"Pair invalidated");return;
+    }
     if(op=="status") {
         auto tech=rt->find_technique(TargetEffect,TargetTechnique);
         std::string status=tech.handle?"technique_found":"technique_missing";
@@ -455,9 +637,9 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(!(in>>seconds>>warm)||in>>extra||seconds<1||seconds>30||warm<0||warm>10000){
             respond(c,false,"Invalid capture duration or warmup");return;
         }
-        auto tech=rt->find_technique(TargetEffect,TargetTechnique);
-        if(!tech.handle||!rt->get_technique_state(tech)||!rt->get_effects_state()){
-            respond(c,false,"Enable X36 effect first");return;
+        auto tech=rt->find_technique(activeEffect(c),activeTechnique(c));
+        if(!tech.handle||!rt->get_technique_state(tech)||!rt->get_effects_state()||(c.pair&&!verifyPair(rt,c))){
+            respond(c,false,"Enable X36 effect first; comparison must remain valid");return;
         }
         c.profileSeconds=seconds;c.warmup=now+std::chrono::milliseconds(warm);
         c.action="warmup";c.deadline=now+std::chrono::seconds(seconds+30);return;
@@ -466,8 +648,13 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
 }
 static void rendered(effect_runtime* rt,effect_technique tech,command_list*,resource_view,resource_view) {
     auto* s=rt->get_private_data<State>();
-    if(!s||(s->control.action!="reload"&&s->control.action!="shutdown_reload")||!s->control.reloadSeen)return;
-    if(rt->find_technique(TargetEffect,TargetTechnique).handle==tech.handle)s->control.renderSeen=true;
+    if(!s)return;
+    auto& c=s->control;
+    if((c.action=="reload"||c.action=="shutdown_reload"||c.action=="pair_load")&&!c.reloadSeen)return;
+    if(c.action=="reload"||c.action=="shutdown_reload"||c.action=="pair_load"||c.action=="pair_prime_b"||
+       c.action=="pair_prime_a"||c.action=="pair_select"){
+        if(rt->find_technique(activeEffect(c),activeTechnique(c)).handle==tech.handle)c.renderSeen=true;
+    }
 }
 static void init(effect_runtime* rt) {
     auto& s=*rt->create_private_data<State>();s.bridgeAvailable=registerBridge!=nullptr;
@@ -484,7 +671,9 @@ static void reload(effect_runtime* rt) {
     auto* s=rt->get_private_data<State>();if(!s)return;
     try {if(s->recording||s->draining)save(rt,*s,"effect reloaded");}catch(...){s->recording=s->draining=false;}
     s->target={};s->handles={};
-    if(s->control.action=="reload"||s->control.action=="shutdown_reload"){
+    ++s->control.reloadGeneration;
+    if(s->control.pair&&!s->control.pairPreparing)s->control.pairInvalid=true;
+    if(s->control.action=="reload"||s->control.action=="shutdown_reload"||s->control.action=="pair_load"){
         s->control.reloadSeen=true;
         s->control.warmup=Clock::now()+std::chrono::seconds(3);
     }

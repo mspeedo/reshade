@@ -132,3 +132,80 @@ valid journal, inspect it and, only if you want that backup restored, add
 --recover-original to the local startup command. Forced closure is
 recoverable but cannot guarantee live reload or settings restoration.
 The packaged DLL is now the corrected 6.8.0 version from run 47335766491.
+
+
+## Agent workflow: precompiled A/B/A comparison (preferred for performance)
+
+Use the new **compare** operation for shader-code optimization rather than three
+separate test jobs that replace/recompile the canonical shader. Both the new
+EXE and add-on are required; the instrumented 6.8.0 DLL is unchanged.
+The canonical shader currently installed is A (baseline); B is the exact
+public commit specified as shader_commit. If a different baseline is needed,
+install it with a separate reload job first and verify its hash. Never assume
+the installed file is main. Keep the camera stationary and FG mode unchanged.
+
+Prerequisites: only X36 enabled, ReShade Performance Mode OFF, SkipLoadingDisabledEffects
+OFF, overlay closed, both variants have identical effective preprocessor
+definitions and scalar user-uniform schemas. If these conditions fail, the
+operation fails rather than silently benchmarking different settings. The
+bridge does not modify ReShade profiles or global preprocessor settings.
+
+1. Read status.json and ensure state ready. Read the preceding result if any.
+   Use the current session ID and last_job+1. Do not send concurrent jobs.
+2. Create candidate on a separate test branch, commit and use full SHA.
+   Do not update main without user approval.
+3. Write one request, e.g.:
+
+       {"session":"<32 lowercase hex>","id":42,"op":"compare",
+        "shader_commit":"<40 lowercase hex candidate>",
+        "rounds":5,"seconds":5,"warmup_ms":3000,"raw":false}
+
+   Optional settings uses the existing allowlist and is applied to baseline
+   before its scalar user uniforms are snapshotted. Unspecified settings are
+   preserved. rounds must be 3,5,7,9; seconds 1–30, warmup_ms 0–10000.
+   Defaults are five windows of five seconds with 3000 ms warm-up.
+   Ensure enough session time remains for preparation and capture.
+4. The bridge creates only the reserved EOTF_Boost_X36_BridgeCandidate.fx
+   file beside the canonical effect. ReShade shares same-named texture resources,
+   so the bridge renames candidate texture identifiers and the technique
+   (not pass names). It rejects pooled textures, unsupported include/namespace
+   forms and ambiguous declarations. It never writes the candidate over A.
+5. The add-on reloads once to discover B, synchronizes scalar user uniforms
+   from A (runtime-source uniforms, e.g. timer, are not overwritten), primes
+   B and A until each renders, and records the reload generation. The
+   first render may initialize pipelines. No effect reload is allowed after
+   priming. Switching uses set_technique_state, never profile loading.
+   Only one variant is enabled. Each window waits for a verified render,
+   then warm-up, then timestamp capture and readback drain.
+6. All A-B-A[-B-A...] windows execute locally with no GitHub traffic between
+   them. A is re-enabled and B disabled on completion or cancellation;
+   the owned temporary source is removed after verified baseline restoration.
+   B may remain loaded but disabled until the next effect reload. A forced
+   exit releases the lease and the add-on attempts to return to A; the
+   candidate ownership journal permits safe stale-file cleanup next launch.
+7. Read result.json and summary.json at results/<session>/<id>/, then each
+   windows/<1-based index>/summary.json and referenced timing_files as needed.
+   Verify status ok, comparison_mode precompiled_pair_v1, restored_baseline,
+   baseline_sha256, candidate_commit, candidate_sha256 (raw source),
+   candidate_loaded_sha256 (resource-renamed source), each window variant/hash,
+   valid_without_overlay and settings. No results are valid if a reload or
+   uniform mismatch invalidated the pair. For a failed result read diagnostics
+   pointer and retry only after fixing the reported issue.
+8. The comparison object contains each B's median difference from the mean
+   of its adjacent A medians, plus median/min/max savings and maximum A drift
+   for technique_ms, sum_pass_ms and outside_pass_ms. Positive savings mean B
+   is faster. This is a drift estimate, not a statistical significance claim.
+   Compare named pass distributions and per-frame cadence, not just totals.
+   With FG, periodic GPU scheduling stalls can migrate between passes and
+   outside-pass gaps; compare typical and tail timings and frame-phase groups.
+   Repeat if A drift is comparable to savings, or effects differ between
+   neighboring windows. Keep all other shader/game settings fixed. Do not
+   claim visual parity from timing data; user must inspect output separately.
+
+The existing test/reload/status/diagnostics/restore/finish operations remain
+available for legacy tests. The compare operation is intended for compatible
+X36 optimization revisions, not arbitrary shader schemas or shader includes.
+A/B resource isolation raises VRAM use; history is separate and freezes while
+a variant is inactive. Warm-up is necessary for temporal APL, motion and
+cache behavior, so prefer 3–5 seconds or longer within the supported range.
+No automatic camera control or screenshots.
