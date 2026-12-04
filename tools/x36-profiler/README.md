@@ -22,8 +22,9 @@ instrumented DLL is required. No shader changes or split techniques.
    explicitly marked incomplete instead of assigned stale timestamps.
 
 frames.csv: one row per submitted X36 technique, exact submission frame and
-readback frame, timestamp frequency, capture-relative CPU time, previous
-present interval, dimensions, F8 event marker, shader setting snapshot,
+readback frame, timestamp frequency, capture-relative CPU time, Unix microseconds (CPU submission, for joining
+external telemetry), previous present interval, dimensions, F8 event marker,
+overlay-open state, shader setting snapshot,
 technique time, sum of pass durations, difference, and validity status.
 passes.csv: zero-based pass index and actual pass name, raw GPU ticks,
 relative start/end, duration and gap from previous pass. No averaging.
@@ -31,7 +32,9 @@ session.txt: session metadata and missing query counts.
 
 Run "python analyze_profile.py <capture-directory>" (Python 3.10+).
 Reports mean/median/P95/P99/max, per-configuration H-vs-Main correlation,
-and matched unpaired sharpening OFF/ON differences.
+and matched unpaired sharpening OFF/ON differences. By default excludes overlay
+frames and 250ms after settings/overlay changes; --include-overlay and
+--settle-ms 0 allow examining every valid frame.
 
 The bridge reuses ReShade's existing timestamp query ring and forces GPU
 statistics for the target technique while recording/draining. It does not

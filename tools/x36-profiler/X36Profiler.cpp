@@ -41,6 +41,8 @@ constexpr size_t MaxFrames=100000;
 struct Row {
     uint64_t frame=0, readFrame=0, heap=0, freq=0;
     uint32_t slot=0, count=0, w=0,h=0, marker=0;
+    bool overlayOpen=false;
+    int64_t unixUs=0;
     double elapsed=0, presentInterval=0;
     std::array<double,SettingCount> values{};
     std::vector<uint64_t> ticks;
@@ -94,7 +96,7 @@ static void save(effect_runtime* rt,State& s,const char* why) {
     std::ofstream frames(s.output/"frames.csv"),passes(s.output/"passes.csv"),meta(s.output/"session.txt");
     frames.imbue(std::locale::classic());passes.imbue(std::locale::classic());meta.imbue(std::locale::classic());
     frames<<std::fixed<<std::setprecision(9);passes<<std::fixed<<std::setprecision(9);
-    frames<<"frame,read_frame,elapsed_ms,previous_present_interval_ms,width,height,marker,status,timestamp_hz,technique_ms,sum_pass_ms,outside_pass_ms";
+    frames<<"frame,read_frame,elapsed_ms,unix_us,previous_present_interval_ms,width,height,marker,overlay_open,status,timestamp_hz,technique_ms,sum_pass_ms,outside_pass_ms";
     for(const auto& v:settings)frames<<','<<v.name;
     frames<<'\n';
     passes<<"frame,pass_index,pass_name,start_ticks,end_ticks,start_relative_ms,end_relative_ms,pass_ms,gap_before_ms\n";
@@ -115,8 +117,8 @@ static void save(effect_runtime* rt,State& s,const char* why) {
             }
         }
         frames<<row.frame<<',';if(row.readFrame)frames<<row.readFrame;
-        frames<<','<<row.elapsed<<',';field(frames,row.presentInterval);
-        frames<<','<<row.w<<','<<row.h<<','<<row.marker<<','<<row.status<<','<<row.freq<<',';
+        frames<<','<<row.elapsed<<','<<row.unixUs<<',';field(frames,row.presentInterval);
+        frames<<','<<row.w<<','<<row.h<<','<<row.marker<<','<<int(row.overlayOpen)<<','<<row.status<<','<<row.freq<<',';
         if(ok)frames<<total<<','<<sum<<','<<total-sum;
         else frames<<",,";
         for(double v:row.values){frames<<',';field(frames,v);}
@@ -128,7 +130,7 @@ static void save(effect_runtime* rt,State& s,const char* why) {
         <<"\nUnavailable: "<<s.rows.size()-valid<<"\nPresent callbacks without target submission: "<<s.missingTechniqueFrames
         <<"\nTiming: existing ReShade GPU timestamp pairs; includes barriers, scheduling, and pass setup; not isolated shader instruction time.\n"
         <<"D3D11: existing runtime frequency, no independent per-frame disjoint validation.\n"
-        <<"CPU intervals: previous runtime present callback interval, not GPU render time.\n"
+        <<"CPU intervals: previous runtime present callback interval, not GPU render time. Unix time is CPU submission time.\n"
         <<"A blank setting means unavailable; no GPU texture readback or shader modifications.\n";
     for(size_t p=0;p<s.passNames.size();++p)meta<<"Pass "<<p<<": "<<s.passNames[p]<<'\n';
     frames.flush();passes.flush();meta.flush();
@@ -203,7 +205,8 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
             }
             s->submittedSincePresent=true;
             Row row;row.frame=frame;row.heap=heap;row.slot=slot;row.freq=hz;row.count=count;row.marker=s->marker;
-            row.elapsed=ms(Clock::now()-s->start);row.presentInterval=s->presentInterval;
+            row.elapsed=ms(Clock::now()-s->start);row.presentInterval=s->presentInterval;row.overlayOpen=s->overlay;
+            row.unixUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             rt->get_screenshot_width_and_height(&row.w,&row.h);
             for(size_t i=0;i<SettingCount;++i)row.values[i]=settingValue(rt,s->handles[i],settings[i].kind);
             s->pending[key]=s->rows.size();s->rows.push_back(std::move(row));return true;
