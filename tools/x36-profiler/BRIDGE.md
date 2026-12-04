@@ -255,7 +255,12 @@ result.json of each operation before issuing another. Examples (replace SESSION)
     {"session":"SESSION","id":8,"op":"finish"}
 
 benchmark_start launches only if stopped. benchmark_restart closes and relaunches
-with the previous configuration plus supplied overrides. benchmark_close leaves the
+with the previous configuration plus supplied overrides. Launch/restart defaults
+to borderless fullscreen and waits for the host to confirm the transition.
+Set fullscreen=false explicitly in start/restart config for a windowed workload;
+this launch preference persists across restarts. A live benchmark_set fullscreen
+toggle does not change the stored launch preference. Fullscreen uses the actual
+monitor dimensions, not necessarily the requested window size. benchmark_close leaves the
 mailbox running. benchmark_status reports running, PID, requested configuration,
 actual runtime scene flags when supported and add-on connection status. Launch waits
 up to 45 seconds for the profiler, then returns the observed connection status;
@@ -292,12 +297,13 @@ Start/restart config fields (omitted fields retain the previous configuration):
 - dlss: off, dlaa, quality, balanced, performance, ultraperformance; framegen: 1–6
   (1 off; hardware and runtime support determine which modes actually work).
 - Boolean: taa, ao, bloom, balloons, artifact_stress, patterns, hdr_stats,
-  gpu_profile, paused, flush_l2, fixed_scene_step, legacy_cloud_shader,
+  gpu_profile, paused, flush_l2, fullscreen, fixed_scene_step, legacy_cloud_shader,
   legacy_cloud_motion. The last three are restart-only diagnostic options;
   normally leave them off. fixed_scene_step advances by the requested FPS
   timestep; the default interactive clock follows elapsed time.
 
 Defaults: PQ, 3440x1440, 120 FPS, 1300 nits, static daylight, DLSS off, FG off,
+borderless fullscreen (native monitor resolution),
 TAA/AO/bloom/balloons on; other flags off. Runtime benchmark_set accepts explicit
 boolean values for paused, taa, ao, bloom, balloons, artifact_stress, patterns,
 gpu_profile, hdr_stats, fullscreen and camera/lighting enums. Current

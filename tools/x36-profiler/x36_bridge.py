@@ -223,7 +223,8 @@ BENCH_DEFAULTS = {"mode":"pq","width":3440,"height":1440,"fps":120,"peak_nits":1
                   "taa":True,"ao":True,"bloom":True,"balloons":True,
                   "artifact_stress":False,"patterns":False,"hdr_stats":False,
                   "gpu_profile":False,"paused":False,"flush_l2":False,
-                  "fixed_scene_step":False,"legacy_cloud_shader":False,"legacy_cloud_motion":False}
+                  "fixed_scene_step":False,"legacy_cloud_shader":False,"legacy_cloud_motion":False,
+                  "fullscreen":True}
 BENCH_LIVE = {"paused":2,"taa":3,"ao":4,"bloom":5,"balloons":6,"artifact_stress":7,
               "patterns":8,"gpu_profile":9,"hdr_stats":10,"camera":11,"lighting":12,
               "fullscreen":13}
@@ -241,7 +242,7 @@ def validate_benchmark_config(config, live=False):
             lo,hi=BENCH_INTS[k]
             if type(v) is not int or not (lo<=v<=hi or (k in ("width","height") and v==0)):
                 raise BridgeError("Benchmark numeric option outside allowed range")
-        elif k in BENCH_FLAGS or (live and k=="fullscreen"):
+        elif k in BENCH_FLAGS or k=="fullscreen":
             if type(v) is not bool:raise BridgeError("Benchmark flag must be boolean")
         else:raise BridgeError("Unknown benchmark option")
 
@@ -712,6 +713,26 @@ class Session:
                 print("Benchmark launch log:",launch_log,flush=True)
                 raise BridgeError("Benchmark exited during launch; inspect the local benchmark-launch.log")
             self.ready=(self.dir/"ready.txt").exists()
+            # Use the host's supported borderless transition (including
+            # Streamline FG suspension and swapchain reconfiguration).
+            # Do not advertise a successful fullscreen launch until observed.
+            if desired["fullscreen"]:
+                deadline=time.monotonic()+30
+                requested=False
+                while time.monotonic()<deadline and self.benchmark_running():
+                    self.check_stop()
+                    hwnd=benchmark_window(self.child.pid)
+                    if hwnd:
+                        state=benchmark_read_state(hwnd)
+                        if state["fullscreen"] and state.get("rendered_frame",True):
+                            break
+                        if not requested:
+                            if benchmark_message(hwnd,13,1)!=1:
+                                raise BridgeError("Benchmark rejected fullscreen launch")
+                            requested=True
+                    self.stop_event.wait(.2)
+                else:
+                    raise BridgeError("Benchmark did not reach fullscreen; inspect local launch log")
         elif op in ("benchmark_reset","benchmark_set"):
             if not self.benchmark_running():raise BridgeError("Benchmark is not running")
             hwnd=benchmark_window(self.child.pid)
@@ -1251,6 +1272,12 @@ def self_test():
     b={"session":sid,"id":2,"op":"benchmark_start","config":{"framegen":2,"dlss":"quality","fps":60}}
     assert validate_job(b,sid,1)==b
     assert benchmark_argv({"framegen":2,"dlss":"quality","fps":60})==["--dlss","quality","--fps","60","--framegen","2","--no-artifact-stress"]
+    assert BENCH_DEFAULTS["fullscreen"] is True
+    assert benchmark_argv({"fullscreen":True})==benchmark_argv({"fullscreen":False})
+    assert validate_job(b|{"config":{"fullscreen":False}},sid,1)["config"]["fullscreen"] is False
+    try:validate_benchmark_config({"fullscreen":1})
+    except BridgeError:pass
+    else:raise AssertionError("Non-boolean fullscreen accepted")
     assert benchmark_decode(0x36000000|1024|16)["camera"]=="static"
     live_sl=benchmark_argv({"dlss":"quality","framegen":2,"paused":True,"patterns":True,"hdr_stats":True,
                             "fixed_scene_step":True,"width":0,"height":0})
