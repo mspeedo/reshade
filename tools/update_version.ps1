@@ -8,7 +8,7 @@ Param(
 )
 
 $exists = Test-Path $path
-$version = 0,0,0,0
+$version = 6,8,0,0 # Explicit fallback: this diagnostic fork is pinned to upstream v6.8.0.
 
 # Get version from existing file
 if ($exists -and $(Get-Content $path | Out-String) -match "VERSION_FULL (\d+).(\d+).(\d+).(\d+)") {
