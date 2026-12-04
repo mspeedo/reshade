@@ -315,6 +315,9 @@ static bool reply(const fs::path& path,const std::string& body) {
 static void respond(LocalControl& c,bool ok,const std::string& message) {
     if(c.pending)reply(c.dir/(std::to_string(c.pending)+".result"),std::string(ok?"ok\n":"error\n")+message+"\n");
     c.pending=0;c.action.clear();
+    // A completed capture may have left a slow polling deadline. Resume
+    // transition polling immediately so the next resident switch is prompt.
+    if(c.pair||c.pairPreparing)c.poll=Clock::now();
 }
 static size_t controlIndex(const std::string& name) {
     for(size_t i=0;i<SettingCount;++i)if(name==settings[i].name)return i;
