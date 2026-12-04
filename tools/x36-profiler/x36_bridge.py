@@ -21,6 +21,7 @@ import time
 import threading
 import urllib.error
 import urllib.request
+import x36_benchmark as benchmark
 
 SOURCE = "mspeedo/QD-OLED-APL-FIXER"
 SHADER = "EOTF_Boost_X36.fx"
@@ -151,8 +152,31 @@ def validate_job(obj, session, last):
     if type(jid) is not int or jid <= last or jid > 1000000000:
         return None
     op = obj.get("op")
-    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload"):
+    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "batch"):
         raise BridgeError("Unsupported operation")
+    if op == "batch":
+        allowed = {"session","id","op","baseline","candidates","settings","seconds","warmup_ms","raw","repeat_promising","target_metric"}
+        if set(obj)-allowed:
+            raise BridgeError("Unknown batch fields")
+        baseline=obj.get("baseline")
+        candidates=obj.get("candidates")
+        if not isinstance(baseline,str) or not re.fullmatch(r"[a-f0-9]{40}",baseline):
+            raise BridgeError("Batch requires a full baseline commit SHA")
+        if not isinstance(candidates,list) or not 1<=len(candidates)<=5:
+            raise BridgeError("Batch accepts 1-5 candidates")
+        if any(not isinstance(x,str) or not re.fullmatch(r"[a-f0-9]{40}",x) for x in candidates):
+            raise BridgeError("Invalid batch candidate commit")
+        if baseline in candidates or len(set(candidates))!=len(candidates):
+            raise BridgeError("Batch commits must be distinct")
+        if type(obj.get("repeat_promising",True)) is not bool:
+            raise BridgeError("Invalid repeat flag")
+        target=obj.get("target_metric","technique_ms")
+        if not isinstance(target,str) or not re.fullmatch(r"technique_ms|pass:[A-Za-z0-9_]{1,64}",target):
+            raise BridgeError("Invalid target metric")
+        test={"session":session,"id":jid,"op":"test","shader_commit":baseline}
+        test.update({k:obj[k] for k in ("settings","seconds","warmup_ms","raw") if k in obj})
+        validate_job(test,session,last)
+        return obj
     if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw"}:
         raise BridgeError("Unknown job fields")
     if op == "reload":
@@ -238,7 +262,7 @@ class Mailbox:
     def put(self, name, data):
         if len(data)>450000:
             raise BridgeError("Mailbox file too large")
-        for attempt in range(3):
+        for attempt in range(6):
             old=self.get(name)
             body={"message":"X36 bridge: "+name, "branch":self.branch,
                   "content":base64.b64encode(data).decode("ascii")}
@@ -248,8 +272,12 @@ class Mailbox:
                 self.api("/contents/"+PREFIX+"/"+name, "PUT", body)
                 return
             except BridgeError as e:
-                if "HTTP 409" not in str(e) or attempt==2:
+                if not any("HTTP "+str(code) in str(e) for code in (409,429,502,503,504)) or attempt==5:
                     raise
+                delay=min(2.0,.2*(2**attempt))
+                if self.cancel_event is not None:
+                    if self.cancel_event.wait(delay):raise StopRequested()
+                else:time.sleep(delay)
     def status(self, obj):
         self.put("status.json",json_bytes(obj))
     def upload(self, name, data):
@@ -335,7 +363,16 @@ def profile_report(folder, root):
     report={"submitted":len(frames),"valid_without_overlay":len(valid),"statuses":dict(Counter(r["status"] for r in frames)),
             "metrics_ms":metrics,"first_settings":{k:valid[0].get(k,"") for k in RULES} if valid else {},
             "last_settings":{k:valid[-1].get(k,"") for k in RULES} if valid else {}}
-    return report,out.getvalue().encode(),files
+    fixed={"frame","read_frame","elapsed_ms","unix_us","previous_present_interval_ms","marker",
+           "overlay_open","status","technique_ms","sum_pass_ms","outside_pass_ms"}
+    context_keys=sorted(set(valid[0])-fixed) if valid else []
+    signature={k:valid[0].get(k,"") for k in context_keys} if valid else {}
+    stable=bool(valid) and all(all(r.get(k,"")==v for k,v in signature.items()) for r in valid)
+    data=benchmark.capture_metrics(valid,by_frame,names)
+    report["capture_context"]=signature
+    report["capture_context_stable"]=stable
+    report["robust_metrics_ms"]=benchmark.metric_stats(data)
+    return report,out.getvalue().encode(),files,{"data":data,"signature":signature,"stable":stable}
 
 # Locally selected log only: no arbitrary remote filesystem read.
 LOG_HEADER=re.compile(r"^(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d:\d{3}\s+\[\s*\d+\]\s+\|\s*(ERROR|WARN|INFO|DEBUG)\s*\|\s*(.*)$")
@@ -564,6 +601,15 @@ class Session:
             return {"status":"ok","restored":True}
         if op=="finish":
             return {"status":"ok","finish":True}
+        if op=="batch":
+            return self.execute_batch(job)
+        report,_=self.capture_test(job,"results/"+self.session+"/"+str(job["id"])+"/")
+        return report
+    def capture_test(self,job,base):
+        self.check_stop()
+        if self.recovery_reload:
+            self.local("reload")
+            self.recovery_reload=False
         commit=job.get("shader_commit")
         if commit:
             data=fetch_shader(commit)
@@ -582,10 +628,9 @@ class Session:
             self.local(command,timeout=10)
         seconds=job.get("seconds",10);warm=job.get("warmup_ms",1000)
         folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
-        report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
+        report,compact,raw,analysis=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
         if report["valid_without_overlay"]==0:
             raise BridgeError("No valid gameplay timing samples")
-        base="results/"+self.session+"/"+str(job["id"])+"/"
         # Write summary first, so it remains accessible even if optional raw transfer fails.
         report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
                        "requested_settings":settings,"seconds":seconds,"warmup_ms":warm})
@@ -593,7 +638,73 @@ class Session:
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
         if job.get("raw",False):
             report["raw_files"]={n:self.box.upload(base+n,data) for n,data in raw.items()}
-        return report
+        return report,analysis
+    def execute_batch(self,job):
+        root="results/"+self.session+"/"+str(job["id"])+"/"
+        seconds=job.get("seconds",10);warm=job.get("warmup_ms",2000)
+        settings=job.get("settings",{})
+        target=job.get("target_metric","technique_ms")
+        baseline=job["baseline"];candidates=job["candidates"]
+        max_runs=1+len(candidates)*(4 if job.get("repeat_promising",True) else 2)
+        minimum=(1+2*len(candidates))*(seconds+warm/1000+3)+20
+        if self.end-time.monotonic()<minimum:
+            raise BridgeError("Not enough session time for complete initial batch")
+        steps=[];comparisons=[]
+        error=None
+        def capture(commit,label):
+            self.check_stop()
+            if len(steps)>=max_runs or self.end-time.monotonic()<seconds+warm/1000+15:
+                raise BridgeError("Batch capture budget or remaining session time exhausted")
+            index=len(steps)+1
+            base=root+"steps/"+str(index).zfill(2)+"/"
+            print("Batch capture",index,label,commit[:12],flush=True)
+            test={"shader_commit":commit,"settings":settings,"seconds":seconds,"warmup_ms":warm,
+                  "raw":job.get("raw",False)}
+            self.local("restore",timeout=10)
+            report,analysis=self.capture_test(test,base)
+            step={"index":index,"label":label,"shader_commit":commit,"shader_sha256":report["shader_sha256"],
+                  "summary":PREFIX+"/"+base+"summary.json","timing_files":report["timing_files"],
+                  "valid_without_overlay":report["valid_without_overlay"],
+                  "metrics_ms":report["metrics_ms"]}
+            if "compiled_shader_stats" in report:step["compiled_shader_stats"]=report["compiled_shader_stats"]
+            if "raw_files" in report:step["raw_files"]=report["raw_files"]
+            steps.append(step)
+            self.box.put(root+"progress.json",json_bytes({"completed_steps":len(steps),
+                         "last_step":index,"comparisons":len(comparisons)}))
+            if not analysis["stable"]:
+                raise BridgeError("Capture context changed during batch run")
+            return analysis,index
+        restored=False
+        try:
+            a,ai=capture(baseline,"A")
+            for candidate in candidates:
+                b,bi=capture(candidate,"B")
+                c,ci=capture(baseline,"A")
+                first=benchmark.compare(a,b,c,target)
+                first["steps"]=[ai,bi,ci]
+                item={"shader_commit":candidate,"initial":first,"decision":first["decision"]}
+                comparisons.append(item)
+                if first["decision"]=="promising" and job.get("repeat_promising",True):
+                    if self.end-time.monotonic()>=2*(seconds+warm/1000+8)+20:
+                        b2,bi2=capture(candidate,"B_repeat")
+                        c2,ci2=capture(baseline,"A_repeat")
+                        repeat=benchmark.compare(c,b2,c2,target)
+                        repeat["steps"]=[ci,bi2,ci2]
+                        item["repeat"]=repeat
+                        item["decision"]="repeatable_gain" if repeat["decision"]=="promising" else "not_repeatable"
+                        c,ci=c2,ci2
+                    else:item["decision"]="promising_not_repeated"
+                a,ai=c,ci
+                self.box.put(root+"comparisons.json",json_bytes(comparisons))
+        except (BridgeError,OSError,ValueError,KeyError) as e:
+            error=str(e) if isinstance(e,BridgeError) else type(e).__name__
+        finally:
+            if not self.stop_event.is_set() and time.monotonic()<self.end:
+                self.restore()
+                restored=True
+        return {"status":"error" if error else "ok","message":error,"baseline":baseline,
+                "target_metric":target,"steps":steps,"comparisons":comparisons,
+                "restored":restored,"completed_captures":len(steps)}
     def loop(self):
         last=0
         while not self.stop_event.is_set() and time.monotonic()<self.end:
@@ -704,6 +815,15 @@ def self_test():
             finally:first.release()
             second.acquire();second.release()
             assert guard_path.exists()
+    benchmark.self_test()
+    batch={"session":sid,"id":2,"op":"batch","baseline":"b"*40,"candidates":["c"*40],"seconds":3}
+    assert validate_job(batch,sid,1)==batch
+    for bad in [{"candidates":[]},{"candidates":["b"*40]},{"candidates":["../x"]},
+                {"candidates":["c"*40]*6},{"settings":{"Other":1}},
+                {"target_metric":"../x"},{"repeat_promising":1},{"seconds":31},{"path":"C:/"}]:
+        try:validate_job(batch|bad,sid,1)
+        except BridgeError:pass
+        else:raise AssertionError("Unsafe batch accepted")
     assert summarize([1,2,3])["median"]==2
     sample="12:00:00:001 [ 1234] | INFO  | unrelated\n12:00:00:002 [ 1234] | ERROR | Failed to compile 'X.fx':\nX.fx(10, 4): error X3000\n12:00:00:003 [ 1234] | WARN  | Successfully compiled 'Y.fx' with warnings:\nwarning X4000\n12:00:00:004 [ 1234] | INFO  | unrelated secret"
     diag=compiler_diagnostics(sample)
