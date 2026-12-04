@@ -248,7 +248,7 @@ result.json of each operation before issuing another. Examples (replace SESSION)
     {"session":"SESSION","id":1,"op":"benchmark_status"}
     {"session":"SESSION","id":2,"op":"compare","shader_commit":"FULL_SHA","rounds":5,"seconds":5,"config":{"mode":"pq","width":3440,"height":1440,"fps":120,"dlss":"quality","framegen":2,"camera":"static"}}
     {"session":"SESSION","id":3,"op":"compare","shader_commit":"OTHER_FULL_SHA","rounds":5,"seconds":5}
-    {"session":"SESSION","id":4,"op":"test","shader_commit":"THIRD_FULL_SHA","seconds":5}
+    {"session":"SESSION","id":4,"op":"test","shader_commit":"THIRD_FULL_SHA","seconds":5,"close_after":true}
     {"session":"SESSION","id":5,"op":"benchmark_restart","config":{"dlss":"off","framegen":1,"fps":120}}
     {"session":"SESSION","id":6,"op":"benchmark_set","config":{"paused":true,"camera":"static","lighting":"daylight","artifact_stress":true}}
     {"session":"SESSION","id":7,"op":"benchmark_close"}
@@ -322,17 +322,26 @@ profiler command. The experimental host phase interface is no longer used.
 Direct fullscreen startup requires the updated benchmark host and bridge.
 
 There is one benchmark lifecycle: a successful test or compare automatically
-starts the owned process if stopped, then keeps it running for subsequent jobs.
-The agent must issue benchmark_close when measurements are complete (or finish
-to close the entire bridge). Session expiry and local shutdown also close it.
-A failed measurement closes the owned process and attempts verified restoration
-before another job. Compare jobs restore A and remove the reserved candidate
-source before uploading, but do not close the process. Subsequent comparisons
+starts the owned process if stopped, then keeps it running for subsequent jobs
+by default. Prefer close_after=true on the final test or compare of each
+candidate round, when status advertises benchmark_close_after=true. This
+boolean defaults to false. The bridge closes its owned benchmark and verifies
+the session original shader before uploading timing files; it leaves the
+mailbox session ready for future jobs. The measured PID remains in the report,
+with benchmark_closed=true and restored_original=true. If the last job was
+not marked close_after, issue benchmark_close immediately after the final
+measurement (or finish to close the entire bridge). Do not leave the benchmark
+running while analyzing results or developing another round of candidates.
+Session expiry and local shutdown also close it. A failed measurement closes
+the owned process and attempts verified restoration before another job.
+Compare jobs restore A and remove the reserved candidate source before
+uploading. Subsequent comparisons
 stage the next candidate and perform one discovery reload before priming; no
 reload between timed windows. Standalone test jobs use the canonical shader
 path and no pair preparation or baseline timing. If a standalone revision is
 requested while stopped, stage it before launch; otherwise reload the changed
-source in place. The measured candidate remains active after a successful test.
+source in place. The measured candidate remains active after a successful test
+unless close_after=true requests benchmark closure and original restoration.
 Omit shader_commit to measure the current canonical source. The first standalone
 replacement saves the current comparison baseline; the next compare restores
 that baseline before preparing B (this may require an extra targeted reload).
@@ -341,9 +350,11 @@ baseline. Explicit restore, benchmark_close, benchmark_restart and session
 shutdown restore the session original source as applicable. Never assume that
 an installed baseline equals main. Scoped per-job settings are restored after
 each benchmark test/compare, so temporary overrides do not leak to later jobs.
-Game mode never auto-launches or auto-closes a game; its legacy semantics remain.
-Reports include benchmark_pid, benchmark_reused and benchmark_closed; status
-advertises benchmark_persistent=true, benchmark_auto_close=false, and current
+Game mode never auto-launches or auto-closes a game; close_after=true is
+rejected in game mode. The close_after field is only valid on test/compare.
+Reports include benchmark_pid, benchmark_reused, close_after and benchmark_closed;
+status advertises benchmark_persistent=true, benchmark_auto_close=false,
+benchmark_close_after=true (capability, not a default), and current
 benchmark_running/benchmark_pid. Use matching bridge EXE and profiler add-on
 with job_settings_v1. The first test/compare can supply optional config to set
 launch settings without a preliminary benchmark_start; later jobs inherit that

@@ -162,7 +162,7 @@ def validate_job(obj, session, last):
         return obj
     if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "compare"):
         raise BridgeError("Unsupported operation")
-    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config"}:
+    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config", "close_after"}:
         raise BridgeError("Unknown job fields")
     if op == "reload":
         if set(obj)-{"session","id","op","shader_commit"}:
@@ -183,6 +183,8 @@ def validate_job(obj, session, last):
         if set(obj) != {"session", "id", "op"}:
             raise BridgeError("Unexpected job fields")
         return obj
+    if type(obj.get("close_after", False)) is not bool:
+        raise BridgeError("Invalid close_after flag")
     if "config" in obj:validate_benchmark_config(obj["config"])
     commit = obj.get("shader_commit")
     if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
@@ -869,6 +871,7 @@ class Session:
                          "benchmark_phase_sync":False,
                          "benchmark_scene_reset":self.benchmark is not None,
                          "benchmark_auto_close":False,
+                         "benchmark_close_after":self.benchmark is not None,
                          "benchmark_persistent":self.benchmark is not None,
                          "benchmark_running":self.benchmark_running(),
                          "benchmark_pid":self.child.pid if self.benchmark_running() else None,
@@ -956,8 +959,8 @@ class Session:
         raise BridgeError("X36 technique did not become active and render; inspect preset and compiler diagnostics")
 
     def close_benchmark_and_restore(self):
-        # Explicit close/restart, or a failed measurement. Successful jobs
-        # keep the owned benchmark alive. Restore canonical bytes after exit.
+        # Explicit close/restart, final measurement, or failed measurement.
+        # Restore canonical bytes after exit.
         if self.benchmark is None:return
         try:
             self.benchmark_stop(cleanup=self.stop_event.is_set() or time.monotonic()>=self.end)
@@ -966,6 +969,19 @@ class Session:
                 self.restore(cleanup=True)
                 self.remove_candidate()
                 self.standalone_base=None
+
+    def benchmark_measurement_end(self,job,reused):
+        # Record the measured PID before closing, not the subsequent idle PID.
+        result={"benchmark_pid":self.child.pid,"benchmark_reused":reused,
+                "benchmark_closed":False,"close_after":job.get("close_after",False)}
+        if job.get("close_after",False):
+            self.close_benchmark_and_restore()
+            if self.benchmark_running():
+                raise BridgeError("Benchmark closure not confirmed")
+            if self.original is None or sha(bounded_read(self.shader,MAX_SHADER))!=sha(self.original):
+                raise BridgeError("Original shader restoration not confirmed")
+            result.update({"benchmark_closed":True,"restored_original":True})
+        return result
 
     def prepare_standalone(self,job,running):
         commit=job.get("shader_commit")
@@ -1094,7 +1110,9 @@ class Session:
             self.local("pair_end",timeout=15,cleanup=True)
             if scene_hwnd and settings:self.local("restore_job",timeout=10,cleanup=True)
             self.remove_candidate()
-        # Keep the owned benchmark alive; A is active before network uploads.
+        # Restore A first, then optionally release GPU/display before any
+        # timing uploads. Keep the process alive by default.
+        benchmark_result=self.benchmark_measurement_end(job,not staged_before_launch) if scene_hwnd else {}
         # Upload only after all windows: no GitHub round trips between A/B captures.
         base="results/"+self.session+"/"+str(job["id"])+"/"
         for i,(report,(compact,raw)) in enumerate(zip(windows,pending),1):
@@ -1113,14 +1131,15 @@ class Session:
                 "candidate_staged_before_launch":staged_before_launch,"pair_reload_skipped":preloaded}
         if scene_hwnd:
             report["scene_workload"]=scene_workload
-            report.update({"benchmark_closed":False,"benchmark_pid":self.child.pid,
-                           "benchmark_reused":not staged_before_launch})
+            report.update(benchmark_result)
         self.box.put(base+"summary.json",json_bytes(report))
         return report
     def execute(self,job):
         self.check_stop()
         if "config" in job and job["op"] in ("test","compare") and self.benchmark is None:
             raise BridgeError("Benchmark config requires locally authorized benchmark mode")
+        if job.get("close_after",False) and self.benchmark is None:
+            raise BridgeError("close_after requires locally authorized benchmark mode")
         if self.benchmark is not None and job["op"] in ("test","compare"):
             running=self.benchmark_running()
             config=job.get("config",{})
@@ -1243,8 +1262,8 @@ class Session:
                 raise BridgeError("Shader source changed during test")
             if settings:self.local("restore_job",timeout=10)
             cold,reloaded=benchmark_test
-            report.update({"benchmark_closed":False,"benchmark_pid":self.child.pid,
-                           "benchmark_reused":not cold,"candidate_staged_before_launch":bool(cold and commit),
+            benchmark_result=self.benchmark_measurement_end(job,not cold)
+            report.update({**benchmark_result,"candidate_staged_before_launch":bool(cold and commit),
                            "shader_reload_performed":reloaded,"scene_reset":True,
                            "scene_workload":scene_workload,
                            "restored_baseline":self.standalone_base is None,
@@ -1347,6 +1366,17 @@ def self_test():
     sid="a"*32
     j={"session":sid,"id":1,"op":"test","shader_commit":"b"*40,"settings":{"EnableNeuralSharpen":True,"HDRSaturationPercent":120},"seconds":3}
     assert validate_job(j,sid,0)==j
+    assert validate_job(j|{"close_after":True},sid,0)["close_after"] is True
+    assert validate_job(j|{"close_after":False},sid,0)["close_after"] is False
+    assert validate_job(j|{"op":"compare","close_after":True},sid,0)["close_after"] is True
+    for bad in ({"close_after":1},{"close_after":"true"},{"close_after":None}):
+        try:validate_job(j|bad,sid,0)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid close_after accepted")
+    for op in ("status","finish","reload","benchmark_start","benchmark_close"):
+        try:validate_job({"session":sid,"id":1,"op":op,"close_after":True},sid,0)
+        except BridgeError:pass
+        else:raise AssertionError("close_after accepted on non-measurement operation")
     assert validate_job(j,sid,1) is None
     assert validate_job(j,"c"*32,0) is None
     for bad in [{"shader_commit":"../x"}, {"settings":{"Other":1}}, {"settings":{"NeuralSharpenIntensity":3}}, {"seconds":1000}, {"op":"shell"}, {"path":"C:/"}]:
@@ -1433,6 +1463,40 @@ def self_test():
         try:validate_job(b|bad,sid,1)
         except BridgeError:pass
         else:raise AssertionError("Unsafe benchmark request accepted")
+    # The final-measurement helper preserves the measured PID and only
+    # reports closure after process exit and verified original bytes.
+    from types import SimpleNamespace
+    with tempfile.TemporaryDirectory() as td:
+        shader=Path(td)/"test.fx";shader.write_bytes(b"candidate")
+        calls=[]
+        owner=SimpleNamespace(child=SimpleNamespace(pid=42),shader=shader,original=b"original")
+        owner.benchmark_running=lambda:owner.child is not None
+        def close_measurement():
+            calls.append("close")
+            owner.child=None
+            shader.write_bytes(owner.original)
+        owner.close_benchmark_and_restore=close_measurement
+        assert Session.benchmark_measurement_end(owner,{},True)=={
+            "benchmark_pid":42,"benchmark_reused":True,"benchmark_closed":False,"close_after":False}
+        assert calls==[] and shader.read_bytes()==b"candidate"
+        final=Session.benchmark_measurement_end(owner,{"close_after":True},True)
+        assert final=={"benchmark_pid":42,"benchmark_reused":True,"benchmark_closed":True,
+                      "close_after":True,"restored_original":True}
+        assert calls==["close"] and not owner.benchmark_running()
+        owner.child=SimpleNamespace(pid=43)
+        owner.close_benchmark_and_restore=lambda:None
+        try:Session.benchmark_measurement_end(owner,{"close_after":True},False)
+        except BridgeError:pass
+        else:raise AssertionError("Unconfirmed benchmark closure reported as successful")
+        owner.close_benchmark_and_restore=lambda:setattr(owner,"child",None)
+        shader.write_bytes(b"candidate")
+        try:Session.benchmark_measurement_end(owner,{"close_after":True},False)
+        except BridgeError:pass
+        else:raise AssertionError("Unrestored original reported as restored")
+    game=SimpleNamespace(benchmark=None,check_stop=lambda:None)
+    try:Session.execute(game,{"op":"test","close_after":True})
+    except BridgeError:pass
+    else:raise AssertionError("Game close_after accepted")
     # Persistent launch ordering, reuse, standalone dispatch and failure cleanup.
     from types import SimpleNamespace
     events=[]
