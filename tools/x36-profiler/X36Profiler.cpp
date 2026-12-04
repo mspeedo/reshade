@@ -227,6 +227,10 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
                 if(!s->control.session.empty()) {
                     if(std::string(effect)!=activeEffect(s->control))return false;
                     if(rt->find_technique(activeEffect(s->control),activeTechnique(s->control)).handle!=tech.handle)return false;
+                } else {
+                    // Preserve manual X36 capture behavior on a generic DLL.
+                    // Other consumers can select any technique through the ABI.
+                    if(rt->find_technique(effect,TargetTechnique).handle!=tech.handle)return false;
                 }
                 s->effectName=effect;s->target=tech;
                 for(size_t i=0;i<SettingCount;++i)
@@ -886,9 +890,13 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID) {
     if(reason==DLL_PROCESS_ATTACH) {
         if(!reshade::register_addon(mod))return FALSE;
         auto module=reshade::internal::get_reshade_module_handle();
-        registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"X36ProfilerSetCallback"));
+        registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"ReShadeProfilerSetCallback"));
+        if(!registerBridge)
+            registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"X36ProfilerSetCallback"));
         using PairVersion=unsigned(*)();
-        const auto version=reinterpret_cast<PairVersion>(GetProcAddress(module,"X36ProfilerPairVersion"));
+        auto version=reinterpret_cast<PairVersion>(GetProcAddress(module,"ReShadeProfilerVersion"));
+        if(!version)
+            version=reinterpret_cast<PairVersion>(GetProcAddress(module,"X36ProfilerPairVersion"));
         pairTimestampAvailable=version&&version()>=1;
         if(registerBridge)registerBridge(callback);
         reshade::register_event<reshade::addon_event::init_effect_runtime>(init);

@@ -365,3 +365,19 @@ The bridge workflow builds the instrumented DLL from its current source
 rather than copying the old profiler artifact. Update ReShade64.dll (installed
 as dxgi.dll for the benchmark), X36Profiler.addon64 and X36Bridge.exe together.
 No benchmark host update is required.
+
+Generic timestamp ABI: ReShadeProfilerSetCallback and ReShadeProfilerVersion
+are shader-independent. For every eligible rendered technique, phase 0 asks
+the subscriber whether to collect the existing whole-technique and pass
+timestamps. Only accepted requests enable the corresponding statistics
+queries (ordinary Statistics-panel collection remains unchanged). Phases
+1 and 2 provide readback and submission metadata for the chosen technique.
+No shader name or file name is hardcoded in the runtime; the previous
+64-pass runtime limit is removed, with inline storage for up to 64 names
+and dynamic storage above it. The existing base-permutation and valid
+timestamp heap/frequency requirements still apply. The private ABI supports
+one registered callback, which may dispatch to multiple technique collectors.
+Legacy X36 exports remain compatible. The X36 add-on still deliberately
+selects one X36 variant and caps capture at 64 passes; remote mailbox scope
+is unchanged. Generic multi-technique aggregation would require a separate
+consumer implementation, not another runtime patch.

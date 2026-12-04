@@ -38,6 +38,10 @@ jobs:
           if errorlevel 1 exit /b 1
           dumpbin /exports dist\ReShade64.dll | findstr X36ProfilerPairVersion
           if errorlevel 1 exit /b 1
+          dumpbin /exports dist\ReShade64.dll | findstr ReShadeProfilerSetCallback
+          if errorlevel 1 exit /b 1
+          dumpbin /exports dist\ReShade64.dll | findstr ReShadeProfilerVersion
+          if errorlevel 1 exit /b 1
       - name: Test and package bridge
         shell: pwsh
         run: |

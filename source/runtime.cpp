@@ -8,12 +8,18 @@
 #if RESHADE_GUI && RESHADE_ADDON
 #include "../tools/x36-profiler/ProfileBridge.hpp"
 #include <atomic>
-static std::atomic<X36ProfileCallback> x36_profile_callback{nullptr};
-// Capability marker for the add-on: both resident X36 names are instrumented.
+static std::atomic<ReShadeProfileCallback> profile_callback{nullptr};
+// Generic optional diagnostic ABI. Technique selection belongs to the consumer.
+extern "C" __declspec(dllexport) unsigned ReShadeProfilerVersion() { return 1; }
+extern "C" __declspec(dllexport) void ReShadeProfilerSetCallback(ReShadeProfileCallback callback)
+{
+	profile_callback.store(callback, std::memory_order_release);
+}
+// Compatibility exports for existing X36 profiler add-ons.
 extern "C" __declspec(dllexport) unsigned X36ProfilerPairVersion() { return 1; }
 extern "C" __declspec(dllexport) void X36ProfilerSetCallback(X36ProfileCallback callback)
 {
-	x36_profile_callback.store(callback, std::memory_order_release);
+	ReShadeProfilerSetCallback(callback);
 }
 #endif
 #include "effect_parser.hpp"
@@ -4088,18 +4094,18 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 	// Optional diagnostic add-on consumes the existing timestamp stream, with
 	// no extra GPU queries or shader passes compared with the Statistics panel.
 #if RESHADE_ADDON
-	const bool x36_named_technique = tech.name == "EOTF_Boost_1D_APL_LUT" ||
-		(tech.name == "EOTF_Boost_1D_APL_LUT_BridgeCandidate" &&
-		 effect.source_file.filename() == L"EOTF_Boost_X36_BridgeCandidate.fx");
-	const auto x36_cb = x36_named_technique ? x36_profile_callback.load(std::memory_order_acquire) : nullptr;
-	const api::effect_technique x36_tech { reinterpret_cast<uintptr_t>(&tech) };
-	const uint32_t x36_pass_count = static_cast<uint32_t>(tech.permutations[permutation_index].passes.size());
-	const bool x36_capture = x36_cb && permutation_index == 0 && x36_pass_count <= 64 &&
-		x36_cb(this, x36_tech, 0, _frame_count, effect.query_heap.handle, 0, _timestamp_frequency, x36_pass_count, nullptr, nullptr);
+	const auto profiler_cb = profile_callback.load(std::memory_order_acquire);
+	const api::effect_technique profiler_tech { reinterpret_cast<uintptr_t>(&tech) };
+	const uint32_t profiler_pass_count = static_cast<uint32_t>(tech.permutations[permutation_index].passes.size());
+	// No effect/technique name filter: ask the subscriber for each eligible
+	// execution. A rejected request adds no timestamp queries or GPU work.
+	const bool profiler_capture = profiler_cb && permutation_index == 0 &&
+		_timestamp_frequency != 0 && effect.query_heap != 0 && profiler_pass_count != 0 &&
+		profiler_cb(this, profiler_tech, 0, _frame_count, effect.query_heap.handle, 0, _timestamp_frequency, profiler_pass_count, nullptr, nullptr);
 #else
-	const bool x36_capture = false;
+	const bool profiler_capture = false;
 #endif
-	const bool gather_gpu_statistics = (_gather_gpu_statistics || x36_capture) && _timestamp_frequency != 0 && effect.query_heap != 0 && permutation_index == 0;
+	const bool gather_gpu_statistics = (_gather_gpu_statistics || profiler_capture) && _timestamp_frequency != 0 && effect.query_heap != 0 && permutation_index == 0;
 
 	if (gather_gpu_statistics)
 	{
@@ -4110,9 +4116,9 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 		temp_mem<uint64_t> timestamps(query_count);
 		const bool timestamps_ready = _device->get_query_heap_results(effect.query_heap, api::query_type::timestamp, query_base_index, query_count, timestamps.p, sizeof(uint64_t));
 #if RESHADE_ADDON
-		if (x36_capture)
-			x36_cb(this, x36_tech, 1, _frame_count, effect.query_heap.handle, query_base_index, _timestamp_frequency,
-				x36_pass_count, timestamps_ready ? timestamps.p : nullptr, nullptr);
+		if (profiler_capture)
+			profiler_cb(this, profiler_tech, 1, _frame_count, effect.query_heap.handle, query_base_index, _timestamp_frequency,
+				profiler_pass_count, timestamps_ready ? timestamps.p : nullptr, nullptr);
 #endif
 		if (timestamps_ready)
 		{
@@ -4127,13 +4133,13 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 		}
 
 #if RESHADE_ADDON
-		if (x36_capture)
+		if (profiler_capture)
 		{
-			const char *names[64] = {};
-			for (uint32_t i = 0; i < x36_pass_count; ++i)
-				names[i] = tech.permutations[0].passes[i].name.c_str();
-			x36_cb(this, x36_tech, 2, _frame_count, effect.query_heap.handle, query_base_index, _timestamp_frequency,
-				x36_pass_count, nullptr, names);
+			temp_mem<const char *, 64> names(profiler_pass_count);
+			for (uint32_t i = 0; i < profiler_pass_count; ++i)
+				names.p[i] = tech.permutations[0].passes[i].name.c_str();
+			profiler_cb(this, profiler_tech, 2, _frame_count, effect.query_heap.handle, query_base_index, _timestamp_frequency,
+				profiler_pass_count, nullptr, names.p);
 		}
 #endif
 		cmd_list->end_query(effect.query_heap, api::query_type::timestamp, query_base_index);
