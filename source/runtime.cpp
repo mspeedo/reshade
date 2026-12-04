@@ -5,6 +5,15 @@
 
 #include "runtime.hpp"
 #include "runtime_internal.hpp"
+#if RESHADE_GUI && RESHADE_ADDON
+#include "../tools/x36-profiler/ProfileBridge.hpp"
+#include <atomic>
+static std::atomic<X36ProfileCallback> x36_profile_callback{nullptr};
+extern "C" __declspec(dllexport) void X36ProfilerSetCallback(X36ProfileCallback callback)
+{
+	x36_profile_callback.store(callback, std::memory_order_release);
+}
+#endif
 #include "effect_parser.hpp"
 #include "effect_codegen.hpp"
 #include "effect_preprocessor.hpp"
@@ -4074,7 +4083,18 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 
 #if RESHADE_GUI
 	uint32_t query_base_index = 0;
-	const bool gather_gpu_statistics = _gather_gpu_statistics && _timestamp_frequency != 0 && effect.query_heap != 0 && permutation_index == 0;
+	// Optional diagnostic add-on consumes the existing timestamp stream, with
+	// no extra GPU queries or shader passes compared with the Statistics panel.
+#if RESHADE_ADDON
+	const auto x36_cb = tech.name == "EOTF_Boost_1D_APL_LUT" ? x36_profile_callback.load(std::memory_order_acquire) : nullptr;
+	const api::effect_technique x36_tech { reinterpret_cast<uintptr_t>(&tech) };
+	const uint32_t x36_pass_count = static_cast<uint32_t>(tech.permutations[permutation_index].passes.size());
+	const bool x36_capture = x36_cb && permutation_index == 0 && x36_pass_count <= 64 &&
+		x36_cb(this, x36_tech, 0, _frame_count, effect.query_heap.handle, 0, _timestamp_frequency, x36_pass_count, nullptr, nullptr);
+#else
+	const bool x36_capture = false;
+#endif
+	const bool gather_gpu_statistics = (_gather_gpu_statistics || x36_capture) && _timestamp_frequency != 0 && effect.query_heap != 0 && permutation_index == 0;
 
 	if (gather_gpu_statistics)
 	{
@@ -4082,8 +4102,14 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 		query_base_index = tech.query_base_index + (_frame_count % 4) * query_count;
 
 		// Evaluate queries from oldest frame in queue
-		if (temp_mem<uint64_t> timestamps(query_count);
-			_device->get_query_heap_results(effect.query_heap, api::query_type::timestamp, query_base_index, query_count, timestamps.p, sizeof(uint64_t)))
+		temp_mem<uint64_t> timestamps(query_count);
+		const bool timestamps_ready = _device->get_query_heap_results(effect.query_heap, api::query_type::timestamp, query_base_index, query_count, timestamps.p, sizeof(uint64_t));
+#if RESHADE_ADDON
+		if (x36_capture)
+			x36_cb(this, x36_tech, 1, _frame_count, effect.query_heap.handle, query_base_index, _timestamp_frequency,
+				x36_pass_count, timestamps_ready ? timestamps.p : nullptr, nullptr);
+#endif
+		if (timestamps_ready)
 		{
 			const uint64_t tech_duration = timestamps[1] - timestamps[0];
 			tech.average_gpu_duration.append(tech_duration * 1'000'000'000ull / _timestamp_frequency);
@@ -4095,6 +4121,16 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 			}
 		}
 
+#if RESHADE_ADDON
+		if (x36_capture)
+		{
+			const char *names[64] = {};
+			for (uint32_t i = 0; i < x36_pass_count; ++i)
+				names[i] = tech.permutations[0].passes[i].name.c_str();
+			x36_cb(this, x36_tech, 2, _frame_count, effect.query_heap.handle, query_base_index, _timestamp_frequency,
+				x36_pass_count, nullptr, names);
+		}
+#endif
 		cmd_list->end_query(effect.query_heap, api::query_type::timestamp, query_base_index);
 	}
 
