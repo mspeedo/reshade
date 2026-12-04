@@ -21,6 +21,9 @@
 #include <atomic>
 #include <sstream>
 #include <cctype>
+#include <d3dcompiler.h>
+#include <d3d11shader.h>
+#include <regex>
 
 extern "C" __declspec(dllexport) const char *NAME = "X36 Live GPU Profiler";
 extern "C" __declspec(dllexport) const char *DESCRIPTION = "Raw named pass and whole-technique GPU timestamps for EOTF Boost.";
@@ -56,6 +59,7 @@ struct LocalControl {
     fs::path dir;
     uint64_t last=0,pending=0;
     std::string action;
+    std::string compilerStats;
     bool reloadSeen=false,renderSeen=false;
     int profileSeconds=0,originalSeconds=20;
     Clock::time_point poll{},deadline{},warmup{};
@@ -81,6 +85,7 @@ struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     LocalControl control;
 };
 X36ProfileRegister registerBridge=nullptr;
+X36CompilerRegister registerCompiler=nullptr;
 static double ms(Clock::duration d) {return std::chrono::duration<double,std::milli>(d).count();}
 static double diff(uint64_t a,uint64_t b,uint64_t hz) {
     if(!hz)return std::numeric_limits<double>::quiet_NaN();
@@ -257,6 +262,74 @@ static void respond(LocalControl& c,bool ok,const std::string& message) {
     if(c.pending)reply(c.dir/(std::to_string(c.pending)+".result"),std::string(ok?"ok\n":"error\n")+message+"\n");
     c.pending=0;c.action.clear();
 }
+// No bytecode or assembly leaves the process. Numeric counts describe DXBC,
+// not NVIDIA's final machine instructions, physical registers or occupancy.
+static bool compilerCallback(effect_runtime* rt,const char* pass,const char* stage,
+    const void* code,size_t codeSize,const char* assembly,size_t assemblySize) {
+    auto* s=rt->get_private_data<State>();
+    if(!s||localOwner.load()!=rt||s->control.session.empty()||
+       s->control.action!="compiler_stats"||!s->control.pending)return false;
+    auto& c=s->control;
+    try {
+        if(!pass&&!stage) {
+            c.compilerStats="pass,stage,bytecode_bytes,reflection_available,instructions,temp_registers,temp_arrays,texture_samples,texture_loads,static_flow,dynamic_flow,barriers,interlocked,texture_stores,threads_x,threads_y,threads_z,shared_bytes\n";
+            return true;
+        }
+        if(!pass) {
+            const bool ok=reply(c.dir/(std::to_string(c.pending)+".compiler.csv"),c.compilerStats);
+            respond(c,ok,ok?"compiler_stats_ready":"Compiler statistics could not be saved");
+            return false;
+        }
+        if(c.compilerStats.size()>100000)return false;
+        // Exact shader pass name and stage originate from the active X36 effect.
+        if(!stage||!std::regex_match(pass,std::regex("[A-Za-z0-9_]{1,128}")))return true;
+        const auto lib=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        using ReflectFn=HRESULT(WINAPI*)(LPCVOID,SIZE_T,REFIID,void**);
+        auto reflect=lib?reinterpret_cast<ReflectFn>(GetProcAddress(lib,"D3DReflect")):nullptr;
+        ID3D11ShaderReflection* reflection=nullptr;
+        D3D11_SHADER_DESC desc={};
+        const bool ok=reflect&&code&&codeSize&&SUCCEEDED(reflect(code,codeSize,__uuidof(ID3D11ShaderReflection),reinterpret_cast<void**>(&reflection)))
+            &&reflection&&SUCCEEDED(reflection->GetDesc(&desc));
+        UINT x=0,y=0,z=0;
+        if(ok&&std::string(stage)=="cs")reflection->GetThreadGroupSize(&x,&y,&z);
+        if(reflection)reflection->Release();
+        if(lib)FreeLibrary(lib);
+        // DXBC disassembly declares groupshared memory in bytes (raw), or
+        // stride and element count (structured). Unsupported formats stay blank.
+        uint64_t shared=0;
+        bool sharedKnown=ok;
+        if(ok&&std::string(stage)=="cs") {
+            sharedKnown=assembly&&assemblySize&&assemblySize<=8*1024*1024;
+            if(sharedKnown) {
+                std::istringstream input(std::string(assembly,assemblySize));
+                std::string line;
+                const std::regex raw("^\\s*dcl_tgsm_raw\\s+g[0-9]+\\s*,\\s*([0-9]+)\\s*$");
+                const std::regex structured("^\\s*dcl_tgsm_structured\\s+g[0-9]+\\s*,\\s*([0-9]+)\\s*,\\s*([0-9]+)\\s*$");
+                while(std::getline(input,line)) {
+                    std::smatch m;
+                    if(std::regex_match(line,m,raw))shared+=std::stoull(m[1].str());
+                    else if(std::regex_match(line,m,structured))shared+=std::stoull(m[1].str())*std::stoull(m[2].str());
+                    else if(line.find("dcl_tgsm_")!=std::string::npos)sharedKnown=false;
+                }
+            }
+        }
+        std::ostringstream out;
+        out<<pass<<','<<stage<<','<<codeSize<<','<<int(ok);
+        if(ok) {
+            out<<','<<desc.InstructionCount<<','<<desc.TempRegisterCount<<','<<desc.TempArrayCount
+                <<','<<(uint64_t(desc.TextureNormalInstructions)+desc.TextureCompInstructions+desc.TextureBiasInstructions+desc.TextureGradientInstructions)
+                <<','<<desc.TextureLoadInstructions<<','<<desc.StaticFlowControlCount<<','<<desc.DynamicFlowControlCount
+                <<','<<desc.cBarrierInstructions<<','<<desc.cInterlockedInstructions<<','<<desc.cTextureStoreInstructions
+                <<','<<x<<','<<y<<','<<z<<',';
+            if(sharedKnown)out<<shared;
+        } else out<<",,,,,,,,,,,,,,";
+        out<<'\n';c.compilerStats+=out.str();
+        return true;
+    } catch(...) {
+        respond(c,false,"Compiler statistics unavailable");
+        return false;
+    }
+}
 static size_t controlIndex(const std::string& name) {
     for(size_t i=0;i<SettingCount;++i)if(name==settings[i].name)return i;
     return SettingCount;
@@ -419,6 +492,13 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         respond(c,true,status);return;
     }
+    if(op=="compiler_stats") {
+        std::string extra;
+        if(in>>extra||!registerCompiler||!rt->find_technique(TargetEffect,TargetTechnique).handle){
+            respond(c,false,"Compiler diagnostics unsupported or target missing");return;
+        }
+        c.compilerStats.clear();c.deadline=now+std::chrono::seconds(10);return;
+    }
     if(op=="reload") {
         // A missing technique can indicate a parser failure; full effect reload
         // lets ReShade rediscover it. No other effect files are changed.
@@ -535,6 +615,8 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID) {
         auto module=reshade::internal::get_reshade_module_handle();
         registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"X36ProfilerSetCallback"));
         if(registerBridge)registerBridge(callback);
+        registerCompiler=reinterpret_cast<X36CompilerRegister>(GetProcAddress(module,"X36CompilerSetCallback"));
+        if(registerCompiler)registerCompiler(compilerCallback);
         reshade::register_event<reshade::addon_event::init_effect_runtime>(init);
         reshade::register_event<reshade::addon_event::destroy_effect_runtime>(destroy);
         reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(reload);
@@ -543,6 +625,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID) {
         reshade::register_event<reshade::addon_event::reshade_open_overlay>(overlay);
         reshade::register_overlay(nullptr,drawSettings);
     } else if(reason==DLL_PROCESS_DETACH) {
+        if(registerCompiler)registerCompiler(nullptr);
         if(registerBridge)registerBridge(nullptr);
         reshade::unregister_addon(mod);
     }
