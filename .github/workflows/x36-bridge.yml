@@ -1,7 +1,7 @@
 name: Build X36 live bridge
 on:
   push:
-    branches: [test/x36-live-bridge]
+    branches: [test/x36-live-bridge-batch]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,28 +13,30 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - uses: microsoft/setup-msbuild@v2
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
-      - name: Fetch previously verified instrumented ReShade DLL
-        uses: actions/download-artifact@v4
-        with:
-          name: X36-Live-Profiler-win64
-          path: base
-          run-id: 47335766491
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build instrumented ReShade x64 with compiler diagnostics
+        shell: pwsh
+        run: |
+          msbuild ReShade.sln /m /p:Configuration=Release /p:Platform=64-bit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile bridge-aware profiler
         shell: cmd
         run: |
           mkdir dist
           cl /nologo /O2 /EHsc /std:c++17 /LD /I include /I deps\imgui /Fe:dist\X36Profiler.addon64 tools\x36-profiler\X36Profiler.cpp user32.lib
           if errorlevel 1 exit /b 1
-          copy /Y base\ReShade64.dll dist\
+          copy /Y bin\x64\Release\ReShade64.dll dist\
           if errorlevel 1 exit /b 1
           dumpbin /exports dist\ReShade64.dll | findstr X36ProfilerSetCallback
+          if errorlevel 1 exit /b 1
+          dumpbin /exports dist\ReShade64.dll | findstr X36CompilerSetCallback
           if errorlevel 1 exit /b 1
       - name: Test and package bridge
         shell: pwsh
@@ -54,6 +56,7 @@ jobs:
           Copy-Item tools/x36-profiler/BRIDGE.md dist/README-BRIDGE.md
           Copy-Item tools/x36-profiler/analyze_profile.py dist/
           Copy-Item tools/x36-profiler/x36_bridge.py dist/
+          Copy-Item tools/x36-profiler/x36_benchmark.py dist/
           Copy-Item tools/x36-profiler/Start-X36Bridge.bat dist/
           Remove-Item dist/*.exp,dist/*.lib -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
