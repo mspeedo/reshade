@@ -269,9 +269,21 @@ the presented-frame ratio. Older hosts omit these optional fields.
 benchmark_reset restarts the live scene timeline and frame index, invalidates
 TAA/DLSS history and shadow/frozen-frame caches without restarting the process;
 it confirms consumption of the reset by the render loop, not a completed GPU frame.
-Wait for warmup before measurement. For exact equal workload across shader windows,
-use the same configuration, a static scene, and A-B-A comparison; moving-scene
-windows are not automatically phase synchronized by compare.
+For benchmark-owned processes, compare now automatically uses phase-indexed
+windows with matching host and profiler builds. Each A/B window arms the profiler,
+resets scene time, jitter, shadow cache and TAA/DLSS history, then advances the
+scene by a fixed step of 1/requested render FPS (1/120 uncapped). warmup_ms and
+seconds become equal frame counts (ceil(warmup_ms*rate/1000), seconds*rate);
+actual elapsed duration may differ. The exact ordered host-frame sequence and
+submission multiplicity must match across all windows, or the comparison fails.
+The CSV includes host_epoch and host_frame. Reports include phase_synchronized,
+scene_step_fps, warmup_frames, sample_host_frames and per-window scene_phase.
+Ordinary game compares retain wall-clock windows; they cannot reset game state.
+Close overlays, disable H/G, reset zoom and avoid resizing/minimizing. Controls
+are locked during a phase window; normal interactive time resumes afterward.
+Private shader state is warmed, not forcibly cleared; FG callback attribution
+is host-submission based, not independent generated-frame identity. A window
+has a 230-second profiler deadline; lower the cap/duration for slow workloads.
 
 Start/restart config fields (omitted fields retain the previous configuration):
 
@@ -297,3 +309,10 @@ DLSS mode, FG multiplier, diagnostic flags) require benchmark_restart.
 Reference-test and image replay are not part of this protocol; it controls
 the landscape host. Older fixed-scene builds still support lifecycle and reset.
 Use matching current benchmark and bridge artifacts for the extended controls.
+
+Phase-aware comparisons require both updated artifacts: the benchmark host
+and X36Profiler.addon64 from the bridge build, plus X36Bridge.exe. The arm
+acknowledgement uses a per-command local .armed file under the existing
+lease directory; no new mailbox operations, shell, file access or game
+control are granted. A failed phase comparison is rejected, not silently
+downgraded to time-based profiling.

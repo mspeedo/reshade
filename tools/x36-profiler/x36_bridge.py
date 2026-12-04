@@ -520,7 +520,7 @@ def profile_report(folder, root):
     # Compact per-frame measurements include pass durations and inter-pass gaps.
     out=io.StringIO(newline="")
     cols=["frame","elapsed_ms","previous_present_interval_ms","marker","overlay_open","status","technique_ms",
-          "sum_pass_ms","outside_pass_ms",*RULES]
+          "sum_pass_ms","outside_pass_ms","host_epoch","host_frame",*RULES]
     writer=csv.writer(out)
     writer.writerow(cols+[n+suffix for n in names for suffix in ("_ms","_gap_before_ms")])
     for r in frames:
@@ -530,6 +530,25 @@ def profile_report(folder, root):
             "metrics_ms":metrics,"first_settings":{k:valid[0].get(k,"") for k in RULES} if valid else {},
             "last_settings":{k:valid[-1].get(k,"") for k in RULES} if valid else {}}
     return report,out.getvalue().encode(),files
+
+def phase_signature(raw,epoch,warm,count):
+    rows=list(csv.DictReader(io.StringIO(raw["frames.csv"].decode("utf-8-sig"))))
+    try:
+        if not rows or any(int(r["host_epoch"])!=epoch for r in rows):
+            raise ValueError("wrong host epoch")
+        indices=[int(r["host_frame"]) for r in rows]
+    except (ValueError,TypeError,KeyError):
+        raise BridgeError("Missing or invalid host phase attribution")
+    # Multiple generated-frame callbacks may share a host submission index.
+    # Require identical ordered multiplicity, not merely the same endpoints.
+    if indices!=sorted(indices) or sorted(set(indices))!=list(range(warm,warm+count)):
+        raise BridgeError("Phase capture missed or reordered host frames")
+    if len({(r.get("width"),r.get("height")) for r in rows})!=1:
+        raise BridgeError("Output dimensions changed during phase capture")
+    return {"first_host_frame":warm,"last_host_frame":warm+count-1,
+            "host_frames":count,"submissions":len(indices),
+            "sequence_sha256":sha(",".join(map(str,indices)).encode("ascii")),
+            "output_resolution":[int(rows[0]["width"]),int(rows[0]["height"])]}
 
 # Locally selected log only: no arbitrary remote filesystem read.
 LOG_HEADER=re.compile(r"^(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d:\d{3}\s+\[\s*\d+\]\s+\|\s*(ERROR|WARN|INFO|DEBUG)\s*\|\s*(.*)$")
@@ -608,6 +627,8 @@ class Session:
             (self.dir/name).unlink(missing_ok=True)
         for p in self.dir.glob("*.result"):
             if re.fullmatch(r"[0-9]+\.result",p.name):p.unlink(missing_ok=True)
+        for p in self.dir.glob("*.armed"):
+            if re.fullmatch(r"[0-9]+\.armed",p.name):p.unlink(missing_ok=True)
 
     def benchmark_stop(self,cleanup=False):
         if self.child is None:return
@@ -838,8 +859,9 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"shader_sha256":self.current_hash,
                          "bridge_protocol":3,"comparison_mode":"precompiled_pair_v1",
-                         "benchmark_control":self.benchmark is not None,**extra})
-    def local(self,command,timeout=65,cleanup=False):
+                         "benchmark_control":self.benchmark is not None,
+                         "benchmark_phase_sync":self.benchmark is not None,**extra})
+    def local(self,command,timeout=65,cleanup=False,on_armed=None):
         if not cleanup:self.check_stop()
         self.lease(cleanup)
         if self.benchmark is not None and not self.benchmark_running():
@@ -850,6 +872,7 @@ class Session:
         self.seq+=1
         atomic_write(self.dir/"command.txt",f"{self.seq} {command}\n".encode("ascii"))
         result=self.dir/(str(self.seq)+".result")
+        armed=self.dir/(str(self.seq)+".armed")
         deadline=time.monotonic()+timeout
         next_cleanup_lease=time.monotonic()+3
         while time.monotonic()<deadline:
@@ -858,6 +881,10 @@ class Session:
             if cleanup and now>=next_cleanup_lease:
                 self.lease(True)
                 next_cleanup_lease=now+3
+            if on_armed is not None and armed.exists():
+                if bounded_read(armed,64)!=b"armed\n":raise BridgeError("Invalid profiler arm acknowledgement")
+                on_armed()
+                on_armed=None
             if result.exists():
                 raw=bounded_read(result,32768).decode("utf-8",errors="strict").splitlines()
                 if len(raw)<2 or raw[0]!="ok":
@@ -888,8 +915,18 @@ class Session:
     def compare(self,job):
         # The canonical shader stays untouched throughout the pair.
         self.check_stop()
-        if "precompiled_pair_v1" not in self.local("status",timeout=10).split():
+        capabilities=self.local("status",timeout=10).split()
+        if "precompiled_pair_v1" not in capabilities:
             raise BridgeError("Install the updated comparison-aware profiler add-on")
+        phase_hwnd=None
+        if self.benchmark is not None:
+            phase_hwnd=benchmark_window(self.child.pid)
+            if not phase_hwnd or benchmark_message(phase_hwnd,19)!=0x38000000 or "host_phase_v1" not in capabilities:
+                raise BridgeError("Install matching phase-aware benchmark and profiler builds")
+            state=benchmark_read_state(phase_hwnd)
+            if state.get("hdr_stats") or state.get("gpu_profile") or state.get("inspection_zoom"):
+                raise BridgeError("Disable H/G diagnostics and reset zoom before synchronized comparisons")
+            phase_rate=self.benchmark_config.get("fps",120) or 120
         self.remove_candidate()
         original=bounded_read(self.shader,MAX_SHADER)
         if sha(original)!=self.current_hash:raise BridgeError("Baseline shader changed outside bridge")
@@ -906,6 +943,9 @@ class Session:
         seconds=job.get("seconds",5);warm=job.get("warmup_ms",3000)
         settings=job.get("settings",{})
         rounds=job.get("rounds",5)
+        if phase_hwnd:
+            warm_frames=(warm*phase_rate+999)//1000
+            sample_frames=seconds*phase_rate
         try:
             if settings:
                 self.local("set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
@@ -915,8 +955,26 @@ class Session:
                 label="A" if i%2==0 else "B"
                 print(f"Compare {i+1}/{rounds}: {label}",flush=True)
                 self.local("pair_select "+label,timeout=15)
-                folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
+                if phase_hwnd:
+                    epoch=self.seq+1
+                    def begin_phase():
+                        if benchmark_message(phase_hwnd,17,epoch)!=1:
+                            raise BridgeError("Benchmark refused synchronized scene reset; close diagnostics/zoom and keep window stable")
+                    try:
+                        folder=Path(self.local(f"profile_phase {epoch} {warm_frames} {sample_frames}",
+                                               timeout=235,on_armed=begin_phase))
+                    finally:
+                        if benchmark_message(phase_hwnd,18)!=1:
+                            raise BridgeError("Could not release benchmark phase mode")
+                else:
+                    folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
                 report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
+                if phase_hwnd:
+                    signature=phase_signature(raw,epoch,warm_frames,sample_frames)
+                    if windows and signature!=windows[0]["scene_phase"]:
+                        raise BridgeError("A/B windows have different host-frame submission sequences")
+                    report["scene_phase"]=signature
+                    report["host_epoch"]=epoch
                 # ReShade's raw metadata identifies the actual captured effect.
                 meta=raw["session.txt"].decode("utf-8-sig")
                 expected=SHADER if label=="A" else CANDIDATE
@@ -951,7 +1009,10 @@ class Session:
                 "candidate_commit":job["shader_commit"],"candidate_sha256":sha(candidate),
                 "candidate_loaded_sha256":sha(isolated),"isolated_textures":resources,
                 "seconds":seconds,"warmup_ms":warm,"rounds":rounds,"requested_settings":settings,
-                "windows":windows,"comparison":comparison_report(windows),"restored_baseline":True}
+                "windows":windows,"comparison":comparison_report(windows),"restored_baseline":True,
+                "phase_synchronized":bool(phase_hwnd)}
+        if phase_hwnd:
+            report.update({"scene_step_fps":phase_rate,"warmup_frames":warm_frames,"sample_host_frames":sample_frames})
         self.box.put(base+"summary.json",json_bytes(report))
         return report
     def execute(self,job):
@@ -1154,6 +1215,13 @@ def self_test():
     windows=[{"metrics_ms":{k:{"median":v} for k in ("technique_ms","sum_pass_ms","outside_pass_ms")}} for v in (.2,.17,.22)]
     assert abs(comparison_report(windows)["aggregate"]["technique_ms"]["median_saving_ms"]-.04)<1e-9
     assert summarize([1,2,3])["median"]==2
+    raw_phase={"frames.csv":b"host_epoch,host_frame,width,height\n7,10,3440,1440\n7,10,3440,1440\n7,11,3440,1440\n"}
+    assert phase_signature(raw_phase,7,10,2)["submissions"]==3
+    for bad_phase in (raw_phase["frames.csv"].replace(b"7,11",b"7,12"),
+                      raw_phase["frames.csv"].replace(b"7,11",b"8,11")):
+        try:phase_signature({"frames.csv":bad_phase},7,10,2)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid scene phase accepted")
     sample="12:00:00:001 [ 1234] | INFO  | unrelated\n12:00:00:002 [ 1234] | ERROR | Failed to compile 'X.fx':\nX.fx(10, 4): error X3000\n12:00:00:003 [ 1234] | WARN  | Successfully compiled 'Y.fx' with warnings:\nwarning X4000\n12:00:00:004 [ 1234] | INFO  | unrelated secret"
     diag=compiler_diagnostics(sample)
     assert "X3000" in diag and "X4000" in diag and "unrelated" not in diag

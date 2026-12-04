@@ -44,6 +44,8 @@ constexpr size_t SettingCount=sizeof(settings)/sizeof(settings[0]);
 constexpr size_t MaxFrames=100000;
 struct Row {
     uint64_t frame=0, readFrame=0, heap=0, freq=0;
+    uint32_t hostEpoch=0;
+    uint64_t hostFrame=0;
     uint32_t slot=0, count=0, w=0,h=0, marker=0;
     bool overlayOpen=false;
     int64_t unixUs=0;
@@ -73,6 +75,9 @@ struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     int seconds=20, drainFrames=0;
     uint32_t marker=0;
     uint64_t missingTechniqueFrames=0;
+    uint32_t phaseEpoch=0;
+    uint64_t phaseFirst=0,phaseEnd=0,phaseSubmission=0;
+    bool phaseSeen=false;
     bool submittedSincePresent=false;
     Clock::time_point start{}, lastPresent{};
     double presentInterval=0;
@@ -88,6 +93,15 @@ struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     LocalControl control;
 };
 X36ProfileRegister registerBridge=nullptr;
+// A host submission index is available only in the matching benchmark.
+// Never infer a host frame from wall-clock time or ReShade's counter.
+static bool hostPhase(uint32_t& epoch,uint64_t& frame) {
+    char value[80]={};
+    DWORD n=GetEnvironmentVariableA("X36_BENCH_PHASE",value,sizeof(value));
+    unsigned e=0;unsigned long long f=0;char extra=0;
+    if(!n||n>=sizeof(value)||std::sscanf(value,"%u %llu %c",&e,&f,&extra)!=2||!e)return false;
+    epoch=e;frame=f;return true;
+}
 static double ms(Clock::duration d) {return std::chrono::duration<double,std::milli>(d).count();}
 static double diff(uint64_t a,uint64_t b,uint64_t hz) {
     if(!hz)return std::numeric_limits<double>::quiet_NaN();
@@ -119,7 +133,7 @@ static void save(effect_runtime* rt,State& s,const char* why) {
     frames<<std::fixed<<std::setprecision(9);passes<<std::fixed<<std::setprecision(9);
     frames<<"frame,read_frame,elapsed_ms,unix_us,previous_present_interval_ms,width,height,marker,overlay_open,status,timestamp_hz,technique_ms,sum_pass_ms,outside_pass_ms";
     for(const auto& v:settings)frames<<','<<v.name;
-    frames<<'\n';
+    frames<<",host_epoch,host_frame\n";
     passes<<"frame,pass_index,pass_name,start_ticks,end_ticks,start_relative_ms,end_relative_ms,pass_ms,gap_before_ms\n";
     size_t valid=0;
     for(const auto& row:s.rows) {
@@ -143,6 +157,8 @@ static void save(effect_runtime* rt,State& s,const char* why) {
         if(ok)frames<<total<<','<<sum<<','<<total-sum;
         else frames<<",,";
         for(double v:row.values){frames<<',';field(frames,v);}
+        frames<<',';if(row.hostEpoch)frames<<row.hostEpoch;
+        frames<<',';if(row.hostEpoch)frames<<row.hostFrame;
         frames<<'\n';
     }
     meta<<"Profiler schema: 1\nEffect: "<<s.effectName<<"\nTechnique: "<<
@@ -154,6 +170,7 @@ static void save(effect_runtime* rt,State& s,const char* why) {
         <<"D3D11: existing runtime frequency, no independent per-frame disjoint validation.\n"
         <<"CPU intervals: previous runtime present callback interval, not GPU render time. Unix time is CPU submission time.\n"
         <<"A blank setting means unavailable; no GPU texture readback or shader modifications.\n";
+    if(s.phaseEpoch)meta<<"Host phase epoch: "<<s.phaseEpoch<<"\nHost frame interval: "<<s.phaseFirst<<" "<<s.phaseEnd<<" (end exclusive)\n";
     for(size_t p=0;p<s.passNames.size();++p)meta<<"Pass "<<p<<": "<<s.passNames[p]<<'\n';
     frames.flush();passes.flush();meta.flush();
     const bool success=bool(frames)&&bool(passes)&&bool(meta);
@@ -167,6 +184,7 @@ static void stop(State& s) {
 static void start(State& s) {
     s.rows.clear();s.rows.reserve(8192);s.passNames.clear();s.pending.clear();s.target={};s.handles={};
     s.effectName.clear();s.output.clear();s.marker=0;s.missingTechniqueFrames=0;s.submittedSincePresent=false;
+    s.phaseEpoch=0;s.phaseFirst=s.phaseEnd=s.phaseSubmission=0;s.phaseSeen=false;
     s.recording=true;s.draining=false;s.drainFrames=0;s.start=Clock::now();s.status="Recording X36 GPU timestamps...";
 }
 static double settingValue(effect_runtime* rt,effect_uniform_variable h,char type) {
@@ -187,6 +205,18 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
     if(!s||(!s->recording&&!s->draining))return false;
     try {
         if(phase==0) {
+            if(s->phaseEpoch&&s->recording){
+                uint32_t epoch=0;uint64_t index=0;
+                if(!hostPhase(epoch,index)||epoch!=s->phaseEpoch){
+                    if(s->phaseSeen)stop(*s);
+                    else return false;
+                }else{
+                    s->phaseSeen=true;
+                    if(index>=s->phaseEnd)stop(*s);
+                    else if(index<s->phaseFirst)return false;
+                    else s->phaseSubmission=index;
+                }
+            }
             if(!heap||!hz||count==0||count>64)return false;
             if(!s->target.handle) {
                 // Capture one technique only. Filename need not be the canonical X36 name.
@@ -220,6 +250,11 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
             s->pending.erase(it);return true;
         }
         if(phase==2&&s->recording) {
+            if(s->phaseEpoch){
+                uint32_t epoch=0;uint64_t index=0;
+                if(!hostPhase(epoch,index)||epoch!=s->phaseEpoch||index!=s->phaseSubmission||
+                    index<s->phaseFirst||index>=s->phaseEnd){stop(*s);return true;}
+            }
             if(s->rows.size()>=MaxFrames){stop(*s);return true;}
             if(s->passNames.empty()) {
                 for(uint32_t i=0;i<count;++i)s->passNames.emplace_back(names[i]&&*names[i]?names[i]:"unnamed");
@@ -237,6 +272,7 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
             }
             s->submittedSincePresent=true;
             Row row;row.frame=frame;row.heap=heap;row.slot=slot;row.freq=hz;row.count=count;row.marker=s->marker;
+            if(s->phaseEpoch){row.hostEpoch=s->phaseEpoch;row.hostFrame=s->phaseSubmission;}
             row.elapsed=ms(Clock::now()-s->start);row.presentInterval=s->presentInterval;row.overlayOpen=s->overlay;
             row.unixUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
             rt->get_screenshot_width_and_height(&row.w,&row.h);
@@ -533,7 +569,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             return;
         }
         if(now>=c.deadline) {
-            if(c.action=="profile"&&s.recording)stop(s);
+            if((c.action=="profile"||c.action=="profile_phase")&&s.recording)stop(s);
             respond(c,false,"Local operation timed out");return;
         }
         if(c.action=="reload") {
@@ -556,7 +592,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             }
             return;
         }
-        if(c.action=="profile") {
+        if(c.action=="profile"||c.action=="profile_phase") {
             if(!s.recording&&!s.draining) {
                 s.seconds=c.originalSeconds;
                 if(c.pair&&!verifyPair(rt,c))respond(c,false,"Comparison invalidated by reload or settings change");
@@ -607,7 +643,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         std::string status=tech.handle?"technique_found":"technique_missing";
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
-        status+=" precompiled_pair_v1";
+        status+=" precompiled_pair_v1 host_phase_v1";
         respond(c,true,status);return;
     }
     if(op=="reload") {
@@ -640,6 +676,21 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             }
         }
         respond(c,true,"Settings applied and verified");return;
+    }
+    if(op=="profile_phase"){
+        uint32_t epoch=0,warm=0,count=0;std::string extra;
+        if(!(in>>epoch>>warm>>count)||(in>>extra)||!epoch||epoch>0x7fffffffu||warm>10000||!count||count>30000||
+            !c.pair||!verifyPair(rt,c)||s.overlay){
+            respond(c,false,"Invalid phase capture or pair not ready");return;
+        }
+        // Arm before acknowledging: the bridge then resets the host.
+        // Capture runs by host frame range, not by this wall-clock deadline.
+        s.seconds=0;start(s);s.phaseEpoch=epoch;s.phaseFirst=warm;s.phaseEnd=uint64_t(warm)+count;
+        c.deadline=now+std::chrono::seconds(230);
+        if(!reply(c.dir/(std::to_string(c.pending)+".armed"),"armed\n")){
+            stop(s);respond(c,false,"Could not acknowledge phase arm");
+        }
+        return;
     }
     if(op=="profile") {
         int seconds=0,warm=0;std::string extra;
@@ -697,7 +748,14 @@ static void present(effect_runtime* rt) {
         auto now=Clock::now();
         if(s->lastPresent.time_since_epoch().count())s->presentInterval=ms(now-s->lastPresent);
         s->lastPresent=now;
-        if(s->recording&&!s->submittedSincePresent)++s->missingTechniqueFrames;
+        if(s->recording&&s->phaseEpoch){
+            uint32_t epoch=0;uint64_t index=0;
+            if(hostPhase(epoch,index)&&epoch==s->phaseEpoch){
+                s->phaseSeen=true;
+                if(index>=s->phaseEnd)stop(*s);
+                else if(index>=s->phaseFirst&&!s->submittedSincePresent)++s->missingTechniqueFrames;
+            }else if(s->phaseSeen)stop(*s);
+        }else if(s->recording&&!s->submittedSincePresent)++s->missingTechniqueFrames;
         s->submittedSincePresent=false;
         controlTick(rt,*s,now);
         if(s->control.session.empty()&&!s->overlay&&rt->is_key_pressed(VK_F9)) {
