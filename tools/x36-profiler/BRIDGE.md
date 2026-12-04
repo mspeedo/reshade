@@ -346,3 +346,12 @@ confirmation is printed in the console. A pair_load failure occurs before
 any measurement scene reset. Install both updated X36Bridge.exe and
 X36Profiler.addon64 for the full fix. The existing instrumented ReShade DLL
 and benchmark executable remain compatible.
+
+First activation fix: ReShade queues GPU creation when enabling a compiled
+but not-yet-created candidate. Its find/enumerate APIs intentionally return
+no handles during this transient loading state. The profiler now verifies
+the immediate toggle with the already resolved handles and defers the
+full exclusive-technique check until the candidate actually renders.
+Both variants must still be resident, matched and verified before profiling.
+This fixes the premature "Pair candidate activation failed" gate without
+weakening the final checks.

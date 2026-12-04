@@ -444,10 +444,19 @@ static bool onlyPairEnabled(effect_runtime* rt,LocalControl& c) {
 static bool selectPair(effect_runtime* rt,LocalControl& c,char variant) {
     auto a=rt->find_technique(TargetEffect,TargetTechnique),b=rt->find_technique(CandidateEffect,CandidateTechnique);
     if(!a.handle||!b.handle)return false;
-    rt->set_technique_state(variant=='A'?b:a,false);
-    rt->set_technique_state(variant=='A'?a:b,true);
+    // Resolve both handles before enabling a not-yet-created technique.
+    // ReShade's enable_technique queues first-time GPU creation, making
+    // runtime::is_loading() true. find/enumerate APIs then return no
+    // handles until the queue drains, even though the toggle succeeded.
+    // get_technique_state on the already resolved handles remains valid.
+    const auto previous=variant=='A'?b:a;
+    const auto next=variant=='A'?a:b;
+    rt->set_technique_state(previous,false);
+    rt->set_technique_state(next,true);
     c.variant=variant;c.renderSeen=false;
-    return onlyPairEnabled(rt,c);
+    // Full exclusive-state verification is deferred until the technique
+    // really renders; never accept a measurement on this check alone.
+    return !rt->get_technique_state(previous)&&rt->get_technique_state(next);
 }
 static bool endPair(effect_runtime* rt,LocalControl& c) {
     if(!c.pair&&!c.pairPreparing&&c.variant=='A')return true;
@@ -571,6 +580,9 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                     problem=pairUniformProblem(rt,TargetEffect,c.pairSettings,true);
                     respond(c,false,"Pair baseline readback "+(problem.empty()?std::string("unavailable"):problem));return;
                 }
+                if(!onlyPairEnabled(rt,c)){
+                    respond(c,false,"Pair exclusive activation failed");return;
+                }
                 // A disabled compiled effect need not have created its
                 // GPU resources yet. Prime B first if pre-activation
                 // writes are not retained, and verify after it renders.
@@ -581,6 +593,9 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 c.action="pair_prime_b";return;
             }
             if(c.action=="pair_prime_b"){
+                if(!onlyPairEnabled(rt,c)){
+                    respond(c,false,"Pair exclusive activation failed");return;
+                }
                 if(!applyPairUniforms(rt,CandidateEffect,c.pairSettings)){
                     auto problem=pairUniformProblem(rt,CandidateEffect,c.pairSettings,true);
                     respond(c,false,"Pair candidate readback "+(problem.empty()?std::string("unavailable"):problem));return;
@@ -599,6 +614,9 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 c.action="pair_prime_a";return;
             }
             if(c.action=="pair_prime_a"){
+                if(!onlyPairEnabled(rt,c)){
+                    respond(c,false,"Pair exclusive activation failed");return;
+                }
                 if(!applyPairUniforms(rt,TargetEffect,c.pairSettings)){
                     auto problem=pairUniformProblem(rt,TargetEffect,c.pairSettings,true);
                     respond(c,false,"Pair baseline readback "+(problem.empty()?std::string("unavailable"):problem));return;
