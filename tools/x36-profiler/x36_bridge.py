@@ -1,0 +1,497 @@
+#!/usr/bin/env python3
+"""Manually launched, X36-only profiling bridge. No remote shell or arbitrary file access."""
+import argparse
+import base64
+import csv
+import getpass
+import hashlib
+import io
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import statistics
+import sys
+import time
+import threading
+import urllib.error
+import urllib.request
+
+SOURCE = "mspeedo/QD-OLED-APL-FIXER"
+SHADER = "EOTF_Boost_X36.fx"
+PREFIX = "x36-bridge"
+MAX_SHADER = 1024 * 1024
+MAX_REPLY = 32 * 1024 * 1024
+RULES = {
+    "EnableEOTFBoost": (0, 1, "b"),
+    "EnableHighlightDetailRecovery": (0, 1, "b"),
+    "EnableNeuralSharpen": (0, 1, "b"),
+    "EnableColorPreservingBoostMode": (0, 1, "b"),
+    "EnablePQHDRLUT": (0, 1, "b"),
+    "ShowOSD": (0, 1, "b"),
+    "NeuralSharpenIntensity": (0, 2, "f"),
+    "NeuralSharpenMotionBoost": (0, 2, "f"),
+    "TransitionSpeed": (0, 2, "f"),
+    "HDRSaturationPercent": (0, 150, "i"),
+    "APLMeasurementRate": (0, 240, "i"),
+    "MaxAPLBoostStrength": (0, 1, "f"),
+    "BoostRollOffShape": (.25, 4, "f"),
+}
+
+class BridgeError(Exception):
+    pass
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+def check_local(path):
+    # Reject symlinks/junctions for the controlled file and its parents.
+    for p in (path, *path.parents):
+        try:
+            s = p.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(s.st_mode) or getattr(s, "st_file_attributes", 0) & 0x400:
+            raise BridgeError("Reparse points are not supported in bridge paths")
+    return path
+
+def atomic_write(path, data):
+    tmp = path.with_name(path.name + "." + secrets.token_hex(8) + ".tmp")
+    try:
+        with tmp.open("xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(10):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(.05)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+
+def json_bytes(obj):
+    return (json.dumps(obj, indent=2, allow_nan=False) + "\n").encode()
+
+def bounded_read(path, limit):
+    check_local(path)
+    with path.open("rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise BridgeError("File exceeds bridge limit")
+    return data
+
+def validate_job(obj, session, last):
+    if not isinstance(obj, dict) or obj.get("session") != session:
+        return None
+    jid = obj.get("id")
+    if type(jid) is not int or jid <= last or jid > 1000000000:
+        return None
+    op = obj.get("op")
+    if op not in ("status", "test", "restore", "finish"):
+        raise BridgeError("Unsupported operation")
+    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw"}:
+        raise BridgeError("Unknown job fields")
+    if op != "test":
+        if set(obj) != {"session", "id", "op"}:
+            raise BridgeError("Only test accepts parameters")
+        return obj
+    commit = obj.get("shader_commit")
+    if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
+        raise BridgeError("Shader commit must be a full lowercase Git SHA")
+    settings = obj.get("settings", {})
+    if not isinstance(settings, dict) or len(settings) > len(RULES):
+        raise BridgeError("Invalid settings")
+    for name, value in settings.items():
+        if name not in RULES or type(value) not in (int, float, bool):
+            raise BridgeError("Unsupported setting")
+        lo, hi, kind = RULES[name]
+        if not math.isfinite(value) or not lo <= value <= hi or kind in ("i","b") and int(value) != value:
+            raise BridgeError("Setting outside allowed range")
+        if type(value) is bool and kind != "b":
+            raise BridgeError("Boolean supplied for numeric setting")
+    seconds, warm = obj.get("seconds", 10), obj.get("warmup_ms", 1000)
+    if type(seconds) is not int or not 1 <= seconds <= 30 or type(warm) is not int or not 0 <= warm <= 10000:
+        raise BridgeError("Invalid profile duration or warmup")
+    if type(obj.get("raw", False)) is not bool:
+        raise BridgeError("Invalid raw flag")
+    return obj
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise BridgeError("HTTP redirect refused")
+
+class Mailbox:
+    def __init__(self, repo, token):
+        if not re.fullmatch(r"mspeedo/[A-Za-z0-9_.-]+", repo):
+            raise BridgeError("Use a dedicated private repository in your mspeedo account")
+        self.repo, self.token = repo, token
+        self.opener = urllib.request.build_opener(NoRedirect())
+        meta = self.api("")
+        if not meta.get("private"):
+            raise BridgeError("Mailbox must be private")
+        self.branch = meta["default_branch"]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", self.branch):
+            raise BridgeError("Unsupported mailbox branch")
+        # Never use the shader or workbench repository as a job mailbox.
+        if repo.lower() in (SOURCE.lower(), "mspeedo/reshade", "mspeedo/workbench"):
+            raise BridgeError("Use a separate mailbox repository")
+    def api(self, suffix, method="GET", body=None, allow404=False):
+        req = urllib.request.Request(
+            "https://api.github.com/repos/" + self.repo + suffix,
+            data=json_bytes(body) if body is not None else None, method=method,
+            headers={"Authorization":"Bearer "+self.token, "Accept":"application/vnd.github+json",
+                     "X-GitHub-Api-Version":"2022-11-28","User-Agent":"X36Bridge/1"})
+        try:
+            with self.opener.open(req, timeout=10) as res:
+                data = res.read(2*1024*1024+1)
+                if len(data)>2*1024*1024:
+                    raise BridgeError("Mailbox response too large")
+                return json.loads(data)
+        except urllib.error.HTTPError as e:
+            if allow404 and e.code == 404:
+                return None
+            raise BridgeError("GitHub API HTTP "+str(e.code)) from None
+        except (urllib.error.URLError, TimeoutError):
+            raise BridgeError("GitHub connection failed") from None
+    def get(self, name):
+        return self.api("/contents/"+PREFIX+"/"+name+"?ref="+self.branch, allow404=True)
+    def request(self):
+        meta=self.get("request.json")
+        if meta is None:
+            return None
+        if meta.get("size", 0)>8192 or meta.get("encoding")!="base64":
+            raise BridgeError("Request file too large or invalid")
+        return json.loads(base64.b64decode(meta["content"]))
+    def put(self, name, data):
+        if len(data)>450000:
+            raise BridgeError("Mailbox file too large")
+        for attempt in range(3):
+            old=self.get(name)
+            body={"message":"X36 bridge: "+name, "branch":self.branch,
+                  "content":base64.b64encode(data).decode("ascii")}
+            if old is not None:
+                body["sha"]=old["sha"]
+            try:
+                self.api("/contents/"+PREFIX+"/"+name, "PUT", body)
+                return
+            except BridgeError as e:
+                if "HTTP 409" not in str(e) or attempt==2:
+                    raise
+    def status(self, obj):
+        self.put("status.json",json_bytes(obj))
+    def upload(self, name, data):
+        # Split on line boundaries, so connector clients can inspect text directly.
+        if len(data)>MAX_REPLY:
+            raise BridgeError("Profile data exceeds upload limit")
+        parts=[]
+        while data:
+            cut=min(400000,len(data))
+            if cut<len(data):
+                cut=data.rfind(b"\n",0,cut)+1
+                if cut<=0:
+                    raise BridgeError("Oversized log line")
+            parts.append(data[:cut]);data=data[cut:]
+        if not parts:
+            parts=[b""]
+        paths=[]
+        for i,part in enumerate(parts):
+            p=name if len(parts)==1 else name+".part"+str(i+1).zfill(3)
+            self.put(p,part);paths.append(PREFIX+"/"+p)
+        return paths
+
+def fetch_shader(commit):
+    if not re.fullmatch(r"[a-f0-9]{40}",commit):
+        raise BridgeError("Invalid source commit")
+    url="https://raw.githubusercontent.com/"+SOURCE+"/"+commit+"/Shaders/"+SHADER
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(url,timeout=10) as res:
+            data=res.read(MAX_SHADER+1)
+    except (urllib.error.URLError, TimeoutError):
+        raise BridgeError("Shader download failed") from None
+    if len(data)>MAX_SHADER or b"technique EOTF_Boost_1D_APL_LUT" not in data:
+        raise BridgeError("Unexpected shader file")
+    data.decode("utf-8-sig")
+    return data
+
+def percentile(values, p):
+    s=sorted(values)
+    i=(len(s)-1)*p
+    j=int(i)
+    return s[j]+(s[min(j+1,len(s)-1)]-s[j])*(i-j)
+
+def summarize(values):
+    if not values:
+        return None
+    return {"n":len(values),"mean":statistics.mean(values),"median":statistics.median(values),
+            "p95":percentile(values,.95),"p99":percentile(values,.99),"max":max(values),"min":min(values)}
+
+def profile_report(folder, root):
+    folder=check_local(folder)
+    if folder.parent.resolve()!=root.resolve() or not folder.is_dir():
+        raise BridgeError("Unexpected profiler output directory")
+    files={n:bounded_read(folder/n,MAX_REPLY) for n in ("frames.csv","passes.csv","session.txt")}
+    frames=list(csv.DictReader(io.StringIO(files["frames.csv"].decode("utf-8-sig"))))
+    passes=list(csv.DictReader(io.StringIO(files["passes.csv"].decode("utf-8-sig"))))
+    from collections import Counter, defaultdict
+    by_frame=defaultdict(dict)
+    for p in passes:
+        by_frame[p["frame"]][p["pass_name"]]=p
+    valid=[r for r in frames if r["status"]=="ok" and r.get("overlay_open","0")=="0"]
+    names=sorted({n for r in valid for n in by_frame[r["frame"]]})
+    metrics={}
+    for k in ("technique_ms","sum_pass_ms","outside_pass_ms","previous_present_interval_ms"):
+        metrics[k]=summarize([float(r[k]) for r in valid if r.get(k)])
+    metrics["passes"]={n:summarize([float(by_frame[r["frame"]][n]["pass_ms"]) for r in valid if n in by_frame[r["frame"]]]) for n in names}
+    h,m="HL_Extract_And_Bilateral_H","Main_Boost"
+    pairs=[(float(by_frame[r["frame"]][h]["pass_ms"]),float(by_frame[r["frame"]][m]["pass_ms"]))
+           for r in valid if h in by_frame[r["frame"]] and m in by_frame[r["frame"]]]
+    if pairs:
+        a,b=zip(*pairs)
+        metrics["hl_h_plus_main_ms"]=summarize([x+y for x,y in pairs])
+        try: metrics["hl_h_main_correlation"]=statistics.correlation(a,b)
+        except statistics.StatisticsError: metrics["hl_h_main_correlation"]=None
+    # Compact per-frame measurements include pass durations and inter-pass gaps.
+    out=io.StringIO(newline="")
+    cols=["frame","elapsed_ms","previous_present_interval_ms","marker","overlay_open","status","technique_ms",
+          "sum_pass_ms","outside_pass_ms",*RULES]
+    writer=csv.writer(out)
+    writer.writerow(cols+[n+suffix for n in names for suffix in ("_ms","_gap_before_ms")])
+    for r in frames:
+        p=by_frame[r["frame"]]
+        writer.writerow([r.get(k,"") for k in cols]+[p.get(n,{}).get(k,"") for n in names for k in ("pass_ms","gap_before_ms")])
+    report={"submitted":len(frames),"valid_without_overlay":len(valid),"statuses":dict(Counter(r["status"] for r in frames)),
+            "metrics_ms":metrics,"first_settings":{k:valid[0].get(k,"") for k in RULES} if valid else {},
+            "last_settings":{k:valid[-1].get(k,"") for k in RULES} if valid else {}}
+    return report,out.getvalue().encode(),files
+
+class Session:
+    def __init__(self,box,shader,pid,minutes):
+        self.box,self.shader,self.pid=box,shader,pid
+        self.root=check_local(Path(os.environ["LOCALAPPDATA"])/"X36Bridge")
+        self.root.mkdir(parents=True,exist_ok=True)
+        self.session=secrets.token_hex(16)
+        self.dir=self.root/self.session
+        self.dir.mkdir()
+        self.lock=self.root/"active.lock"
+        self.backup=shader.with_name("."+SHADER+".bridge-original.bak")
+        self.original=None
+        self.current_hash=None
+        self.end=time.monotonic()+minutes*60
+        self.expiry=int(time.time()+minutes*60)
+        self.seq=0
+        self.owns_lock=False
+        self.ready=False
+        self.heartbeat_stop=threading.Event()
+        self.heartbeat_thread=None
+        self.lease_lock=threading.Lock()
+    def lease(self,cleanup=False):
+        if not cleanup and time.monotonic()>=self.end:
+            raise BridgeError("Session expired")
+        expiry=min(self.expiry,int(time.time())+30) if not cleanup else int(time.time())+30
+        with self.lease_lock:
+            atomic_write(self.root/"lease.txt",f"{self.session} {self.pid} {expiry}\n".encode())
+    def heartbeat(self):
+        while not self.heartbeat_stop.wait(3):
+            try:self.lease()
+            except Exception:return
+    def start(self):
+        fd=os.open(self.lock,os.O_CREAT|os.O_EXCL|os.O_WRONLY)
+        self.owns_lock=True
+        with os.fdopen(fd,"w") as f:
+            f.write(self.session)
+        if self.backup.exists():
+            raise BridgeError("Previous backup exists; recover manually before starting")
+        data=bounded_read(self.shader,MAX_SHADER)
+        with self.backup.open("xb") as f:
+            f.write(data);f.flush();os.fsync(f.fileno())
+        self.original=data;self.current_hash=sha(data)
+        self.lease()
+        self.heartbeat_thread=threading.Thread(target=self.heartbeat,daemon=True);self.heartbeat_thread.start()
+        print("Waiting for the selected game runtime. Return to the game if minimized.")
+        deadline=time.monotonic()+60
+        while not (self.dir/"ready.txt").exists():
+            if time.monotonic()>deadline:
+                raise BridgeError("Game add-on did not connect")
+            self.lease();time.sleep(.5)
+        self.ready=True
+        self.local("status",timeout=10)
+        self.publish("ready",0)
+        print("Session:",self.session,flush=True)
+        print("Tell ChatGPT the mailbox repository and session ID. Keep the game running.",flush=True)
+    def publish(self,state,jid,**extra):
+        self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
+                         "expires_unix":self.expiry,"shader_sha256":self.current_hash,**extra})
+    def local(self,command,timeout=65,cleanup=False):
+        self.seq+=1
+        self.lease(cleanup)
+        atomic_write(self.dir/"command.txt",f"{self.seq} {command}\n".encode("ascii"))
+        result=self.dir/(str(self.seq)+".result")
+        deadline=time.monotonic()+timeout
+        while time.monotonic()<deadline:
+            self.lease(cleanup)
+            if result.exists():
+                raw=bounded_read(result,32768).decode("utf-8",errors="strict").splitlines()
+                if len(raw)<2 or raw[0]!="ok":
+                    raise BridgeError("Game add-on rejected or failed operation")
+                return raw[1]
+            time.sleep(.25)
+        raise BridgeError("Game add-on operation timed out")
+    def replace(self,data):
+        old=bounded_read(self.shader,MAX_SHADER)
+        if sha(old)!=self.current_hash:
+            raise BridgeError("Shader changed outside bridge; refusing to overwrite")
+        atomic_write(self.shader,data)
+        self.current_hash=sha(data)
+    def restore(self,cleanup=False):
+        if self.original is None:
+            return
+        if self.current_hash!=sha(self.original):
+            self.replace(self.original)
+            if self.ready:self.local("reload",cleanup=cleanup)
+        if self.ready:self.local("restore",timeout=10,cleanup=cleanup)
+    def execute(self,job):
+        if time.monotonic()>=self.end:raise BridgeError("Session expired")
+        op=job["op"]
+        if op=="status":
+            self.local("status",timeout=10)
+            return {"status":"ok"}
+        if op=="restore":
+            self.restore()
+            return {"status":"ok","restored":True}
+        if op=="finish":
+            return {"status":"ok","finish":True}
+        commit=job.get("shader_commit")
+        if commit:
+            data=fetch_shader(commit)
+            if sha(data)!=self.current_hash:
+                self.replace(data)
+                try:self.local("reload")
+                except BridgeError:
+                    # Roll back a failed compile before allowing another test.
+                    self.restore()
+                    raise BridgeError("Candidate failed reload; original restored")
+        settings=job.get("settings",{})
+        if settings:
+            command="set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
+            self.local(command,timeout=10)
+        seconds=job.get("seconds",10);warm=job.get("warmup_ms",1000)
+        folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
+        report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
+        if report["valid_without_overlay"]==0:
+            raise BridgeError("No valid gameplay timing samples")
+        base="results/"+self.session+"/"+str(job["id"])+"/"
+        # Write summary first, so it remains accessible even if optional raw transfer fails.
+        report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
+                       "requested_settings":settings,"seconds":seconds,"warmup_ms":warm})
+        self.box.put(base+"summary.json",json_bytes(report))
+        report["timing_files"]=self.box.upload(base+"timings.csv",compact)
+        if job.get("raw",False):
+            report["raw_files"]={n:self.box.upload(base+n,data) for n,data in raw.items()}
+        return report
+    def loop(self):
+        last=0
+        while time.monotonic()<self.end:
+            self.lease()
+            try:
+                obj=self.box.request()
+                job=validate_job(obj,self.session,last)
+            except (BridgeError,ValueError,TypeError) as e:
+                print("Mailbox read/validation:",str(e),flush=True)
+                time.sleep(3);continue
+            if job:
+                last=job["id"]
+                print("Running job",last,job["op"],flush=True)
+                self.publish("running",last)
+                try:
+                    result=self.execute(job)
+                except (BridgeError,OSError,ValueError,KeyError) as e:
+                    # Report only controlled error messages; never expose local filesystem paths.
+                    result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__}
+                    print("Job failed:",result["message"],flush=True)
+                result.update({"session":self.session,"id":last})
+                self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
+                if job["op"]=="finish":break
+                self.publish("ready",last,result="results/"+self.session+"/"+str(last)+"/result.json")
+            time.sleep(3)
+    def close(self):
+        if not self.owns_lock:return
+        self.heartbeat_stop.set()
+        if self.heartbeat_thread:self.heartbeat_thread.join()
+        restored=False
+        try:
+            self.restore(cleanup=True)
+            restored=self.original is not None and sha(bounded_read(self.shader,MAX_SHADER))==sha(self.original)
+        except Exception:
+            print("Automatic restore could not be fully confirmed. Original backup retained.",flush=True)
+        if restored and self.backup.exists():
+            self.backup.unlink()
+        (self.root/"lease.txt").unlink(missing_ok=True)
+        self.lock.unlink(missing_ok=True)
+        try:
+            self.publish("closed",0,original_restored=restored)
+        except Exception:
+            pass
+        print("Session closed. No more remote operations.",flush=True)
+
+def self_test():
+    sid="a"*32
+    j={"session":sid,"id":1,"op":"test","shader_commit":"b"*40,"settings":{"EnableNeuralSharpen":True,"HDRSaturationPercent":120},"seconds":3}
+    assert validate_job(j,sid,0)==j
+    assert validate_job(j,sid,1) is None
+    assert validate_job(j,"c"*32,0) is None
+    for bad in [{"shader_commit":"../x"}, {"settings":{"Other":1}}, {"settings":{"NeuralSharpenIntensity":3}}, {"seconds":1000}, {"op":"shell"}, {"path":"C:/"}]:
+        try: validate_job(j|bad,sid,0)
+        except BridgeError: pass
+        else: raise AssertionError("Unsafe job accepted")
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        p=Path(td)/"test.fx";atomic_write(p,b"original");atomic_write(p,b"new");assert p.read_bytes()==b"new"
+    assert summarize([1,2,3])["median"]==2
+    print("Bridge self-test passed")
+
+def main():
+    parser=argparse.ArgumentParser(description="Manual X36 shader profiling bridge")
+    parser.add_argument("--self-test",action="store_true")
+    args=parser.parse_args()
+    if args.self_test:
+        self_test();return
+    if os.name!="nt":raise BridgeError("Windows only")
+    folder=Path(sys.executable if getattr(sys,"frozen",False) else __file__).absolute().parent
+    shader=check_local(folder/SHADER)
+    if not shader.is_file():
+        raise BridgeError("Place the bridge beside EOTF_Boost_X36.fx")
+    print("X36 Bridge: only this shader and its supported ReShade settings can be changed.")
+    print("Private mailbox receives profile timing data. No screen captures, other files or shell access.")
+    repo=input("Private mailbox repository (mspeedo/name): ").strip()
+    token=getpass.getpass("Fine-grained GitHub token (mailbox Contents read/write): ").strip()
+    pid=int(input("Game process ID (Task Manager > Details): ").strip())
+    minutes=int(input("Session minutes (1-60, default 20): ").strip() or "20")
+    if not 1<=minutes<=60 or not 1<=pid<=0xffffffff or not token:
+        raise BridgeError("Invalid session settings")
+    if input("Type START to authorize this temporary session: ").strip()!="START":
+        return
+    box=Mailbox(repo,token)
+    session=Session(box,shader,pid,minutes)
+    try:
+        session.start();session.loop()
+    except KeyboardInterrupt:
+        print("\nStopping...")
+    finally:
+        session.close()
+
+if __name__=="__main__":
+    try: main()
+    except Exception as e:
+        print("Bridge error:",str(e))
+        if not getattr(sys,"frozen",False) or "--self-test" in sys.argv:
+            raise SystemExit(1)
+    if getattr(sys,"frozen",False) and "--self-test" not in sys.argv:
+        input("Press Enter to close.")

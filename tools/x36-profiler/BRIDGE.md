@@ -1,0 +1,78 @@
+# X36 Live Bridge (experimental)
+
+Run only while you want a profiling session. It is not a remote desktop agent:
+it has no listener, shell, arbitrary commands, directory browsing, screenshot
+upload, executable download or general PC access. It only operates on the
+canonical X36 shader and approved settings in a selected game's ReShade runtime.
+
+## One-time setup
+
+1. Make a new **private**, initialized GitHub repository in the mspeedo account
+   (for example mspeedo/x36-bridge-mailbox; add a README). Give your ChatGPT
+   GitHub connection access to it. Do not reuse a repository containing secrets.
+2. Create a fine-grained GitHub personal access token restricted to that one
+   repository with Contents read/write (Metadata read is automatic). Do not
+   paste the token into chat. Enter it only into the local bridge prompt.
+3. Back up the existing ReShade DLL and profiler add-on. Install the supplied
+   ReShade64.dll (rename to existing proxy DLL name, usually dxgi.dll) and
+   X36Profiler.addon64 in the game folder. This DLL is the previously built
+   6.8.0 profiler DLL. The add-on contains new local IPC support.
+4. Put X36Bridge.exe beside EOTF_Boost_X36.fx in the actual shader directory.
+   Launch the game, ensure the X36 technique is enabled. Run the bridge manually;
+   supply mailbox name, token, game PID (Task Manager > Details), session
+   duration, and type START. Return to the game. Tell ChatGPT the repo name
+   and printed session ID, never the token.
+
+The bridge displays status in a console. Closing normally with Ctrl+C or
+expiry restores the original shader and approved settings, with a reload
+confirmation. If the game crashes, the process is killed, or reload fails,
+the original file may require manual recovery from
+.EOTF_Boost_X36.fx.bridge-original.bak (in the shader directory). Stale
+%LOCALAPPDATA%\X36Bridge\active.lock can be removed only after confirming
+the previous bridge is not running. The add-on stops accepting commands
+after the local lease expires. Do not edit the shader concurrently.
+
+## Mailbox protocol (for ChatGPT)
+
+Read x36-bridge/status.json in the private mailbox. Write
+x36-bridge/request.json with the current session ID and increasing integer
+job ID. Use exactly one job at a time; wait for state ready or closed.
+Example:
+
+    {"session":"<32 hex session>","id":1,"op":"test",
+     "shader_commit":"<40 hex commit in mspeedo/QD-OLED-APL-FIXER>",
+     "settings":{"EnableNeuralSharpen":true,"HDRSaturationPercent":120,
+                 "NeuralSharpenMotionBoost":0},
+     "seconds":10,"warmup_ms":1000,"raw":false}
+
+Only Shaders/EOTF_Boost_X36.fx at that exact public repository commit can be
+downloaded. Omit shader_commit to keep the current file. Settings are
+allowlisted and bounded; unspecified settings stay unchanged. seconds is
+1-30, warmup_ms 0-10000. raw=true includes original profiler CSVs and session
+metadata. Default uploads summary and compact per-frame timings with all
+named pass durations and gaps. No game images are uploaded.
+
+Other operations:
+    {"session":"...","id":2,"op":"status"}
+    {"session":"...","id":3,"op":"restore"}
+    {"session":"...","id":4,"op":"finish"}
+
+Result: x36-bridge/results/<session>/<id>/result.json and summary.json
+(for tests), with referenced timing CSV paths. Raw CSVs are chunked at
+line boundaries. Read all parts in order. Never supply arbitrary paths.
+Use separate shader commits for experiments, always verify result
+shader_sha256 and settings. Do not submit a new job until previous finishes.
+
+## Limits
+
+A manually started session lasts 1-60 minutes; local lease renews for <=30s,
+bounded by the session deadline, except explicit local cleanup. The bridge
+only accepts requests for the active random session. Jobs are not automatically
+executed after the session closes. No credentials in files or requests.
+Anyone able to write to the dedicated private mailbox during the session
+can issue the allowed shader jobs, so restrict repository access. Shader
+experiments can still cause visual corruption, compilation failure, GPU
+hangs, or game crashes. Use offline/supported games and don't run other
+profilers simultaneously. ReShade timestamps are not hardware counters.
+No automatic user input, camera movement, or game process control.
+The user must keep the game rendering and position the test scene.
