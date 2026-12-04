@@ -9,9 +9,14 @@
 #include "../tools/x36-profiler/ProfileBridge.hpp"
 #include <atomic>
 static std::atomic<X36ProfileCallback> x36_profile_callback{nullptr};
+static std::atomic<X36CompilerCallback> x36_compiler_callback{nullptr};
 extern "C" __declspec(dllexport) void X36ProfilerSetCallback(X36ProfileCallback callback)
 {
 	x36_profile_callback.store(callback, std::memory_order_release);
+}
+extern "C" __declspec(dllexport) void X36CompilerSetCallback(X36CompilerCallback callback)
+{
+	x36_compiler_callback.store(callback, std::memory_order_release);
 }
 #endif
 #include "effect_parser.hpp"
@@ -4086,6 +4091,34 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 	// Optional diagnostic add-on consumes the existing timestamp stream, with
 	// no extra GPU queries or shader passes compared with the Statistics panel.
 #if RESHADE_ADDON
+	// One-shot CPU-only compiler diagnostics. The add-on asks for these outside
+	// timed captures; never transfer assembly or bytecode beyond the process.
+	if (tech.name == "EOTF_Boost_1D_APL_LUT" && effect.source_file.filename() == L"EOTF_Boost_X36.fx")
+	{
+		const auto compiler_cb = x36_compiler_callback.load(std::memory_order_acquire);
+		if (compiler_cb && compiler_cb(this, nullptr, nullptr, nullptr, 0, nullptr, 0))
+		{
+			for (const auto &pass : tech.permutations[permutation_index].passes)
+			{
+				const auto emit = [&](const std::string &entry, const char *stage)
+				{
+					if (entry.empty())
+						return;
+					const auto code = permutation.cso.find(entry);
+					const auto assembly = permutation.assembly.find(entry);
+					compiler_cb(this, pass.name.c_str(), stage,
+						code != permutation.cso.end() ? code->second.data() : nullptr,
+						code != permutation.cso.end() ? code->second.size() : 0,
+						assembly != permutation.assembly.end() ? assembly->second.data() : nullptr,
+						assembly != permutation.assembly.end() ? assembly->second.size() : 0);
+				};
+				emit(pass.vs_entry_point, "vs");
+				emit(pass.ps_entry_point, "ps");
+				emit(pass.cs_entry_point, "cs");
+			}
+			compiler_cb(this, nullptr, "end", nullptr, 0, nullptr, 0);
+		}
+	}
 	const auto x36_cb = tech.name == "EOTF_Boost_1D_APL_LUT" ? x36_profile_callback.load(std::memory_order_acquire) : nullptr;
 	const api::effect_technique x36_tech { reinterpret_cast<uintptr_t>(&tech) };
 	const uint32_t x36_pass_count = static_cast<uint32_t>(tech.permutations[permutation_index].passes.size());
