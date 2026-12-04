@@ -200,7 +200,7 @@ def validate_job(obj, session, last):
         if name not in RULES or type(value) not in (int, float, bool):
             raise BridgeError("Unsupported setting")
         lo, hi, kind = RULES[name]
-        if not math.isfinite(value) or not lo <= value <= hi or kind in ("i","b") and int(value) != value:
+        if not lo <= value <= hi or not math.isfinite(value) or kind in ("i","b") and int(value) != value:
             raise BridgeError("Setting outside allowed range")
         if type(value) is bool and kind != "b":
             raise BridgeError("Boolean supplied for numeric setting")
@@ -524,7 +524,7 @@ class Session:
         except (BridgeError,OSError) as e:
             return {"log_available":False,"message":"ReShade log unavailable or upload failed"}
     def publish(self,state,jid,**extra):
-        self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
+        self.box.status({"schema":2,"capabilities":["batch","compiler_stats","robust_metrics"],"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"shader_sha256":self.current_hash,**extra})
     def local(self,command,timeout=65,cleanup=False):
         if not cleanup:self.check_stop()
@@ -637,7 +637,7 @@ class Session:
             return self.execute_batch(job)
         report,_=self.capture_test(job,"results/"+self.session+"/"+str(job["id"])+"/")
         return report
-    def capture_test(self,job,base):
+    def capture_test(self,job,base,reset_settings=False):
         self.check_stop()
         if self.recovery_reload:
             self.local("reload")
@@ -655,6 +655,7 @@ class Session:
                     raise BridgeError("Candidate failed reload; original restored")
         settings=job.get("settings",{})
         self.check_stop()
+        if reset_settings:self.local("restore",timeout=10)
         if settings:
             command="set "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
             self.local(command,timeout=10)
@@ -694,13 +695,13 @@ class Session:
             print("Batch capture",index,label,commit[:12],flush=True)
             test={"shader_commit":commit,"settings":settings,"seconds":seconds,"warmup_ms":warm,
                   "raw":job.get("raw",False)}
-            self.local("restore",timeout=10)
-            report,analysis=self.capture_test(test,base)
+            report,analysis=self.capture_test(test,base,reset_settings=True)
             step={"index":index,"label":label,"shader_commit":commit,"shader_sha256":report["shader_sha256"],
                   "summary":PREFIX+"/"+base+"summary.json","timing_files":report["timing_files"],
                   "valid_without_overlay":report["valid_without_overlay"],
-                  "metrics_ms":report["metrics_ms"]}
-            if "compiled_shader_stats" in report:step["compiled_shader_stats"]=report["compiled_shader_stats"]
+                  "total_median_ms":report["metrics_ms"]["technique_ms"]["median"],
+                  "target_median_ms":report["robust_metrics_ms"].get(target,{}).get("median")}
+            if "compiled_shader_stats" in report:step["compiler_stats_available"]=report["compiled_shader_stats"]["available"]
             if "raw_files" in report:step["raw_files"]=report["raw_files"]
             steps.append(step)
             self.box.put(root+"progress.json",json_bytes({"completed_steps":len(steps),
@@ -716,7 +717,11 @@ class Session:
                 c,ci=capture(baseline,"A")
                 first=benchmark.compare(a,b,c,target)
                 first["steps"]=[ai,bi,ci]
-                item={"shader_commit":candidate,"initial":first,"decision":first["decision"]}
+                comparison_path=root+"comparison-"+str(len(comparisons)+1).zfill(2)+"-initial.json"
+                self.box.put(comparison_path,json_bytes(first))
+                def compact_comparison(value,path):
+                    return {k:v for k,v in value.items() if k not in ("raw","filtered")} | {"details":PREFIX+"/"+path}
+                item={"shader_commit":candidate,"initial":compact_comparison(first,comparison_path),"decision":first["decision"]}
                 comparisons.append(item)
                 if first["decision"]=="promising" and job.get("repeat_promising",True):
                     if self.end-time.monotonic()>=2*(seconds+warm/1000+8)+20:
@@ -724,7 +729,9 @@ class Session:
                         c2,ci2=capture(baseline,"A_repeat")
                         repeat=benchmark.compare(c,b2,c2,target)
                         repeat["steps"]=[ci,bi2,ci2]
-                        item["repeat"]=repeat
+                        repeat_path=root+"comparison-"+str(len(comparisons)).zfill(2)+"-repeat.json"
+                        self.box.put(repeat_path,json_bytes(repeat))
+                        item["repeat"]=compact_comparison(repeat,repeat_path)
                         item["decision"]="repeatable_gain" if repeat["decision"]=="promising" else "not_repeatable"
                         c,ci=c2,ci2
                     else:item["decision"]="promising_not_repeated"
@@ -734,8 +741,13 @@ class Session:
             error=str(e) if isinstance(e,BridgeError) else type(e).__name__
         finally:
             if not self.stop_event.is_set() and time.monotonic()<self.end:
-                self.restore()
-                restored=True
+                try:
+                    self.restore()
+                    restored=True
+                except (BridgeError,OSError) as exc:
+                    # No more remote operations if rollback cannot be confirmed.
+                    self.stop_event.set()
+                    raise StopRequested() from exc
         return {"status":"error" if error else "ok","message":error,"baseline":baseline,
                 "target_metric":target,"steps":steps,"comparisons":comparisons,
                 "restored":restored,"completed_captures":len(steps)}
