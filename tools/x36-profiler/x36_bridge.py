@@ -646,10 +646,21 @@ class Session:
             # Keep startup diagnostics local; the mailbox never receives arbitrary stdout.
             launch_log=check_local(self.dir/"benchmark-launch.log")
             with launch_log.open("wb") as output:
-                self.child=subprocess.Popen([str(exe),*argv],cwd=str(exe.parent),env=env,
-                                            stdin=subprocess.DEVNULL,stdout=output,
-                                            stderr=subprocess.STDOUT,shell=False,
-                                            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                # A frozen PyInstaller parent changes Windows DLL lookup.
+                # Reset it only while spawning the independent benchmark.
+                import ctypes
+                kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+                set_dir=kernel.SetDllDirectoryW
+                set_dir.argtypes=[ctypes.c_wchar_p];set_dir.restype=ctypes.c_int
+                frozen=getattr(sys,"frozen",False)
+                if frozen and not set_dir(None):raise BridgeError("Cannot reset child DLL search path")
+                try:
+                    self.child=subprocess.Popen([str(exe),*argv],cwd=str(exe.parent),env=env,
+                                                stdin=subprocess.DEVNULL,stdout=output,
+                                                stderr=subprocess.STDOUT,shell=False,
+                                                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+                finally:
+                    if frozen:set_dir(sys._MEIPASS)
             self.pid=self.child.pid
             self.benchmark_config=desired
             self.lease()
@@ -692,7 +703,8 @@ class Session:
             raise BridgeError("Session expired")
         expiry=min(self.expiry+30,int(time.time())+30) if not cleanup else int(time.time())+30
         with self.lease_lock:
-            atomic_write(self.root/"lease.txt",f"{self.session} {self.pid} {expiry}\n".encode())
+            pid=self.pid if self.benchmark is None or self.benchmark_running() else 0
+            atomic_write(self.root/"lease.txt",f"{self.session} {pid} {expiry}\n".encode())
     def heartbeat(self):
         while not self.heartbeat_stop.wait(3):
             try:self.lease()
