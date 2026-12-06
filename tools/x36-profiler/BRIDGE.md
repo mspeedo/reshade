@@ -174,8 +174,11 @@ bridge does not modify ReShade profiles or global preprocessor settings.
 4. The bridge creates only the reserved EOTF_Boost_X36_BridgeCandidate.fx
    file beside the canonical effect. ReShade shares same-named texture resources,
    so the bridge renames candidate texture identifiers and the technique
-   (not pass names). It rejects pooled textures, unsupported include/namespace
-   forms and ambiguous declarations. It never writes the candidate over A.
+   (not pass names). For X36's automatic filename-hash aliases, it validates
+   complete texture coverage and replaces the alias block with its reserved
+   candidate prefix. Other token-pasting, pooled textures, unsupported
+   includes/namespaces and ambiguous declarations are rejected. It never
+   writes the candidate over A.
 5. The add-on reloads once to discover B, synchronizes scalar user uniforms
    from A (runtime-source uniforms, e.g. timer, are not overwritten), primes
    B and A until each renders, and records the reload generation. The

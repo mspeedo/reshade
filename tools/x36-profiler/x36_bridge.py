@@ -440,6 +440,25 @@ def candidate_source(data):
     if "".join(chunks)!=src:
         raise BridgeError("Unsupported candidate source token")
     masked="".join(re.sub(r"[^\r\n]"," ",t) if t.startswith(("//","/*",'"')) else t for t in chunks)
+    # Accept only X36's exact filename-hash alias scheme. Strip it from B
+    # before applying the bridge's collision-free reserved candidate prefix.
+    # This also isolates B if two filenames happen to hash to the same value.
+    alias_line = r"#define ([A-Za-z_]\w*) X36_TEXTURE_JOIN\(X36_([A-Za-z_]\w*)_, __FILE_NAME_HASH__\)"
+    alias_block = re.search(
+        r"(?m)^#define X36_TEXTURE_JOIN_IMPL\(name, suffix\) name ## suffix\r?\n"
+        r"#define X36_TEXTURE_JOIN\(name, suffix\) X36_TEXTURE_JOIN_IMPL\(name, suffix\)\r?\n"
+        r"(?:" + alias_line + r"\r?\n)+", masked)
+    auto_names = None
+    if alias_block:
+        pairs = re.findall(alias_line, alias_block.group())
+        auto_names = {name for name, stem in pairs}
+        if len(auto_names) != len(pairs) or any(name != stem for name, stem in pairs):
+            raise BridgeError("Invalid X36 filename-hash texture aliases")
+        src = src[:alias_block.start()] + src[alias_block.end():]
+        chunks = token.findall(src)
+        if "".join(chunks) != src:
+            raise BridgeError("Unsupported candidate source token")
+        masked = "".join(re.sub(r"[^\r\n]"," ",t) if t.startswith(("//","/*",'"')) else t for t in chunks)
     if re.search(r"\bpooled\s*=",masked) or "##" in masked or re.search(r"\bnamespace\b",masked):
         raise BridgeError("Compare refuses pooled textures, namespaces or token-pasted resources")
     if re.search(r"(?m)^\s*#\s*include\b",masked):
@@ -452,6 +471,8 @@ def candidate_source(data):
     decls=re.findall(r"\btexture(?:[123][Dd])?\s+([A-Za-z_]\w*)",masked)
     if not names or any(x not in names for x in decls):
         raise BridgeError("Unrecognized X36 texture declaration")
+    if auto_names is not None and names != auto_names:
+        raise BridgeError("X36 filename-hash aliases must cover every texture declaration")
     if re.findall(r"\btechnique\s+([A-Za-z_]\w*)",masked)!=["EOTF_Boost_1D_APL_LUT"]:
         raise BridgeError("Compare requires exactly the canonical X36 technique")
     if any(t.startswith("X36BridgeB_") or t==CANDIDATE_TECHNIQUE for t in chunks):
@@ -1409,6 +1430,18 @@ def self_test():
     assert names==["TexA","TexB"] and b"RenderTarget=X36BridgeB_TexA" in isolated
     assert b'// TexA' in isolated and b'source="TexA"' in isolated
     assert b"pass Main_Boost" in isolated and CANDIDATE_TECHNIQUE.encode() in isolated
+    auto_header = (b"#define X36_TEXTURE_JOIN_IMPL(name, suffix) name ## suffix\n"
+                   b"#define X36_TEXTURE_JOIN(name, suffix) X36_TEXTURE_JOIN_IMPL(name, suffix)\n"
+                   b"#define TexA X36_TEXTURE_JOIN(X36_TexA_, __FILE_NAME_HASH__)\n"
+                   b"#define TexB X36_TEXTURE_JOIN(X36_TexB_, __FILE_NAME_HASH__)\n")
+    auto_sample = auto_header + sample
+    assert candidate_source(auto_sample) == (isolated, names)
+    for bad in (auto_sample.replace(b"X36_TexB_", b"X36_TexA_"),
+                auto_sample.replace(b"#define TexB X36_TEXTURE_JOIN(X36_TexB_, __FILE_NAME_HASH__)\n", b""),
+                auto_sample + b"\n#define OTHER(a,b) a ## b\n"):
+        try:candidate_source(bad)
+        except BridgeError:pass
+        else:raise AssertionError("Unsafe automatic texture naming accepted")
     for bad in (sample.replace(b"Width=1",b"pooled=true"),sample.replace(b"ReShade.fxh",b"Other.fxh")):
         try:candidate_source(bad)
         except BridgeError:pass
