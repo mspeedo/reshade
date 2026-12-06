@@ -51,33 +51,6 @@ extern "C" __declspec(dllexport) void X36ProfilerSetCallback(X36ProfileCallback 
 #include <stb_image_write.h>
 #include <stb_image_write_hdr_png.h>
 #include <stb_image_resize2.h>
-#ifdef _WIN32
-#include <Windows.h>
-#endif
-
-// Keep optimized release shaders and their existing timestamp path intact.
-// Read the Win32 environment rather than the CRT snapshot: BenchmarkHost12
-// sets this flag in-process before creating the explicit ReShade runtime.
-static bool profiling_markers_enabled()
-{
-#ifndef NDEBUG
-	return true;
-#else
-	static const bool enabled = [] {
-#ifdef _WIN32
-		wchar_t value[2] = {};
-		const bool requested = GetEnvironmentVariableW(L"X36_NSIGHT_MARKERS", value, 2) == 1 && value[0] == L'1';
-#else
-		const char *const value = std::getenv("X36_NSIGHT_MARKERS");
-		const bool requested = value != nullptr && std::strcmp(value, "1") == 0;
-#endif
-		if (requested)
-			reshade::log::message(reshade::log::level::info, "Named ReShade GPU profiling markers enabled (X36_NSIGHT_MARKERS=1).");
-		return requested;
-	}();
-	return enabled;
-#endif
-}
 
 std::string expand_macro_string(const std::string &input, std::vector<std::pair<std::string_view, std::string>> macros = {})
 {
@@ -4064,9 +4037,9 @@ void reshade::runtime::render_effects(api::command_list *cmd_list, api::resource
 	invoke_addon_event<addon_event::reshade_begin_effects>(this, cmd_list, rtv, rtv_srgb);
 #endif
 
-	const bool profiling_markers = profiling_markers_enabled();
-	if (profiling_markers)
-		cmd_list->begin_debug_event("ReShade effects");
+#ifndef NDEBUG
+	cmd_list->begin_debug_event("ReShade effects");
+#endif
 
 	// Render all enabled techniques
 	for (size_t technique_index : _technique_sorting)
@@ -4096,8 +4069,9 @@ void reshade::runtime::render_effects(api::command_list *cmd_list, api::resource
 		}
 	}
 
-	if (profiling_markers)
-		cmd_list->end_debug_event();
+#ifndef NDEBUG
+	cmd_list->end_debug_event();
+#endif
 
 #if RESHADE_ADDON
 	invoke_addon_event<addon_event::reshade_finish_effects>(this, cmd_list, rtv, rtv_srgb);
@@ -4111,12 +4085,9 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 	const effect &effect = _effects[tech.effect_index];
 	const effect::permutation &permutation = effect.permutations[permutation_index];
 
-	const bool profiling_markers = profiling_markers_enabled();
-	if (profiling_markers)
-	{
-		const std::string label = tech.name + " @ " + effect.source_file.filename().u8string();
-		cmd_list->begin_debug_event(label.c_str());
-	}
+#ifndef NDEBUG
+	cmd_list->begin_debug_event(tech.name.c_str());
+#endif
 
 #if RESHADE_GUI
 	uint32_t query_base_index = 0;
@@ -4210,15 +4181,9 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 
 		const technique::pass &pass = tech.permutations[permutation_index].passes[pass_index];
 
-		if (profiling_markers)
-		{
-			std::string label = pass.name.empty() ? "Pass " + std::to_string(pass_index) : pass.name;
-			// Include the compiled entry point as well as the original FX pass name.
-			const std::string &entry = pass.cs_entry_point.empty() ? pass.ps_entry_point : pass.cs_entry_point;
-			if (!entry.empty())
-				label += " [" + entry + "]";
-			cmd_list->begin_debug_event(label.c_str());
-		}
+#ifndef NDEBUG
+		cmd_list->begin_debug_event((pass.name.empty() ? "Pass " + std::to_string(pass_index) : pass.name).c_str());
+#endif
 
 #if RESHADE_GUI
 		if (gather_gpu_statistics)
@@ -4380,8 +4345,9 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 			cmd_list->end_query(effect.query_heap, api::query_type::timestamp, query_base_index + static_cast<uint32_t>((1 + pass_index) * 2) + 1);
 #endif
 
-		if (profiling_markers)
-			cmd_list->end_debug_event();
+#ifndef NDEBUG
+		cmd_list->end_debug_event();
+#endif
 
 		// Generate mipmaps for modified resources
 		for (const api::resource_view modified_texture : pass.generate_mipmap_views)
@@ -4397,8 +4363,9 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 		cmd_list->end_query(effect.query_heap, api::query_type::timestamp, query_base_index + 1);
 #endif
 
-	if (profiling_markers)
-		cmd_list->end_debug_event();
+#ifndef NDEBUG
+	cmd_list->end_debug_event();
+#endif
 
 #if RESHADE_ADDON
 	invoke_addon_event<addon_event::reshade_render_technique>(const_cast<runtime *>(this), api::effect_technique { reinterpret_cast<uintptr_t>(&tech) }, cmd_list, back_buffer_rtv, back_buffer_rtv_srgb);
