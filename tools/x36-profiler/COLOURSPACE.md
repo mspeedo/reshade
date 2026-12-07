@@ -6,7 +6,7 @@ This branch extends the existing X36 Bridge. It uses the same private GitHub mai
 
 1. Enable Windows HDR and use your usual fixed X36 display/HDR settings. Connect and position your probe. Disable overlays, other effects, notifications and unwanted GPU/ICC color transforms. Keep HDR metadata, probe correction and panel mode constant.
 2. Run DogeGen in its HDR Resolve mode (e.g. `dogegen.exe "resolve_hdr 127.0.0.1"` when ColourSpace listens on localhost). Use fullscreen on the X36. Ensure ColourSpace's network generator is connected to DogeGen, not the local calibration window. The actual command/connection order depends on your installed DogeGen and ColourSpace settings.
-3. Inject a ReShade **full add-on support** x64 build compatible with this ReShade 6.8 add-on into DogeGen. Install the updated `X36Profiler.addon64` beside the ReShade DLL. Enable **only** `EOTF_Boost_X36.fx`, including during startup. Disable Performance Mode and SkipLoadingDisabledEffects. Close ReShade's overlay.
+3. Inject a ReShade **full add-on support** x64 build compatible with this ReShade 6.8 add-on into DogeGen. Install the updated `X36Profiler.addon64` beside the ReShade DLL. Leave **all ReShade techniques disabled**, including X36. The X36 file must still be loaded/compiled, so disable Performance Mode and SkipLoadingDisabledEffects. The global effects toggle may be on or off; its original state is restored after a processed measurement. Close ReShade's overlay.
 4. Open a dedicated scratch profiling window in ColourSpace, connect the probe, choose Servant remote control, port 20102 (default), configure the HDR network generator and 10-bit FULL RGB. Set a real **pre-measurement patch delay** (start at 3 seconds, verify with repeat measurements; longer may be needed for OLED ABL). The bridge's warmup is a separate delay after shader setup and is not a patch settling delay. Set desired probe integration and stabilization locally. Do not mix the resulting experimental measurements with an existing calibration profile.
 5. Put the updated X36Bridge.exe beside EOTF_Boost_X36.fx and use the existing private mailbox-only token. Run:
 
@@ -20,7 +20,7 @@ The optional flags --colourspace-port, --colourspace-quoted-xml, --colourspace-m
 
 ## Agent workflow
 
-Use the existing x36-bridge/status.json and x36-bridge/request.json in the private mailbox. Status advertises `colourspace_measurement: true`, limits, bridge protocol 5, and the session ID. Send strictly increasing integer job IDs. This mode is mutually exclusive with benchmark launch mode; ordinary X36 bridge operations are otherwise unchanged.
+Use the existing x36-bridge/status.json and x36-bridge/request.json in the private mailbox. Status advertises `colourspace_measurement: true`, limits, bridge protocol 6, and the session ID. Send strictly increasing integer job IDs. The add-on must advertise `colourspace_idle_v2`. ColourSpace sessions accept measurement, status, diagnostics, restore and finish jobs; use a separate regular bridge session for GPU timing or benchmark jobs.
 
 Raw measurement job:
 ```json
@@ -37,7 +37,7 @@ Raw measurement job:
 }
 ```
 
-RGB and background values are integer 0..1023, full-range ST2084 Rec.2020 codes (not nits). Use colourspace_measure.pq_encode to convert channel nits; labels are merely annotations. Patch area is a percentage of the screen, and pos_x/pos_y default to 50. Validate generator geometry experimentally: protocol percentages and actual screen coverage must agree. Each job is either raw (temporarily disables X36, requires no other techniques active) or shader (enables only X36 and applies settings). For shader mode, add an optional full lowercase shader_commit SHA from mspeedo/QD-OLED-APL-FIXER and a settings object with allowlisted controls. Omitting shader_commit uses the original session shader. For instance:
+RGB and background values are integer 0..1023, full-range ST2084 Rec.2020 codes (not nits). Use colourspace_measure.pq_encode to convert channel nits; labels are merely annotations. Patch area is a percentage of the screen, and pos_x/pos_y default to 50. Validate generator geometry experimentally: protocol percentages and actual screen coverage must agree. Each job starts in verified raw idle (all techniques disabled). A raw job never enables X36. A shader job temporarily enables X36, waits for a new render, optionally reloads the candidate and applies settings, then returns to all techniques disabled after the batch. Any other enabled technique causes the job to be rejected; the bridge does not change unrelated techniques. For shader mode, add an optional full lowercase shader_commit SHA from mspeedo/QD-OLED-APL-FIXER and a settings object with allowlisted controls. Omitting shader_commit uses the original session shader. For instance:
 ```json
 {"session":"SESSION_ID_FROM_STATUS","id":2,"op":"measure","variant":"shader","settings":{"EnableEOTFBoost":true,"EnablePQHDRLUT":false,"HDRSaturationPercent":100},"patches":[{"rgb":[520,520,520],"area":10}]}
 ```
@@ -47,11 +47,11 @@ Read results from x36-bridge/results/SESSION/ID/result.json. Each row includes t
 
 ## Initial hardware acceptance
 
-- Verify that the DogeGen runtime is the one controlled by the add-on; only X36 is enabled and no overlay is present.
+- Verify that the DogeGen runtime is the one controlled by the add-on; all techniques are disabled and no overlay is present. Verify raw measurement works without any prior X36 render.
 - Measure black and 100-nit gray in raw mode, then the same codes in shader mode with all processing disabled; verify repeatability and nominal signal accuracy.
 - Repeat selected patches at different backgrounds and geometry; check that ColourSpace actually forwards those settings to DogeGen.
 - Measure the same white/primary patches in A-B-A order and vary the GUI delay; establish the minimum stable settling time.
-- Check candidate reload, parameter readback, rollback after a normal batch, Q cancellation and probe timeout.
+- Check candidate reload, parameter readback and rollback after a normal batch, Q cancellation and probe timeout. Confirm all techniques remain disabled after raw jobs and become disabled again after processed jobs, including when starting with the global effects toggle off.
 - Only then collect the larger HDR color-volume sweep.
 
 The updated add-on's measurement control does not require the special GPU timestamp export, so stock compatible full-add-on ReShade is sufficient in principle. GPU timing still requires the instrumented build. Windows build and hardware acceptance are required before production use.
