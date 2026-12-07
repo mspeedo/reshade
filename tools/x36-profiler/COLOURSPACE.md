@@ -62,7 +62,7 @@ The controller logs TCP connection success, each sent command tag and XML byte c
 
 ## Connect-first compatibility mode (v5 reference)
 
-Close the previous bridge and DogeGen. Open ColourSpace Servant with a disposable scratch profiling window and virtual probe first. Launch the bridge with `--colourspace --colourspace-connect-first --game dogegen.exe --yes` plus your normal mailbox/token/session arguments. When the console reports TCP connected, start DogeGen, establish its Resolve HDR connection, fullscreen it, leave all shaders disabled, and press Enter in the bridge console. The same Servant TCP connection is reused across jobs. A failed batch closes it rather than risking a stale response; restart locally in the same order. No remote command can request a reconnect or profile reset.
+Close the previous bridge and DogeGen. Open ColourSpace Servant with a disposable scratch profiling window and virtual probe first. Launch the bridge with `--colourspace --colourspace-connect-first --game dogegen.exe --yes` plus your normal mailbox/token/session arguments. When the console reports TCP connected, start DogeGen, establish its Resolve HDR connection, fullscreen it, leave all shaders disabled, and press Enter in the bridge console. The same Servant TCP connection is reused across jobs. A failed batch closes it rather than risking a stale response. With the optional locally authorized restart mode below, a fresh connection may be established after verified safe cleanup; otherwise restart locally in the same order. No remote command can request a profile reset.
 
 The default XML matches the older working v5 client: multiline tags, separate signed big-endian length and payload writes, six-decimal geometry and unique measurement indices. `calWindow on` is opt-in via `--colourspace-cal-window`. If your previous workflow required `init profile`, add `--colourspace-init-scratch` and explicitly type INIT at the local prompt. This may reset the active profile; use only a disposable scratch profile. It is not invoked by mailbox jobs. The controller sends an automatic full-field black cleanup after every acquired batch. A failed or unconfirmed cleanup requires immediate local blanking. The existing per-patch delay remains a ColourSpace setting.
 
@@ -82,4 +82,22 @@ Live acceptance with a historical v9.9 revision demonstrated that the generic re
 
 ## Unlimited profiling sessions
 
-Use `--minutes 0` instead of `--minutes 60` for long physical profiling sessions. This is an explicit local opt-in; finite sessions keep their original defaults and behavior. Status reports `expires_unix: null` and `unlimited_session: true`. The local add-on heartbeat remains a rolling 30-second lease refreshed every three seconds, and acquisition still has its 600-second per-batch deadline, separate bounded cleanup, patch limits and Q/Ctrl+C cancellation. Never leave a running bridge unattended; stop it locally when profiling is finished. A failed acquisition still closes the persistent Servant socket and requires a local restart. Use a minimum 3% measurement patch area for the X36 physical probe, and restore full-field black between batches.
+Use `--minutes 0` instead of `--minutes 60` for long physical profiling sessions. This is an explicit local opt-in; finite sessions keep their original defaults and behavior. Status reports `expires_unix: null` and `unlimited_session: true`. The local add-on heartbeat remains a rolling 30-second lease refreshed every three seconds, and acquisition still has its 600-second per-batch deadline, separate bounded cleanup, patch limits and Q/Ctrl+C cancellation. Never leave a running bridge unattended; stop it locally when profiling is finished. A failed acquisition closes the persistent Servant socket. Optional restart mode below can recover a safely cleaned-up session without restarting the bridge locally. Use a minimum 3% measurement patch area for the X36 physical probe, and restore full-field black between batches.
+
+## Locally authorized automatic and remote restart
+
+For attended long-running measurement sessions, add `--colourspace-auto-restart` to your existing connect-first startup command, for example:
+
+```bat
+X36Bridge.exe --repo mspeedo/x36-bridge-mailbox --game dogegen.exe --colourspace --colourspace-connect-first --colourspace-auto-restart --minutes 0 --yes
+```
+
+Keep your existing token configuration and local connect-first startup order. This opt-in permits one automatic recovery attempt per failed batch when full-field black was acknowledged and baseline restoration succeeded. The bridge closes the old Servant socket, verifies raw idle and original shader source, establishes a fresh localhost connection on the locally configured port, requests full-field black and verifies ReShade state and restoration again. No failed batch is replayed, partial rows remain recorded as failed, and successful recovery retains the same session and monotonic job numbering. The result includes `automatic_restart` with its own status, cleanup and restoration. Status advertises `colourspace_restart_enabled` and `colourspace_connected` (socket presence, not a live health probe).
+
+Agents may explicitly request one in-place restart with a fresh job ID:
+
+```json
+{"session":"CURRENT_SESSION_ID","id":42,"op":"colourspace_restart"}
+```
+
+There are no other accepted fields. Inspect the result, including `black_cleanup.status`, `restored_baseline`, `connected`, and the ready status before issuing a new measurement. If the restart fails to connect, inspect its error; a failed black acknowledgement or restoration stops the session and requires local inspection. Never bypass these checks or repeatedly retry failures. The restart never launches or terminates ColourSpace, DogeGen or the bridge executable, never changes settings or initializes a profile, and does not survive process exit or local cancellation. Q/Ctrl+C, the existing session deadline, local lease, 5-second socket connect timeout and 15-second black cleanup deadline remain effective. Connect-first software may require local reconnection approval or a fresh DogeGen connection; hardware acceptance is required before relying on recovery.
