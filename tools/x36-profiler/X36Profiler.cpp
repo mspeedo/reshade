@@ -383,13 +383,22 @@ static bool allMeasurementTechniquesDisabled(effect_runtime* rt) {
     });
     return ok;
 }
+static bool restoreMeasurementIdle(effect_runtime* rt,LocalControl& c) {
+    auto h=rt->find_technique(TargetEffect,TargetTechnique);
+    if(!h.handle)return false;
+    if(rt->get_technique_state(h))rt->set_technique_state(h,false);
+    if(rt->get_effects_state()!=c.measurementOriginalEffects)
+        rt->set_effects_state(c.measurementOriginalEffects);
+    return allMeasurementTechniquesDisabled(rt)&&rt->get_effects_state()==c.measurementOriginalEffects;
+}
 static bool endMeasurement(effect_runtime* rt,LocalControl& c) {
     if(!c.measurementActive&&!c.measurementPrepared)return true;
     // Restore job uniforms before disabling the only technique we enabled.
     const bool settingsOk=restoreJobSettings(rt,c);
     auto h=rt->find_technique(TargetEffect,TargetTechnique);
     if(h.handle&&c.measurementPrepared)rt->set_technique_state(h,false);
-    rt->set_effects_state(c.measurementOriginalEffects);
+    if(rt->get_effects_state()!=c.measurementOriginalEffects)
+        rt->set_effects_state(c.measurementOriginalEffects);
     c.measurementActive=false;c.measurementRaw=false;c.measurementPrepared=false;c.measurementSettings.clear();
     return settingsOk&&allMeasurementTechniquesDisabled(rt)&&rt->get_effects_state()==c.measurementOriginalEffects;
 }
@@ -611,7 +620,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 if(s.recording||s.draining)save(rt,s,"bridge shutdown");
                 const bool measurementRestored=endMeasurement(rt,c);
                 const bool pairRestored=endPair(rt,c);
-                if(!pairRestored&&!c.measurementIdleMode){
+                if(!pairRestored){
                     restoreSettings(rt,c);
                     respond(c,false,"Pair restoration not confirmed; restart game or reload ReShade");
                     releaseControl(rt,s,false);return;
@@ -753,7 +762,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             if(c.reloadSeen&&(c.renderSeen||now>=c.warmup)) {
                 auto tech=rt->find_technique(TargetEffect,TargetTechnique);
                 const bool ok=tech.handle&&restoreSettings(rt,c);
-                const bool verified=ok&&(c.measurementIdleMode?allMeasurementTechniquesDisabled(rt):c.renderSeen);
+                const bool verified=ok&&(c.measurementIdleMode?restoreMeasurementIdle(rt,c):c.renderSeen);
                 respond(c,verified,verified?"Original shader reloaded and settings restored":"Original file restored; reload/render or settings could not be verified");
                 releaseControl(rt,s,false);return;
             }
@@ -768,7 +777,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             respond(c,false,"Local operation timed out");return;
         }
         if(c.action=="measurement_reload_idle") {
-            if(c.reloadSeen&&allMeasurementTechniquesDisabled(rt)){
+            if(c.reloadSeen&&restoreMeasurementIdle(rt,c)){
                 respond(c,true,"Target reloaded with all techniques disabled");return;
             }
             return;
@@ -882,7 +891,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         auto h=rt->find_technique(TargetEffect,TargetTechnique);
         c.measurementPrepared=true;
         s.baselineRendered=false;
-        rt->set_effects_state(true);
+        if(!rt->get_effects_state())rt->set_effects_state(true);
         rt->set_technique_state(h,true);
         // GPU resources may be created asynchronously. The controller polls
         // status for a fresh baseline render before applying job settings.
