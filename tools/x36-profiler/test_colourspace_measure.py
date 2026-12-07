@@ -45,7 +45,7 @@ class ProtocolTest(unittest.TestCase):
                         if e.tag=="measurement":
                             response=ET.Element("CS_RMC",version="1");out=ET.SubElement(response,"result")
                             for name in ("red","green","blue","bits","mode","idx"):
-                                ET.SubElement(out,name).text=e.findtext(name)
+                                if e.findtext(name) is not None:ET.SubElement(out,name).text=e.findtext(name)
                             for name,value in (("x",".3127"),("y",".329"),("Y","100")):
                                 ET.SubElement(out,name).text=value
                             data=ET.tostring(response,encoding="utf-8")
@@ -64,7 +64,11 @@ class ProtocolTest(unittest.TestCase):
             self.assertAlmostEqual(rows[0]["Y"],100)
             self.assertAlmostEqual(rows[0]["X"],.3127*100/.329)
             self.assertTrue((Path(td)/"colourspace-1.csv").is_file())
-            self.assertEqual(self.messages.count("measurement"),2)
+            self.assertEqual(self.messages.count("measurement"),3)
+            self.assertEqual(session.colourspace_blank_result["status"],"acknowledged")
+            self.assertTrue(session.colourspace_blank_result["rgb_echo_verified"])
+            self.assertIn("<area>100.000000</area>",self.wire[-3])
+            self.assertIn("<red>0</red>\n<green>0</green>\n<blue>0</blue>",self.wire[-1])
             self.assertTrue(rows[0]["rgb_echo_verified"])
             self.assertTrue(rows[0]["idx_echo_verified"])
             self.assertIn("<area>10.000000</area>",self.wire[0])
@@ -115,7 +119,19 @@ class ProtocolTest(unittest.TestCase):
             session=SimpleNamespace(end=time.monotonic()+15,check_stop=cancel,dir=Path(td))
             with self.assertRaises(x36.StopRequested):
                 cs.acquire(session,self.job,self.limits,lambda:None,lambda r,s:None)
-            self.assertNotIn("measurement",self.messages)
+            self.assertEqual(self.messages.count("measurement"),1)
+            self.assertIn("<red>0</red>\n<green>0</green>\n<blue>0</blue>",self.wire[-1])
+            self.assertEqual(session.colourspace_blank_result["status"],"acknowledged")
+    def test_pending_reply_blank_not_confirmed(self):
+        client=cs.Servant(20102,time.monotonic()+1,lambda:None)
+        client.sock=SimpleNamespace()
+        client.pending_reply=True
+        with patch.object(client,"send") as send:
+            result=client.blank()
+        self.assertEqual(result["status"],"unconfirmed")
+        self.assertEqual(send.call_args.args[0],"measurement")
+        self.assertEqual(send.call_args.args[1],{"red":0,"green":0,"blue":0,"bits":10,"mode":"FULL"})
+        self.assertFalse(send.call_args.kwargs.get("reply",False))
 class IdleControllerTest(unittest.TestCase):
     def run_batch(self,variant,fail=False,graph=True,missing=False):
         with tempfile.TemporaryDirectory() as td:

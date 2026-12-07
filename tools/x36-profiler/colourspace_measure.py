@@ -62,8 +62,12 @@ class Servant:
     def __init__(self, port, deadline, check_stop, quoted=False):
         self.port,self.deadline,self.check_stop,self.quoted=port,deadline,check_stop,quoted
         self.sock=None
+        self.pending_reply=False
+        self.write_failed=False
     def connect(self):
         self.close()
+        self.pending_reply=False
+        self.write_failed=False
         try:
             self.sock=socket.create_connection(("127.0.0.1",self.port),timeout=5)
             self.sock.settimeout(.5)
@@ -99,16 +103,21 @@ class Servant:
         if fields:ET.indent(e,space="")
         root='<CS_RMC version="1">' if self.quoted else '<CS_RMC version=1>'
         data=('<?xml version="1.0" encoding="UTF-8" ?>\n'+root+'\n'+ET.tostring(e,encoding="unicode")+'\n</CS_RMC>').encode("utf-8")
+        if reply and self.pending_reply:raise ServantError("Previous ColourSpace response still pending")
+        if reply:self.pending_reply=True
         try:
             self.sock.sendall(struct.pack("!i",len(data)))
             self.sock.sendall(data)
         except OSError as e:
+            self.write_failed=True
             raise ServantError(f"{tag} send: {type(e).__name__}") from e
         print(f"ColourSpace: sent {tag} ({len(data)} XML bytes)",flush=True)
         if not reply:return
         n=struct.unpack("!I",self.recv(4,deadline,tag+" response header"))[0]
         if not 0<n<=65536:raise ServantError("Invalid ColourSpace response frame length")
-        raw=self.recv(n,deadline,tag+" response payload").decode("utf-8-sig").strip("\x00\r\n ")
+        payload=self.recv(n,deadline,tag+" response payload")
+        self.pending_reply=False
+        raw=payload.decode("utf-8-sig").strip("\x00\r\n ")
         print(f"ColourSpace: received {tag} response ({n} XML bytes)",flush=True)
         if "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():raise ValueError("Unexpected XML declaration")
         raw=re.sub(r'(<CS_RMC\s+version\s*=\s*)1(?=\s|>)',r'\g<1>"1"',raw,count=1)
@@ -141,16 +150,27 @@ class Servant:
         return {"x":x,"y":y,"Y":Y,"X":x*Y/y if y else None,"Z":max(0,1-x-y)*Y/y if y else None,
                 "rgb_echo_verified":all(v is not None for v in echo),"idx_echo_verified":idx is not None and returned_idx is not None,
                 "bits_echo_verified":result.findtext("bits") is not None,"range_echo_verified":result.findtext("mode") is not None}
-    def hide(self):
-        # Best effort only; external TPG may retain its last patch.
+    def blank(self):
+        # Use the known-working v5 black measurement, not calWindow off.
+        # Cleanup is bounded and ignores cooperative cancellation/lease expiry.
+        # Never mistake an outstanding bright-patch reply for a black reply.
+        if self.sock is None or self.write_failed:
+            return {"status":"unconfirmed","reason":"Connection unavailable or incomplete request"}
+        old_deadline,old_check=self.deadline,self.check_stop
+        self.deadline=time.monotonic()+15
+        self.check_stop=lambda:None
         try:
-            self.close()
-            self.deadline=time.monotonic()+6
-            self.check_stop=lambda:None
-            self.connect()
+            self.geometry({"area":100,"pos_x":50,"pos_y":50})
             self.background({"background":[0,0,0]})
-            self.window(False)
-        finally:self.close()
+            if self.pending_reply:
+                self.send("measurement",{"red":0,"green":0,"blue":0,"bits":10,"mode":"FULL"})
+                return {"status":"unconfirmed","reason":"Black requested; previous response pending"}
+            reading=self.measure({"rgb":[0,0,0]})
+            return {"status":"acknowledged","rgb_echo_verified":reading["rgb_echo_verified"]}
+        except Exception:
+            return {"status":"unconfirmed","reason":"Black cleanup failed or timed out"}
+        finally:
+            self.deadline,self.check_stop=old_deadline,old_check
 
 def acquire(session, job, limits, verify, save, quoted=False):
     patches=validate(job,limits)
@@ -160,6 +180,7 @@ def acquire(session, job, limits, verify, save, quoted=False):
     client.check_stop=session.check_stop
     window=limits.get("cal_window",False)
     success=False
+    session.colourspace_blank_result={"status":"not_attempted"}
     rows=[]
     fields=["index","time_utc","label","red","green","blue","bg_red","bg_green","bg_blue","area","pos_x","pos_y","input_Y_nits","background_Y_nits","x","y","Y","X","Z","elapsed_s","rgb_echo_verified","idx_echo_verified","bits_echo_verified","range_echo_verified"]
     file=session.dir/("colourspace-"+str(job["id"])+".csv")
@@ -194,14 +215,16 @@ def acquire(session, job, limits, verify, save, quoted=False):
                 writer.writerow(safe);f.flush()
                 save(rows,"partial")
                 print("ColourSpace",i+1,"/",len(patches),"Y =",round(row["Y"],4),flush=True)
-        save(rows,"completed")
         success=True
-        return rows
     finally:
-        if success and window:
-            try:client.window(False)
-            except Exception:
-                client.close()
-                print("Warning: calibration window close not confirmed; reconnect locally.",flush=True)
-        if not persistent or not success:client.close()
-        # Never reconnect on a stream with a pending reply. Blank generator locally.
+        # Do this before final publication and shader rollback. Do not hide the
+        # calibration window afterwards: that could restore a nonblack patch.
+        blank=client.blank()
+        session.colourspace_blank_result=blank
+        if blank["status"]!="acknowledged":
+            print("WARNING: BLACK PATCH NOT CONFIRMED. Blank DogeGen locally now.",flush=True)
+        else:print("ColourSpace: full-field black acknowledged",flush=True)
+        if not persistent or not success or blank["status"]!="acknowledged":client.close()
+        if success and blank["status"]!="acknowledged":raise ServantError("Black cleanup not confirmed; blank DogeGen locally now")
+    save(rows,"completed")
+    return rows

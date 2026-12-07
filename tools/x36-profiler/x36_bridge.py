@@ -1192,6 +1192,7 @@ class Session:
         attempted=False
         scoped=False
         candidate_hash=None
+        self.colourspace_blank_result={"status":"not_attempted"}
         output={"status":"ok","variant":job["variant"],"shader_commit":commit,
                 "requested_settings":settings,"bits":10,"range":"FULL","transfer":"ST2084",
                 "primaries":"BT2020","rows":[]}
@@ -1283,6 +1284,10 @@ class Session:
             try:self.restore(cleanup=True)
             except Exception:restored=False
             output["restored_baseline"]=restored
+            output["black_cleanup"]=self.colourspace_blank_result
+            if self.colourspace_blank_result["status"]=="unconfirmed":
+                output["requires_local_inspection"]=True
+                output["status"]="error" if output["status"]=="ok" else output["status"]
             if not restored:
                 output["status"]="error"
                 output["message"]="Measurement rollback could not be verified; inspect local ReShade state."
