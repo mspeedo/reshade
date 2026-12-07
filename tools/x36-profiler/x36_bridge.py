@@ -21,6 +21,7 @@ import time
 import threading
 import urllib.error
 import urllib.request
+import colourspace_measure
 
 SOURCE = "mspeedo/QD-OLED-APL-FIXER"
 SHADER = "EOTF_Boost_X36.fx"
@@ -43,6 +44,14 @@ RULES = {
     "APLMeasurementRate": (0, 240, "i"),
     "MaxAPLBoostStrength": (0, 1, "f"),
     "BoostRollOffShape": (.25, 4, "f"),
+    "BoostRollOff": (0, 1500, "f"),
+    "ShowAPLGraph": (0, 1, "b"),
+    "EnablePerceptualColorBoost": (0, 1, "b"),
+    "PerceptualColorBoostStrength": (0, 2, "f"),
+    "EnableFixedColorVolumeBoost": (0, 1, "b"),
+    "ColorVolumePeakNits": (400, 2000, "f"),
+    "ColorVolumeLuminanceRecoveryPercent": (0, 100, "i"),
+    "EnableColorVolumeICtCp": (0, 1, "b"),
 }
 
 class BridgeError(Exception):
@@ -153,6 +162,17 @@ def validate_job(obj, session, last):
     if type(jid) is not int or jid <= last or jid > 1000000000:
         return None
     op = obj.get("op")
+    if op=="measure":
+        if set(obj)-{"session","id","op","variant","shader_commit","settings","patches","warmup_ms"}:
+            raise BridgeError("Unknown measurement job fields")
+        proxy={k:v for k,v in obj.items() if k not in ("variant","patches")}
+        proxy["op"]="test"
+        validate_job(proxy,session,last)
+        if obj.get("variant") not in ("raw","shader"):
+            raise BridgeError("Invalid measurement variant")
+        if not isinstance(obj.get("patches"),list) or not 1<=len(obj["patches"])<=64:
+            raise BridgeError("Invalid measurement patch count")
+        return obj
     if isinstance(op,str) and op in BENCH_OPS:
         allowed={"session","id","op"}
         if op in ("benchmark_start","benchmark_restart","benchmark_set"):
@@ -593,6 +613,7 @@ class Session:
         self.box,self.shader,self.pid=box,shader,pid
         self.log_path=log_path
         self.benchmark=benchmark
+        self.colourspace=None
         self.child=None
         self.benchmark_config=dict(BENCH_DEFAULTS)
         self.standalone_base=None # comparison baseline saved before standalone revisions
@@ -887,7 +908,9 @@ class Session:
     def publish(self,state,jid,**extra):
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"shader_sha256":self.current_hash,
-                         "bridge_protocol":4,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":5,"comparison_mode":"precompiled_pair_v1",
+                          "colourspace_measurement":self.colourspace is not None,
+                          "colourspace_limits":self.colourspace,
                          "benchmark_control":self.benchmark is not None,
                          "benchmark_phase_sync":False,
                          "benchmark_scene_reset":self.benchmark is not None,
@@ -904,7 +927,7 @@ class Session:
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
     def safe_local_reason(cls,raw):
-        if raw in cls.LOCAL_ERRORS or raw in cls.PAIR_ERRORS:return raw
+        if raw in cls.LOCAL_ERRORS or raw in cls.PAIR_ERRORS or raw in ("Measurement restoration failed","Measurement state changed","Measurement requires only X36 active, overlay closed and a rendered baseline","Measurement settings snapshot unavailable","Finish measurement before another operation"):return raw
         m=re.fullmatch(r"(Pair (?:baseline|candidate) (?:schema|readback)) (missing|extra|type|value):([A-Za-z_]\w*)",raw)
         if m:
             # Unknown identifiers are not sent to the mailbox, only the
@@ -1155,8 +1178,80 @@ class Session:
             report.update(benchmark_result)
         self.box.put(base+"summary.json",json_bytes(report))
         return report
+    def execute_measurement(self,job):
+        if self.colourspace is None or self.benchmark is not None:
+            raise BridgeError("Measurement requires locally authorized ColourSpace mode")
+        colourspace_measure.validate(job,self.colourspace)
+        caps=self.local("status",timeout=10).split()
+        if "colourspace_measure_v1" not in caps:
+            raise BridgeError("Install the ColourSpace-capable X36 add-on")
+        self.restore()
+        commit=job.get("shader_commit")
+        settings=dict(job.get("settings",{}))
+        attempted=False
+        scoped=False
+        candidate_hash=None
+        output={"status":"ok","variant":job["variant"],"shader_commit":commit,
+                "requested_settings":settings,"bits":10,"range":"FULL","transfer":"ST2084",
+                "primaries":"BT2020","rows":[]}
+        def verify():
+            if sha(bounded_read(self.shader,MAX_SHADER))!=candidate_hash:
+                raise BridgeError("Shader file changed during measurement")
+            self.local("measurement_verify",timeout=5)
+        def save(data,state):
+            output["rows"]=list(data)
+            output["measurement_state"]=state
+            output["completed_count"]=len(data)
+            atomic_write(self.dir/("colourspace-"+str(job["id"])+".json"),json_bytes(output))
+        try:
+            if commit:
+                data=fetch_shader(commit)
+                self.check_stop()
+                if sha(data)!=self.current_hash:
+                    self.replace(data)
+                    self.local("reload")
+            if job["variant"]=="shader":
+                settings.update(ShowOSD=False,ShowAPLGraph=False)
+                output["requested_settings"]=settings
+                scoped=True
+                self.local("set_job "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
+            candidate_hash=self.current_hash
+            output["shader_sha256"]=candidate_hash
+            attempted=True
+            self.local("measurement_begin "+job["variant"],timeout=10)
+            self.stop_event.wait(job.get("warmup_ms",2000)/1000)
+            self.check_stop()
+            verify()
+            colourspace_measure.acquire(self,job,self.colourspace,verify,save,self.colourspace["quoted_xml"])
+        except StopRequested:
+            output["status"]="cancelled"
+            save(output["rows"],"cancelled")
+            raise
+        except Exception as e:
+            output["status"]="error"
+            output["message"]=str(e) if isinstance(e,BridgeError) else type(e).__name__
+            save(output["rows"],"failed")
+        finally:
+            restored=True
+            if attempted:
+                try:self.local("measurement_end",timeout=10,cleanup=True)
+                except Exception:restored=False
+            if scoped:
+                try:self.local("restore_job",timeout=10,cleanup=True)
+                except Exception:restored=False
+            try:self.restore(cleanup=True)
+            except Exception:restored=False
+            output["restored_baseline"]=restored
+            if not restored:
+                output["status"]="error"
+                output["message"]="Measurement rollback could not be verified; inspect local ReShade state."
+                output["requires_local_inspection"]=True
+            save(output["rows"],output.get("measurement_state","failed"))
+        return output
+
     def execute(self,job):
         self.check_stop()
+        if job["op"]=="measure":return self.execute_measurement(job)
         if "config" in job and job["op"] in ("test","compare") and self.benchmark is None:
             raise BridgeError("Benchmark config requires locally authorized benchmark mode")
         if job.get("close_after",False) and self.benchmark is None:
@@ -1319,7 +1414,7 @@ class Session:
                     print("Job failed:",result["message"],flush=True)
                 result.update({"session":self.session,"id":last})
                 self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
-                if job["op"]=="finish":break
+                if job["op"]=="finish" or result.get("requires_local_inspection"):break
                 self.publish("ready",last,result="results/"+self.session+"/"+str(last)+"/result.json",
                              addon_connected=(self.dir/"ready.txt").exists() and
                              (self.benchmark is None or self.benchmark_running()))
@@ -1617,6 +1712,13 @@ def find_game(name, wait_seconds):
 def main():
     parser=argparse.ArgumentParser(description="Manual X36 shader profiling bridge")
     parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--colourspace",action="store_true",help="Authorize local ColourSpace Servant HDR measurements")
+    parser.add_argument("--colourspace-port",type=int,default=20102)
+    parser.add_argument("--colourspace-quoted-xml",action="store_true",help="Use quoted XML version attribute instead of vendor sample syntax")
+    parser.add_argument("--colourspace-max-patch-nits",type=float,default=1500)
+    parser.add_argument("--colourspace-max-bg-nits",type=float,default=400)
+    parser.add_argument("--colourspace-max-area",type=float,default=100)
+    parser.add_argument("--colourspace-max-patches",type=int,default=32)
     parser.add_argument("--repo",help="Dedicated private GitHub mailbox (mspeedo/name)")
     target=parser.add_mutually_exclusive_group()
     target.add_argument("--game",help="Exact running Windows executable name, e.g. Game.exe")
@@ -1632,6 +1734,15 @@ def main():
     if args.self_test:
         self_test();return
     if os.name!="nt":raise BridgeError("Windows only")
+    if args.colourspace and args.benchmark:raise BridgeError("ColourSpace mode requires a locally running pattern generator, not the benchmark")
+    if args.colourspace:
+        colourspace_measure.number(args.colourspace_port,1,65535)
+        colourspace_measure.number(args.colourspace_max_patch_nits,1,10000)
+        colourspace_measure.number(args.colourspace_max_bg_nits,1,10000)
+        colourspace_measure.number(args.colourspace_max_area,.1,100)
+        colourspace_measure.number(args.colourspace_max_patches,1,64)
+        print("ColourSpace: use a scratch profiling window with a connected probe, Servant mode and a full-screen PQ FULL 10-bit DogeGen. Configure settling delay in ColourSpace. Measurements are appended; no remote profile erasure.")
+        print("Measurement jobs may temporarily disable X36 or replace it with a commit from the shader repository. Input limits do not guarantee post-shader luminance limits.")
     if not 0<=args.wait_game<=300:raise BridgeError("Wait must be 0-300 seconds")
     if args.wait_game and not args.game:raise BridgeError("--wait-game requires --game")
     folder=Path(sys.executable if getattr(sys,"frozen",False) else __file__).absolute().parent
@@ -1681,6 +1792,10 @@ def main():
         return
     box=Mailbox(repo,token)
     session=Session(box,shader,pid,minutes,log,args.recover_original,benchmark)
+    if args.colourspace:
+        session.colourspace={"port":args.colourspace_port,"max_patch_nits":args.colourspace_max_patch_nits,
+                             "max_bg_nits":args.colourspace_max_bg_nits,"max_area":args.colourspace_max_area,
+                             "max_patches":args.colourspace_max_patches,"quoted_xml":args.colourspace_quoted_xml}
     # Cooperative shutdown also works in a CMD batch: no asynchronous Python
     # exception can interrupt an atomic file transaction or the rollback.
     signals=[signal.SIGINT]
