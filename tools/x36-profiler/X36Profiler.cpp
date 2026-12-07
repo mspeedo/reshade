@@ -75,6 +75,7 @@ struct LocalControl {
     PairUniforms pairSettings;
     uint64_t reloadGeneration=0,pairGeneration=0;
     bool measurementActive=false, measurementRaw=false;
+    bool measurementIdleMode=false, measurementPrepared=false, measurementOriginalEffects=true;
     uint64_t measurementGeneration=0;
     PairUniforms measurementSettings;
 };
@@ -372,14 +373,25 @@ static bool restoreJobSettings(effect_runtime* rt,LocalControl& c) {
     if(ok)c.jobOriginal.clear();
     return ok;
 }
+static bool allMeasurementTechniquesDisabled(effect_runtime* rt) {
+    // A missing target can mean effects are loading; never accept an empty
+    // enumeration as proof of a ready, shader-free runtime.
+    if(!rt->find_technique(TargetEffect,TargetTechnique).handle)return false;
+    bool ok=true;
+    rt->enumerate_techniques(nullptr,[&](effect_runtime*,effect_technique h){
+        if(rt->get_technique_state(h))ok=false;
+    });
+    return ok;
+}
 static bool endMeasurement(effect_runtime* rt,LocalControl& c) {
-    if(!c.measurementActive)return true;
+    if(!c.measurementActive&&!c.measurementPrepared)return true;
+    // Restore job uniforms before disabling the only technique we enabled.
+    const bool settingsOk=restoreJobSettings(rt,c);
     auto h=rt->find_technique(TargetEffect,TargetTechnique);
-    if(!h.handle)return false;
-    rt->set_technique_state(h,true);
-    if(!rt->get_technique_state(h))return false;
-    c.measurementActive=false;c.measurementRaw=false;c.measurementSettings.clear();
-    return true;
+    if(h.handle&&c.measurementPrepared)rt->set_technique_state(h,false);
+    rt->set_effects_state(c.measurementOriginalEffects);
+    c.measurementActive=false;c.measurementRaw=false;c.measurementPrepared=false;c.measurementSettings.clear();
+    return settingsOk&&allMeasurementTechniquesDisabled(rt)&&rt->get_effects_state()==c.measurementOriginalEffects;
 }
 static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
     bool ok=endMeasurement(rt,c);
@@ -478,7 +490,8 @@ static std::map<std::string,std::string> pairDefinitions(effect_runtime* rt,cons
 }
 static bool onlyMeasurementTarget(effect_runtime* rt,bool raw) {
     auto h=rt->find_technique(TargetEffect,TargetTechnique);
-    if(!h.handle||!rt->get_effects_state()||rt->get_technique_state(h)==raw)return false;
+    if(raw)return allMeasurementTechniquesDisabled(rt);
+    if(!h.handle||!rt->get_effects_state()||!rt->get_technique_state(h))return false;
     bool ok=true;
     rt->enumerate_techniques(nullptr,[&](effect_runtime*,effect_technique t){
         if(rt->get_technique_state(t)&&(raw||t.handle!=h.handle))ok=false;
@@ -489,7 +502,7 @@ static bool verifyMeasurement(effect_runtime* rt,State& s) {
     auto& c=s.control;
     if(!c.measurementActive||s.overlay||c.reloadGeneration!=c.measurementGeneration||
        !onlyMeasurementTarget(rt,c.measurementRaw))return false;
-    if(c.measurementRaw)return true;
+    if(c.measurementRaw)return rt->get_effects_state()==c.measurementOriginalEffects;
     PairUniforms current;
     return s.baselineRendered&&readPairUniforms(rt,TargetEffect,current)&&
            samePairUniforms(current,c.measurementSettings,true);
@@ -577,6 +590,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         c.session=sid;c.dir=root/sid;c.last=0;c.originalSeconds=s.seconds;
         c.original.fill(std::numeric_limits<double>::quiet_NaN());
         c.jobOriginal.clear();
+        c.measurementIdleMode=false;c.measurementPrepared=false;c.measurementActive=false;
         for(size_t i=0;i<SettingCount;++i)if(controllable(i))
             c.original[i]=settingValue(rt,controlHandle(rt,i),settings[i].kind);
         if(!reply(c.dir/L"ready.txt","ready\n")){releaseControl(rt,s);return;}
@@ -595,8 +609,9 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 if(c.pending)respond(c,false,"Cancelled by local shutdown");
                 c.last=seq;c.pending=seq;c.action="shutdown";c.deadline=now+std::chrono::seconds(30);
                 if(s.recording||s.draining)save(rt,s,"bridge shutdown");
+                const bool measurementRestored=endMeasurement(rt,c);
                 const bool pairRestored=endPair(rt,c);
-                if(!pairRestored){
+                if(!pairRestored&&!c.measurementIdleMode){
                     restoreSettings(rt,c);
                     respond(c,false,"Pair restoration not confirmed; restart game or reload ReShade");
                     releaseControl(rt,s,false);return;
@@ -605,7 +620,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                     c.action="shutdown_reload";c.reloadSeen=false;c.renderSeen=false;
                     rt->reload_effect_next_frame(rt->find_technique(TargetEffect,TargetTechnique).handle?TargetEffect:nullptr);
                 } else {
-                    const bool ok=restoreSettings(rt,c);
+                    const bool ok=restoreSettings(rt,c)&&(!c.measurementIdleMode||(measurementRestored&&allMeasurementTechniquesDisabled(rt)));
                     respond(c,ok,ok?"Original settings restored; bridge closed":"Some original settings could not be restored");
                     releaseControl(rt,s,false);
                 }
@@ -738,7 +753,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             if(c.reloadSeen&&(c.renderSeen||now>=c.warmup)) {
                 auto tech=rt->find_technique(TargetEffect,TargetTechnique);
                 const bool ok=tech.handle&&restoreSettings(rt,c);
-                const bool verified=ok&&c.renderSeen;
+                const bool verified=ok&&(c.measurementIdleMode?allMeasurementTechniquesDisabled(rt):c.renderSeen);
                 respond(c,verified,verified?"Original shader reloaded and settings restored":"Original file restored; reload/render or settings could not be verified");
                 releaseControl(rt,s,false);return;
             }
@@ -751,6 +766,12 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(now>=c.deadline) {
             if((c.action=="profile"||c.action=="profile_phase")&&s.recording)stop(s);
             respond(c,false,"Local operation timed out");return;
+        }
+        if(c.action=="measurement_reload_idle") {
+            if(c.reloadSeen&&allMeasurementTechniquesDisabled(rt)){
+                respond(c,true,"Target reloaded with all techniques disabled");return;
+            }
+            return;
         }
         if(c.action=="reload") {
             if(c.reloadSeen&&c.renderSeen){respond(c,true,"Target reloaded and rendered");return;}
@@ -844,6 +865,37 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     if(op=="pair_verify"){
         const bool ok=verifyPair(rt,c);respond(c,ok,ok?"No reloads since priming; settings verified":"Pair invalidated");return;
     }
+    if(op=="measurement_idle"){
+        if(c.measurementPrepared||c.measurementActive||c.pair||c.pairPreparing||
+           s.overlay||!allMeasurementTechniquesDisabled(rt)){
+            respond(c,false,"Measurement idle requires all techniques disabled and overlay closed");return;
+        }
+        c.measurementIdleMode=true;
+        c.measurementOriginalEffects=rt->get_effects_state();
+        respond(c,true,"Measurement idle verified");return;
+    }
+    if(op=="measurement_prepare"){
+        if(!c.measurementIdleMode||c.measurementPrepared||c.measurementActive||s.overlay||
+           !allMeasurementTechniquesDisabled(rt)){
+            respond(c,false,"Measurement idle requires all techniques disabled and overlay closed");return;
+        }
+        auto h=rt->find_technique(TargetEffect,TargetTechnique);
+        c.measurementPrepared=true;
+        s.baselineRendered=false;
+        rt->set_effects_state(true);
+        rt->set_technique_state(h,true);
+        // GPU resources may be created asynchronously. The controller polls
+        // status for a fresh baseline render before applying job settings.
+        respond(c,true,"Measurement shader activation requested");return;
+    }
+    if(op=="measurement_reload_idle"){
+        if(!c.measurementIdleMode||c.measurementActive||c.measurementPrepared){
+            respond(c,false,"Finish measurement before another operation");return;
+        }
+        c.reloadSeen=false;c.renderSeen=false;
+        rt->reload_effect_next_frame(rt->find_technique(TargetEffect,TargetTechnique).handle?TargetEffect:nullptr);
+        return;
+    }
     if(op=="measurement_end"){
         const bool ok=endMeasurement(rt,c);
         respond(c,ok,ok?"Measurement target restored":"Measurement restoration failed");return;
@@ -854,17 +906,17 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     }
     if(op=="measurement_begin"){
         std::string mode,extra;
-        if(!(in>>mode)||(in>>extra)||(mode!="raw"&&mode!="shader")||c.measurementActive||
-            c.pair||c.pairPreparing||s.overlay||!onlyMeasurementTarget(rt,false)||
-            !s.baselineRendered){
-            respond(c,false,"Measurement requires only X36 active, overlay closed and a rendered baseline");return;
+        if(!(in>>mode)||(in>>extra)||(mode!="raw"&&mode!="shader")||!c.measurementIdleMode||c.measurementActive||
+            c.pair||c.pairPreparing||s.overlay||
+            (mode=="raw"?(c.measurementPrepared||!allMeasurementTechniquesDisabled(rt)):
+                (!c.measurementPrepared||!onlyMeasurementTarget(rt,false)||!s.baselineRendered))){
+            respond(c,false,"Measurement requires verified raw idle or freshly rendered X36");return;
         }
         c.measurementRaw=mode=="raw";
         if(!c.measurementRaw&&!readPairUniforms(rt,TargetEffect,c.measurementSettings)){
             respond(c,false,"Measurement settings snapshot unavailable");return;
         }
         c.measurementActive=true;c.measurementGeneration=c.reloadGeneration;
-        if(c.measurementRaw)rt->set_technique_state(rt->find_technique(TargetEffect,TargetTechnique),false);
         if(!verifyMeasurement(rt,s)){
             endMeasurement(rt,c);
             respond(c,false,"Measurement state changed");return;
@@ -887,7 +939,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
@@ -995,7 +1047,7 @@ static void reload(effect_runtime* rt) {
     s->target={};s->handles={};s->baselineRendered=false;
     ++s->control.reloadGeneration;
     if(s->control.pair&&!s->control.pairPreparing)s->control.pairInvalid=true;
-    if(s->control.action=="reload"||s->control.action=="shutdown_reload"||s->control.action=="pair_load"){
+    if(s->control.action=="reload"||s->control.action=="shutdown_reload"||s->control.action=="pair_load"||s->control.action=="measurement_reload_idle"){
         s->control.reloadSeen=true;
         s->control.warmup=Clock::now()+std::chrono::seconds(3);
     }
