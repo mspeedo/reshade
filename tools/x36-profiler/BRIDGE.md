@@ -67,8 +67,13 @@ shader_sha256 and settings. Do not submit a new job until previous finishes.
 
 ## Limits
 
-A manually started session lasts 1-60 minutes; local lease renews for <=30s,
-bounded by the session deadline plus a short cleanup allowance. The bridge
+A manually started session defaults to 20 minutes, with 1-60 minutes available.
+Explicit local opt-in with `--minutes 0` removes the overall deadline; it does
+not install a service or survive process exit. The local add-on lease still
+renews for <=30s, bounded by the session deadline plus a short cleanup
+allowance in finite mode. Unlimited mode publishes `expires_unix: null`
+and `unlimited_session: true` in status.json. Stop with Q or Ctrl+C, or finish
+through the mailbox. All per-operation timeouts and validation remain. The bridge
 only accepts requests for the active random session. The local lease may survive
 up to 30 seconds after the remote deadline solely for cleanup. Jobs are not automatically
 executed after the session closes. No credentials in files or requests.
@@ -90,7 +95,7 @@ The mailbox opens even if the add-on is disconnected or no shader compiled. Sele
 
 Manually run Start-X36Bridge.bat alongside X36Bridge.exe in the shader folder.
 Edit GAME to the exact executable image name in Task Manager (Details tab),
-MAILBOX to your dedicated private repository, and MINUTES to 1-60.
+MAILBOX to your dedicated private repository, and MINUTES to 1-60 (or 0 for an explicitly unlimited session).
 Provide the token via X36_BRIDGE_TOKEN in the parent environment, or a local
 token.txt file beside the batch. The token file is plaintext; restrict access
 and do not share, sync or commit it. The bridge never takes a token as a

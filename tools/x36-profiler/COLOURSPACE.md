@@ -79,3 +79,7 @@ Every acquisition ends with the proven v5 full-field black measurement (100% geo
 ## Candidate revision acceptance fix
 
 Live acceptance with a historical v9.9 revision demonstrated that the generic reload command can fail when ReShade restores the disabled technique preset during reload. Compiler diagnostics were empty and the baseline source hash was restored. Candidate replacement now uses the existing measurement idle reload path before temporary activation; original restoration continues using the same idle reload path. Re-run a live A/B/A candidate test after installing the updated controller. No change to ReShade or the add-on is required.
+
+## Unlimited profiling sessions
+
+Use `--minutes 0` instead of `--minutes 60` for long physical profiling sessions. This is an explicit local opt-in; finite sessions keep their original defaults and behavior. Status reports `expires_unix: null` and `unlimited_session: true`. The local add-on heartbeat remains a rolling 30-second lease refreshed every three seconds, and acquisition still has its 600-second per-batch deadline, separate bounded cleanup, patch limits and Q/Ctrl+C cancellation. Never leave a running bridge unattended; stop it locally when profiling is finished. A failed acquisition still closes the persistent Servant socket and requires a local restart. Use a minimum 3% measurement patch area for the X36 physical probe, and restore full-field black between batches.

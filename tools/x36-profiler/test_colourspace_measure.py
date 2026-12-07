@@ -11,6 +11,42 @@ from unittest.mock import patch
 import colourspace_measure as cs
 import x36_bridge as x36
 
+class SessionDurationTest(unittest.TestCase):
+    def make_session(self,minutes,td):
+        box=SimpleNamespace()
+        with patch.dict(x36.os.environ,{"LOCALAPPDATA":td}), patch.object(x36,"check_local",side_effect=lambda p:p):
+            return x36.Session(box,Path(td)/x36.SHADER,123,minutes,None)
+
+    def test_unlimited_keeps_renewable_short_lease(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(x36.time,"monotonic",return_value=100), patch.object(x36.time,"time",return_value=1000):
+                s=self.make_session(0,td)
+                self.assertEqual(s.end,float("inf"))
+                self.assertIsNone(s.expiry)
+            with patch.object(x36.time,"monotonic",return_value=100000), patch.object(x36.time,"time",return_value=100900), patch.object(x36,"atomic_write") as write:
+                s.check_stop()
+                s.lease()
+                self.assertEqual(write.call_args.args[1].decode().split(),[s.session,"123","100930"])
+                with patch.object(x36.time,"time",return_value=100903):
+                    s.lease()
+                    self.assertEqual(write.call_args.args[1].decode().split()[-1],"100933")
+                s.stop_event.set()
+                with self.assertRaises(x36.StopRequested):s.check_stop()
+                s.lease(cleanup=True)
+                self.assertEqual(write.call_args.args[1].decode().split()[-1],"100930")
+
+    def test_finite_expiry_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(x36.time,"monotonic",return_value=100), patch.object(x36.time,"time",return_value=1000):
+                s=self.make_session(1,td)
+                self.assertEqual(s.end,160)
+                self.assertEqual(s.expiry,1060)
+            with patch.object(x36.time,"monotonic",return_value=161), patch.object(x36.time,"time",return_value=1061), patch.object(x36,"atomic_write") as write:
+                with self.assertRaises(x36.StopRequested):s.check_stop()
+                with self.assertRaises(x36.BridgeError):s.lease()
+                s.lease(cleanup=True)
+                self.assertEqual(write.call_args.args[1].decode().split()[-1],"1091")
+
 class ProtocolTest(unittest.TestCase):
     def setUp(self):
         self.server=socket.socket()

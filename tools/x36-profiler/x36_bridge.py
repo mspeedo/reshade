@@ -637,8 +637,10 @@ class Session:
         self.box.cancel_event=self.stop_event
         self.original=None
         self.current_hash=None
-        self.end=time.monotonic()+minutes*60
-        self.expiry=int(time.time()+minutes*60)
+        # Zero is an explicit local opt-in to a session without an overall deadline.
+        # Keep the short renewable add-on lease and all per-operation deadlines.
+        self.end=math.inf if minutes==0 else time.monotonic()+minutes*60
+        self.expiry=None if minutes==0 else int(time.time()+minutes*60)
         self.seq=0
         self.owns_lock=False
         self.ready=False
@@ -802,7 +804,9 @@ class Session:
     def lease(self,cleanup=False):
         if not cleanup and time.monotonic()>=self.end:
             raise BridgeError("Session expired")
-        expiry=min(self.expiry+30,int(time.time())+30) if not cleanup else int(time.time())+30
+        expiry=int(time.time())+30
+        if not cleanup and self.expiry is not None:
+            expiry=min(self.expiry+30,expiry)
         with self.lease_lock:
             pid=self.pid if self.benchmark is None or self.benchmark_running() else 0
             atomic_write(self.root/"lease.txt",f"{self.session} {pid} {expiry}\n".encode())
@@ -907,7 +911,8 @@ class Session:
             return {"log_available":False,"message":"ReShade log unavailable or upload failed"}
     def publish(self,state,jid,**extra):
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
-                         "expires_unix":self.expiry,"shader_sha256":self.current_hash,
+                         "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
+                         "shader_sha256":self.current_hash,
                          "bridge_protocol":6,"comparison_mode":"precompiled_pair_v1",
                           "colourspace_measurement":self.colourspace is not None,
                           "colourspace_limits":self.colourspace,
@@ -1779,7 +1784,7 @@ def main():
     target.add_argument("--pid",type=int,help="Explicit running game process ID")
     target.add_argument("--benchmark",type=Path,help="Locally authorized BenchmarkHost12.exe or BenchmarkHost.exe; start stopped")
     parser.add_argument("--wait-game",type=int,default=0,metavar="SECONDS",help="Wait up to this many seconds for --game (0-300)")
-    parser.add_argument("--minutes",type=int,help="Session duration, 1-60 minutes (default 20)")
+    parser.add_argument("--minutes",type=int,help="Session duration, 1-60 minutes, or 0 for no overall expiry (default 20)")
     parser.add_argument("--log",type=Path,help="Local ReShade log path; auto-detected if omitted")
     parser.add_argument("--token-file",type=Path,help="Local file containing mailbox-only GitHub token; otherwise X36_BRIDGE_TOKEN or prompt")
     parser.add_argument("--yes",action="store_true",help="Authorize this manually launched session without interactive prompts")
@@ -1847,15 +1852,17 @@ def main():
     else:
         if args.yes:raise BridgeError("--yes requires --game or --pid")
         pid=int(input("Game process ID (Task Manager > Details): ").strip())
-    minutes=args.minutes if args.minutes is not None else (20 if args.yes else int(input("Session minutes (1-60, default 20): ").strip() or "20"))
-    if not 1<=minutes<=60 or not (pid==0 if benchmark is not None else 1<=pid<=0xffffffff):
+    minutes=args.minutes if args.minutes is not None else (20 if args.yes else int(input("Session minutes (0 = unlimited, 1-60, default 20): ").strip() or "20"))
+    if not 0<=minutes<=60 or not (pid==0 if benchmark is not None else 1<=pid<=0xffffffff):
         raise BridgeError("Invalid session settings")
     log=check_local(args.log.expanduser().absolute()) if args.log else (check_local(benchmark.parent/"ReShade.log") if benchmark else discover_log(shader))
     if not args.yes and args.log is None:
         chosen=input("ReShade log path (Enter = "+(str(log) if log else "no log") + "): ").strip().strip('"')
         if chosen:log=check_local(Path(chosen).expanduser().absolute())
     print("Compiler errors and warnings from the selected log will be sent to the private mailbox.")
-    if not args.yes and input("Type START to authorize this temporary session: ").strip().casefold()!="start":
+    if minutes==0:
+        print("Unlimited session authorized locally: no overall expiry. Press Q or Ctrl+C to stop; short add-on lease and operation timeouts remain active.",flush=True)
+    if not args.yes and input("Type START to authorize this manually controlled session: ").strip().casefold()!="start":
         return
     box=Mailbox(repo,token)
     session=Session(box,shader,pid,minutes,log,args.recover_original,benchmark)
