@@ -869,7 +869,16 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             endMeasurement(rt,c);
             respond(c,false,"Measurement state changed");return;
         }
-        respond(c,true,"Measurement state verified");return;
+        std::ostringstream snapshot;
+        snapshot.imbue(std::locale::classic());
+        snapshot<<std::setprecision(17)<<"verified";
+        if(!c.measurementRaw){
+            for(const auto& item:c.measurementSettings){
+                if(controlIndex(item.first)!=SettingCount)
+                    snapshot<<' '<<item.first<<'='<<item.second.value;
+            }
+        }
+        respond(c,true,snapshot.str());return;
     }
     if(c.measurementActive){respond(c,false,"Finish measurement before another operation");return;}
     if(op=="status") {
@@ -973,7 +982,7 @@ static void init(effect_runtime* rt) {
     auto& s=*rt->create_private_data<State>();s.bridgeAvailable=registerBridge!=nullptr;
     reshade::get_config_value(rt,"X36Profiler","DurationSeconds",s.seconds);
     s.seconds=std::clamp(s.seconds,0,120);
-    if(!s.bridgeAvailable)s.status="Missing X36 timestamp bridge: install the matching profiler ReShade DLL.";
+    if(!s.bridgeAvailable)s.status="Measurement control available. GPU timing requires the matching profiler ReShade DLL.";
 }
 static void destroy(effect_runtime* rt) {
     auto* s=rt->get_private_data<State>();if(!s)return;
@@ -1011,7 +1020,7 @@ static void present(effect_runtime* rt) {
         }else if(s->recording&&!s->submittedSincePresent)++s->missingTechniqueFrames;
         s->submittedSincePresent=false;
         controlTick(rt,*s,now);
-        if(s->control.session.empty()&&!s->overlay&&rt->is_key_pressed(VK_F9)) {
+        if(s->bridgeAvailable&&s->control.session.empty()&&!s->overlay&&rt->is_key_pressed(VK_F9)) {
             if(s->recording)stop(*s);
             else if(!s->draining)start(*s);
         }
