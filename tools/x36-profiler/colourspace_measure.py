@@ -55,14 +55,21 @@ def validate(job, limits):
         result.append(p)
     return result
 
+class ServantError(RuntimeError):
+    """Sanitized stage diagnostics; never include arbitrary peer data."""
+
 class Servant:
     def __init__(self, port, deadline, check_stop, quoted=False):
         self.port,self.deadline,self.check_stop,self.quoted=port,deadline,check_stop,quoted
         self.sock=None
     def connect(self):
         self.close()
-        self.sock=socket.create_connection(("127.0.0.1",self.port),timeout=5)
-        self.sock.settimeout(.5)
+        try:
+            self.sock=socket.create_connection(("127.0.0.1",self.port),timeout=5)
+            self.sock.settimeout(.5)
+        except OSError as e:
+            raise ServantError(f"TCP connect: {type(e).__name__}") from e
+        print("ColourSpace: TCP connected",flush=True)
     def close(self):
         if self.sock:
             self.sock.close()
@@ -71,14 +78,17 @@ class Servant:
         self.check_stop()
         if time.monotonic()>=deadline:
             raise TimeoutError("ColourSpace timeout")
-    def recv(self,n,deadline):
+    def recv(self,n,deadline,stage="response"):
         b=bytearray()
         while len(b)<n:
-            self.check(deadline)
-            try: part=self.sock.recv(n-len(b))
-            except socket.timeout: continue
-            if not part: raise ConnectionError("ColourSpace disconnected")
-            b.extend(part)
+            try:
+                self.check(deadline)
+                try: part=self.sock.recv(n-len(b))
+                except socket.timeout: continue
+                if not part: raise ConnectionError("ColourSpace disconnected")
+                b.extend(part)
+            except OSError as e:
+                raise ServantError(f"{stage}: {type(e).__name__} ({len(b)}/{n} bytes)") from e
         return bytes(b)
     def send(self,tag,fields=None,command=None,reply=False):
         deadline=min(self.deadline,time.monotonic()+60)
@@ -88,11 +98,16 @@ class Servant:
         for k,v in (fields or {}).items():ET.SubElement(e,k).text=str(v)
         root='<CS_RMC version="1">' if self.quoted else '<CS_RMC version=1>'
         data=('<?xml version="1.0" encoding="UTF-8" ?>\n'+root+'\n'+ET.tostring(e,encoding="unicode")+'\n</CS_RMC>\n').encode("ascii")
-        self.sock.sendall(struct.pack("!I",len(data))+data)
+        try:
+            self.sock.sendall(struct.pack("!I",len(data))+data)
+        except OSError as e:
+            raise ServantError(f"{tag} send: {type(e).__name__}") from e
+        print(f"ColourSpace: sent {tag} ({len(data)} XML bytes)",flush=True)
         if not reply:return
-        n=struct.unpack("!I",self.recv(4,deadline))[0]
-        if not 0<n<=65536:raise ValueError("Invalid ColourSpace frame")
-        raw=self.recv(n,deadline).decode("utf-8-sig").strip("\x00\r\n ")
+        n=struct.unpack("!I",self.recv(4,deadline,tag+" response header"))[0]
+        if not 0<n<=65536:raise ServantError("Invalid ColourSpace response frame length")
+        raw=self.recv(n,deadline,tag+" response payload").decode("utf-8-sig").strip("\x00\r\n ")
+        print(f"ColourSpace: received {tag} response ({n} XML bytes)",flush=True)
         if "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():raise ValueError("Unexpected XML declaration")
         raw=re.sub(r'(<CS_RMC\s+version\s*=\s*)1(?=\s|>)',r'\g<1>"1"',raw,count=1)
         root=ET.fromstring(raw)

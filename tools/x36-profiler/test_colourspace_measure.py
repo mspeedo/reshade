@@ -66,6 +66,18 @@ class ProtocolTest(unittest.TestCase):
         with self.assertRaises(ValueError):cs.validate(self.job|{"shader_commit":"b"*40},self.limits)
         with self.assertRaises(x36.BridgeError):x36.validate_job(self.job|{"path":"anything"},"a"*32,0)
         self.assertIsNone(x36.validate_job(self.job,"b"*32,0))
+    def test_connect_diagnostics(self):
+        client=cs.Servant(20102,time.monotonic()+1,lambda:None)
+        with patch.object(socket,"create_connection",side_effect=TimeoutError):
+            with self.assertRaisesRegex(cs.ServantError,"TCP connect: TimeoutError"):
+                client.connect()
+    def test_response_diagnostics(self):
+        client=cs.Servant(20102,time.monotonic()+1,lambda:None)
+        client.sock=SimpleNamespace(recv=lambda _:b"")
+        with self.assertRaisesRegex(cs.ServantError,"measurement response header: ConnectionError .*0/4 bytes"):
+            client.recv(4,time.monotonic()+1,"measurement response header")
+        with self.assertRaisesRegex(cs.ServantError,"measurement response payload: TimeoutError .*0/12 bytes"):
+            client.recv(12,time.monotonic()-1,"measurement response payload")
     def test_pq(self):
         self.assertEqual(cs.pq_encode(100),520)
         self.assertAlmostEqual(cs.pq_decode(520),100,delta=1)

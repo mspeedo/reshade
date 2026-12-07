@@ -55,3 +55,7 @@ Read results from x36-bridge/results/SESSION/ID/result.json. Each row includes t
 - Only then collect the larger HDR color-volume sweep.
 
 The updated add-on's measurement control does not require the special GPU timestamp export, so stock compatible full-add-on ReShade is sufficient in principle. GPU timing still requires the instrumented build. Windows build and hardware acceptance are required before production use.
+
+## Servant timeout diagnostics
+
+The controller logs TCP connection success, each sent command tag and XML byte count, and each received measurement payload length. A network failure in a measurement result now distinguishes TCP connect, command send, response header and response payload, with received byte counts. These are transport diagnostics, not proof that ColourSpace accepted a command or that DogeGen rendered it. Check for any ColourSpace remote-client confirmation dialog and compare DogeGen `debug 1` output with the controller log. No protocol framing or shader behavior is changed by this diagnostic update.

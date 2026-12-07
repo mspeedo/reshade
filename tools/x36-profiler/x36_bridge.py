@@ -1256,7 +1256,7 @@ class Session:
             raise
         except Exception as e:
             output["status"]="error"
-            output["message"]=str(e) if isinstance(e,BridgeError) else type(e).__name__
+            output["message"]=str(e) if isinstance(e,(BridgeError,colourspace_measure.ServantError)) else type(e).__name__
             save(output["rows"],"failed")
         finally:
             restored=True
