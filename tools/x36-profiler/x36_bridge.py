@@ -1206,6 +1206,15 @@ class Session:
             output["completed_count"]=len(data)
             atomic_write(self.dir/("colourspace-"+str(job["id"])+".json"),json_bytes(output))
         try:
+            # Reload candidates while all techniques remain disabled. A normal
+            # ReShade reload may reset the enable state from the active preset.
+            # Activate only after the new revision is compiled in idle mode.
+            if commit:
+                data=fetch_shader(commit)
+                self.check_stop()
+                if sha(data)!=self.current_hash:
+                    self.replace(data)
+                    self.local("measurement_reload_idle")
             if job["variant"]=="shader":
                 attempted=True
                 self.local("measurement_prepare",timeout=10)
@@ -1218,12 +1227,6 @@ class Session:
                     self.stop_event.wait(.2)
                 else:
                     raise BridgeError("X36 did not render after temporary activation")
-            if commit:
-                data=fetch_shader(commit)
-                self.check_stop()
-                if sha(data)!=self.current_hash:
-                    self.replace(data)
-                    self.local("reload")
             if job["variant"]=="shader":
                 if "colourspace_uniforms_v1" not in caps:
                     raise BridgeError("Install the updated ColourSpace uniform-discovery add-on")

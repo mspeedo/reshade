@@ -133,7 +133,7 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(send.call_args.args[1],{"red":0,"green":0,"blue":0,"bits":10,"mode":"FULL"})
         self.assertFalse(send.call_args.kwargs.get("reply",False))
 class IdleControllerTest(unittest.TestCase):
-    def run_batch(self,variant,fail=False,graph=True,missing=False):
+    def run_batch(self,variant,fail=False,graph=True,missing=False,candidate=False,reload_fail=False):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
             shader=root/"EOTF_Boost_X36.fx"
@@ -146,6 +146,11 @@ class IdleControllerTest(unittest.TestCase):
                     return "technique_found effects_enabled "+("technique_enabled baseline_rendered" if state["enabled"] else "technique_disabled")+" colourspace_idle_v2 colourspace_uniforms_v1"
                 if command=="measurement_idle":
                     self.assertFalse(state["enabled"])
+                if command=="measurement_reload_idle":
+                    self.assertFalse(state["enabled"])
+                    self.assertEqual(shader.read_bytes(),b"candidate shader")
+                    if reload_fail:raise x36.BridgeError("simulated reload failure")
+                if command=="reload":self.fail("Normal reload is incompatible with disabled measurement preset")
                 if command=="measurement_prepare":
                     self.assertFalse(state["enabled"])
                     state["enabled"]=True
@@ -168,28 +173,45 @@ class IdleControllerTest(unittest.TestCase):
                 benchmark=None,dir=root,shader=shader,current_hash=x36.sha(shader.read_bytes()),
                 check_stop=lambda:None,stop_event=SimpleNamespace(wait=lambda _:None),
                 local=local,restore=lambda **_:self.assertFalse(state["enabled"]))
+            def replace(data):
+                self.assertFalse(state["enabled"])
+                shader.write_bytes(data);session.current_hash=x36.sha(data)
+            def restore(**_):
+                self.assertFalse(state["enabled"])
+                if shader.read_bytes()!=b"test shader":replace(b"test shader")
+            session.replace=replace
+            session.restore=restore
             job={"id":1,"variant":variant,"patches":[{"rgb":[520,520,520]}],"warmup_ms":0}
             if missing:job["settings"]={"EnablePQHDRLUT":False}
+            if candidate:job["shader_commit"]="a"*40
             def acquire(session,job,limits,verify,save,quoted):
                 verify()
                 if fail:raise ConnectionError("simulated failure")
                 save([{"Y":100}],"completed")
-            with patch.object(cs,"acquire",acquire):
+            with patch.object(cs,"acquire",acquire),patch.object(x36,"fetch_shader",return_value=b"candidate shader"):
                 result=x36.Session.execute_measurement(session,job)
             self.assertFalse(state["enabled"])
             self.assertTrue(result["restored_baseline"])
-            self.assertEqual(result["status"],"error" if fail or missing else "ok")
+            self.assertEqual(result["status"],"error" if fail or missing or reload_fail else "ok")
+            self.assertEqual(shader.read_bytes(),b"test shader")
+            if candidate:
+                self.assertIn("measurement_reload_idle",events)
+                if not reload_fail:
+                    self.assertLess(events.index("measurement_reload_idle"),events.index("measurement_prepare"))
+                    self.assertEqual(result["shader_sha256"],x36.sha(b"candidate shader"))
             if missing:
                 self.assertEqual(result["message"],"Requested measurement setting missing: EnablePQHDRLUT")
                 self.assertFalse(any(e.startswith("set_job ") for e in events))
             if variant=="shader" and not graph and not missing:
                 self.assertEqual(result["absent_overlay_uniforms"],["ShowAPLGraph"])
-            self.assertEqual("measurement_prepare" in events,variant=="shader")
-            self.assertIn("measurement_end",events)
+            self.assertEqual("measurement_prepare" in events,variant=="shader" and not reload_fail)
+            if not reload_fail:self.assertIn("measurement_end",events)
     def test_raw_never_enables(self):self.run_batch("raw")
     def test_shader_restores_disabled(self):self.run_batch("shader")
     def test_failed_probe_restores_disabled(self):self.run_batch("shader",True)
     def test_compiled_out_graph(self):self.run_batch("shader",graph=False)
     def test_missing_explicit_setting(self):self.run_batch("shader",missing=True)
+    def test_candidate_reload_before_activation(self):self.run_batch("shader",candidate=True)
+    def test_candidate_failed_reload_restores_source(self):self.run_batch("shader",candidate=True,reload_fail=True)
 
 if __name__=="__main__":unittest.main()
