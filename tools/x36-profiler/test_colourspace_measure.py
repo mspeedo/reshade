@@ -18,6 +18,8 @@ class ProtocolTest(unittest.TestCase):
         self.server.listen()
         self.server.settimeout(3)
         self.messages=[]
+        self.wire=[]
+        self.connections=0
         self.thread=threading.Thread(target=self.serve,daemon=True)
         self.thread.start()
         self.limits={"port":self.server.getsockname()[1],"max_patches":32,"max_patch_nits":1500,"max_bg_nits":400,"max_area":100}
@@ -29,17 +31,20 @@ class ProtocolTest(unittest.TestCase):
         try:
             while True:
                 conn,_=self.server.accept()
+                self.connections+=1
                 with conn:
                     f=conn.makefile("rb")
                     while True:
                         n=f.read(4)
                         if not n:break
                         size=struct.unpack("!I",n)[0]
-                        raw=f.read(size).decode().replace("version=1>","version=\"1\">")
+                        original=f.read(size).decode()
+                        self.wire.append(original)
+                        raw=original.replace("version=1>","version=\"1\">")
                         root=ET.fromstring(raw);e=root[0];self.messages.append(e.tag)
                         if e.tag=="measurement":
                             response=ET.Element("CS_RMC",version="1");out=ET.SubElement(response,"result")
-                            for name in ("red","green","blue","bits","mode"):
+                            for name in ("red","green","blue","bits","mode","idx"):
                                 ET.SubElement(out,name).text=e.findtext(name)
                             for name,value in (("x",".3127"),("y",".329"),("Y","100")):
                                 ET.SubElement(out,name).text=value
@@ -60,6 +65,29 @@ class ProtocolTest(unittest.TestCase):
             self.assertAlmostEqual(rows[0]["X"],.3127*100/.329)
             self.assertTrue((Path(td)/"colourspace-1.csv").is_file())
             self.assertEqual(self.messages.count("measurement"),2)
+            self.assertTrue(rows[0]["rgb_echo_verified"])
+            self.assertTrue(rows[0]["idx_echo_verified"])
+            self.assertIn("<area>10.000000</area>",self.wire[0])
+            self.assertIn("<measurement>\n<red>520</red>\n<green>520</green>\n<blue>520</blue>\n<idx>1</idx>\n<bits>10</bits>\n<mode>FULL</mode>\n</measurement>\n</CS_RMC>",self.wire[2])
+    def test_persistent_connection(self):
+        with tempfile.TemporaryDirectory() as td:
+            client=cs.Servant(self.limits["port"],time.monotonic()+15,lambda:None)
+            client.connect()
+            session=SimpleNamespace(end=time.monotonic()+15,check_stop=lambda:None,dir=Path(td),colourspace_client=client)
+            try:
+                for jid in (1,2):
+                    rows=cs.acquire(session,self.job|{"id":jid},self.limits,lambda:None,lambda r,s:None)
+                    self.assertEqual(len(rows),2)
+                self.assertEqual(self.connections,1)
+            finally:client.close()
+    def test_missing_optional_echo(self):
+        client=cs.Servant(20102,time.monotonic()+1,lambda:None)
+        response=ET.fromstring("<CS_RMC><result><x>.3127</x><y>.329</y><Y>100</Y></result></CS_RMC>")
+        with patch.object(client,"send",return_value=response):
+            row=client.measure({"rgb":[520,520,520]},idx=1)
+            self.assertFalse(row["rgb_echo_verified"])
+            self.assertFalse(row["idx_echo_verified"])
+            self.assertEqual(row["Y"],100)
     def test_limits(self):
         for patch in ({"rgb":[1023,0,0]},{"rgb":[0,0,0],"background":[1023,0,0]},{"rgb":[0,0,0],"area":101},{"rgb":[True,0,0]},{"rgb":[0,0,0],"path":"anything"}):
             with self.assertRaises(ValueError):cs.validate(self.job|{"patches":[patch]},self.limits)

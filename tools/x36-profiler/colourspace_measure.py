@@ -94,12 +94,14 @@ class Servant:
         deadline=min(self.deadline,time.monotonic()+60)
         self.check(deadline)
         e=ET.Element(tag)
-        if command is not None:e.text=command
+        if command is not None:e.text="\n"+command+"\n"
         for k,v in (fields or {}).items():ET.SubElement(e,k).text=str(v)
+        if fields:ET.indent(e,space="")
         root='<CS_RMC version="1">' if self.quoted else '<CS_RMC version=1>'
-        data=('<?xml version="1.0" encoding="UTF-8" ?>\n'+root+'\n'+ET.tostring(e,encoding="unicode")+'\n</CS_RMC>\n').encode("ascii")
+        data=('<?xml version="1.0" encoding="UTF-8" ?>\n'+root+'\n'+ET.tostring(e,encoding="unicode")+'\n</CS_RMC>').encode("utf-8")
         try:
-            self.sock.sendall(struct.pack("!I",len(data))+data)
+            self.sock.sendall(struct.pack("!i",len(data)))
+            self.sock.sendall(data)
         except OSError as e:
             raise ServantError(f"{tag} send: {type(e).__name__}") from e
         print(f"ColourSpace: sent {tag} ({len(data)} XML bytes)",flush=True)
@@ -116,22 +118,29 @@ class Servant:
     def window(self,on):
         self.send("command",command="calWindow "+("on" if on else "off"))
     def geometry(self,p):
-        self.send("patchSize",{"diag":0,"area":p["area"],"posX":p["pos_x"],"posY":p["pos_y"]})
+        self.send("patchSize",{"diag":0,"area":f'{p["area"]:.6f}',"posX":f'{p["pos_x"]:.6f}',"posY":f'{p["pos_y"]:.6f}'})
     def background(self,p):
         self.send("bgColour",dict(zip(("red","green","blue"),p["background"]))|{"bits":10})
-    def measure(self,p):
+    def measure(self,p,idx=None):
         codes=p["rgb"]
-        root=self.send("measurement",dict(zip(("red","green","blue"),codes))|{"bits":10,"mode":"FULL"},reply=True)
+        fields=dict(zip(("red","green","blue"),codes))
+        if idx is not None:fields["idx"]=idx
+        root=self.send("measurement",fields|{"bits":10,"mode":"FULL"},reply=True)
         result=root.find("result")
         if result is None:raise ValueError("No ColourSpace result")
-        if [int(result.findtext(c)) for c in ("red","green","blue")]!=codes:
+        echo=[result.findtext(c) for c in ("red","green","blue")]
+        if any(v is not None for v in echo) and (any(v is None for v in echo) or [int(v) for v in echo]!=codes):
             raise ValueError("ColourSpace RGB echo mismatch")
+        returned_idx=result.findtext("idx")
+        if idx is not None and returned_idx is not None and int(returned_idx)!=idx:raise ValueError("Measurement index mismatch")
         if result.findtext("bits") is not None and int(result.findtext("bits"))!=10:raise ValueError("Bit depth mismatch")
         if result.findtext("mode") is not None and result.findtext("mode").strip().upper()!="FULL":raise ValueError("Range mismatch")
         x,y,Y=(float(result.findtext(k)) for k in ("x","y","Y"))
         if not all(math.isfinite(v) for v in (x,y,Y)) or not 0<=x<=1 or not 0<=y<=1 or x+y>1.0001 or Y<0 or (Y>0 and y<=0):
             raise ValueError("Invalid xyY")
-        return {"x":x,"y":y,"Y":Y,"X":x*Y/y if y else None,"Z":max(0,1-x-y)*Y/y if y else None}
+        return {"x":x,"y":y,"Y":Y,"X":x*Y/y if y else None,"Z":max(0,1-x-y)*Y/y if y else None,
+                "rgb_echo_verified":all(v is not None for v in echo),"idx_echo_verified":idx is not None and returned_idx is not None,
+                "bits_echo_verified":result.findtext("bits") is not None,"range_echo_verified":result.findtext("mode") is not None}
     def hide(self):
         # Best effort only; external TPG may retain its last patch.
         try:
@@ -145,13 +154,20 @@ class Servant:
 
 def acquire(session, job, limits, verify, save, quoted=False):
     patches=validate(job,limits)
-    client=Servant(limits["port"],min(session.end,time.monotonic()+600),session.check_stop,quoted)
+    persistent=getattr(session,"colourspace_client",None)
+    client=persistent or Servant(limits["port"],min(session.end,time.monotonic()+600),session.check_stop,quoted)
+    client.deadline=min(session.end,time.monotonic()+600)
+    client.check_stop=session.check_stop
+    window=limits.get("cal_window",False)
+    success=False
     rows=[]
-    fields=["index","time_utc","label","red","green","blue","bg_red","bg_green","bg_blue","area","pos_x","pos_y","input_Y_nits","background_Y_nits","x","y","Y","X","Z","elapsed_s"]
+    fields=["index","time_utc","label","red","green","blue","bg_red","bg_green","bg_blue","area","pos_x","pos_y","input_Y_nits","background_Y_nits","x","y","Y","X","Z","elapsed_s","rgb_echo_verified","idx_echo_verified","bits_echo_verified","range_echo_verified"]
     file=session.dir/("colourspace-"+str(job["id"])+".csv")
     try:
-        client.connect()
-        client.window(True)
+        if persistent:
+            if client.sock is None:raise ServantError("Persistent connection lost; restart bridge before DogeGen")
+        else:client.connect()
+        if window:client.window(True)
         # Delay, stabilization and probe integration are deliberately configured
         # in ColourSpace itself; a delay after a measurement is not a settling delay.
         with file.open("x",encoding="utf-8",newline="") as f:
@@ -165,7 +181,7 @@ def acquire(session, job, limits, verify, save, quoted=False):
                 if geo!=last_geo:client.geometry(p);last_geo=geo
                 if p["background"]!=last_bg:client.background(p);last_bg=p["background"]
                 t=time.monotonic()
-                result=client.measure(p)
+                result=client.measure(p,idx=(job["id"]-1)*64+i+1)
                 verify()
                 row={"index":i,"time_utc":datetime.now(timezone.utc).isoformat(),"label":p["label"],
                      **dict(zip(("red","green","blue"),p["rgb"])),**dict(zip(("bg_red","bg_green","bg_blue"),p["background"])),
@@ -179,7 +195,13 @@ def acquire(session, job, limits, verify, save, quoted=False):
                 save(rows,"partial")
                 print("ColourSpace",i+1,"/",len(patches),"Y =",round(row["Y"],4),flush=True)
         save(rows,"completed")
+        success=True
         return rows
     finally:
-        try:client.hide()
-        except Exception:print("Warning: ColourSpace hide not confirmed. Restore black manually.",flush=True)
+        if success and window:
+            try:client.window(False)
+            except Exception:
+                client.close()
+                print("Warning: calibration window close not confirmed; reconnect locally.",flush=True)
+        if not persistent or not success:client.close()
+        # Never reconnect on a stream with a pending reply. Blank generator locally.

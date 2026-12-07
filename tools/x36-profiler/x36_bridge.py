@@ -1741,6 +1741,9 @@ def main():
     parser.add_argument("--self-test",action="store_true")
     parser.add_argument("--colourspace",action="store_true",help="Authorize local ColourSpace Servant HDR measurements")
     parser.add_argument("--colourspace-port",type=int,default=20102)
+    parser.add_argument("--colourspace-connect-first",action="store_true",help="Connect to Servant before manually starting DogeGen; keep socket for session")
+    parser.add_argument("--colourspace-init-scratch",action="store_true",help="Locally authorize init profile once on a disposable scratch profile; may reset profile")
+    parser.add_argument("--colourspace-cal-window",action="store_true",help="Opt in to calWindow on/off")
     parser.add_argument("--colourspace-quoted-xml",action="store_true",help="Use quoted XML version attribute instead of vendor sample syntax")
     parser.add_argument("--colourspace-max-patch-nits",type=float,default=1500)
     parser.add_argument("--colourspace-max-bg-nits",type=float,default=400)
@@ -1762,6 +1765,9 @@ def main():
         self_test();return
     if os.name!="nt":raise BridgeError("Windows only")
     if args.colourspace and args.benchmark:raise BridgeError("ColourSpace mode requires a locally running pattern generator, not the benchmark")
+    if args.colourspace_connect_first and not (args.colourspace and args.game and args.yes):raise BridgeError("Connect-first requires --colourspace --game and --yes")
+    if args.colourspace_init_scratch and not args.colourspace_connect_first:raise BridgeError("Scratch initialization requires --colourspace-connect-first")
+    if args.colourspace_cal_window and not args.colourspace:raise BridgeError("Calibration window requires --colourspace")
     if args.colourspace:
         colourspace_measure.number(args.colourspace_port,1,65535)
         colourspace_measure.number(args.colourspace_max_patch_nits,1,10000)
@@ -1796,6 +1802,16 @@ def main():
         if args.yes:raise BridgeError("Set X36_BRIDGE_TOKEN or use --token-file")
         token=getpass.getpass("Fine-grained GitHub token (mailbox Contents read/write): ").strip()
     if not token or any(c.isspace() for c in token):raise BridgeError("Invalid token")
+    preconnected=None
+    if args.colourspace_connect_first:
+        preconnected=colourspace_measure.Servant(args.colourspace_port,time.monotonic()+600,lambda:None,args.colourspace_quoted_xml)
+        preconnected.connect()
+        print("ColourSpace connected. Start DogeGen now, connect the generator and fullscreen it. Keep all effects disabled.",flush=True)
+        input("Press Enter after DogeGen is connected and ready (Ctrl+C to cancel): ")
+        if args.colourspace_init_scratch:
+            if input("This can reset the current ColourSpace profile. Type INIT to authorize only a disposable scratch profile: ").strip()!="INIT":
+                preconnected.close();return
+            preconnected.send("command",command="init profile")
     if benchmark is not None:
         pid=0
     elif args.pid is not None:
@@ -1822,7 +1838,10 @@ def main():
     if args.colourspace:
         session.colourspace={"port":args.colourspace_port,"max_patch_nits":args.colourspace_max_patch_nits,
                              "max_bg_nits":args.colourspace_max_bg_nits,"max_area":args.colourspace_max_area,
-                             "max_patches":args.colourspace_max_patches,"quoted_xml":args.colourspace_quoted_xml}
+                             "max_patches":args.colourspace_max_patches,"quoted_xml":args.colourspace_quoted_xml,
+                             "connect_first":args.colourspace_connect_first,"cal_window":args.colourspace_cal_window,
+                             "scratch_init":args.colourspace_init_scratch}
+        session.colourspace_client=preconnected
     # Cooperative shutdown also works in a CMD batch: no asynchronous Python
     # exception can interrupt an atomic file transaction or the rollback.
     signals=[signal.SIGINT]
@@ -1837,6 +1856,7 @@ def main():
     finally:
         try:session.close()
         finally:
+            if preconnected:preconnected.close()
             session.stop_event.set()
             keys.join(timeout=1)
             for sig,handler in old_handlers.items():signal.signal(sig,handler)
