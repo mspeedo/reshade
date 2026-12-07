@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import colourspace_measure as cs
 import x36_bridge as x36
 
@@ -75,4 +76,52 @@ class ProtocolTest(unittest.TestCase):
             with self.assertRaises(x36.StopRequested):
                 cs.acquire(session,self.job,self.limits,lambda:None,lambda r,s:None)
             self.assertNotIn("measurement",self.messages)
+class IdleControllerTest(unittest.TestCase):
+    def run_batch(self,variant,fail=False):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td)
+            shader=root/"EOTF_Boost_X36.fx"
+            shader.write_bytes(b"test shader")
+            events=[]
+            state={"enabled":False}
+            def local(command,**kwargs):
+                events.append(command)
+                if command=="status":
+                    return "technique_found effects_enabled "+("technique_enabled baseline_rendered" if state["enabled"] else "technique_disabled")+" colourspace_idle_v2"
+                if command=="measurement_idle":
+                    self.assertFalse(state["enabled"])
+                if command=="measurement_prepare":
+                    self.assertFalse(state["enabled"])
+                    state["enabled"]=True
+                if command.startswith("set_job "):
+                    self.assertTrue(state["enabled"])
+                if command.startswith("measurement_begin "):
+                    self.assertEqual(state["enabled"],variant=="shader")
+                    return "verified ShowOSD=0 ShowAPLGraph=0" if variant=="shader" else "verified"
+                if command=="measurement_verify":
+                    self.assertEqual(state["enabled"],variant=="shader")
+                if command=="measurement_end":
+                    state["enabled"]=False
+                return "ok"
+            session=SimpleNamespace(colourspace={"max_patches":32,"max_patch_nits":1500,
+                "max_bg_nits":400,"max_area":100,"quoted_xml":False},
+                benchmark=None,dir=root,shader=shader,current_hash=x36.sha(shader.read_bytes()),
+                check_stop=lambda:None,stop_event=SimpleNamespace(wait=lambda _:None),
+                local=local,restore=lambda **_:self.assertFalse(state["enabled"]))
+            job={"id":1,"variant":variant,"patches":[{"rgb":[520,520,520]}],"warmup_ms":0}
+            def acquire(session,job,limits,verify,save,quoted):
+                verify()
+                if fail:raise ConnectionError("simulated failure")
+                save([{"Y":100}],"completed")
+            with patch.object(cs,"acquire",acquire):
+                result=x36.Session.execute_measurement(session,job)
+            self.assertFalse(state["enabled"])
+            self.assertTrue(result["restored_baseline"])
+            self.assertEqual(result["status"],"error" if fail else "ok")
+            self.assertEqual("measurement_prepare" in events,variant=="shader")
+            self.assertIn("measurement_end",events)
+    def test_raw_never_enables(self):self.run_batch("raw")
+    def test_shader_restores_disabled(self):self.run_batch("shader")
+    def test_failed_probe_restores_disabled(self):self.run_batch("shader",True)
+
 if __name__=="__main__":unittest.main()
