@@ -908,7 +908,7 @@ class Session:
     def publish(self,state,jid,**extra):
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"shader_sha256":self.current_hash,
-                         "bridge_protocol":5,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":6,"comparison_mode":"precompiled_pair_v1",
                           "colourspace_measurement":self.colourspace is not None,
                           "colourspace_limits":self.colourspace,
                          "benchmark_control":self.benchmark is not None,
@@ -927,7 +927,7 @@ class Session:
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
     def safe_local_reason(cls,raw):
-        if raw in cls.LOCAL_ERRORS or raw in cls.PAIR_ERRORS or raw in ("Measurement restoration failed","Measurement state changed","Measurement requires only X36 active, overlay closed and a rendered baseline","Measurement settings snapshot unavailable","Finish measurement before another operation"):return raw
+        if raw in cls.LOCAL_ERRORS or raw in cls.PAIR_ERRORS or raw in ("Measurement idle requires all techniques disabled and overlay closed","Measurement requires verified raw idle or freshly rendered X36","Measurement restoration failed","Measurement state changed","Measurement requires only X36 active, overlay closed and a rendered baseline","Measurement settings snapshot unavailable","Finish measurement before another operation"):return raw
         m=re.fullmatch(r"(Pair (?:baseline|candidate) (?:schema|readback)) (missing|extra|type|value):([A-Za-z_]\w*)",raw)
         if m:
             # Unknown identifiers are not sent to the mailbox, only the
@@ -987,7 +987,7 @@ class Session:
             return
         if self.current_hash!=sha(self.original):
             self.replace(self.original)
-            if self.ready:self.local("reload",cleanup=cleanup)
+            if self.ready:self.local("measurement_reload_idle" if self.colourspace is not None else "reload",cleanup=cleanup)
         if self.ready:self.local("restore",timeout=10,cleanup=cleanup)
     def wait_baseline_ready(self):
         # The lease ready marker confirms IPC, not compilation or rendering.
@@ -1183,8 +1183,9 @@ class Session:
             raise BridgeError("Measurement requires locally authorized ColourSpace mode")
         colourspace_measure.validate(job,self.colourspace)
         caps=self.local("status",timeout=10).split()
-        if "colourspace_measure_v1" not in caps:
-            raise BridgeError("Install the ColourSpace-capable X36 add-on")
+        if "colourspace_idle_v2" not in caps:
+            raise BridgeError("Install the updated ColourSpace idle-mode X36 add-on")
+        self.local("measurement_idle",timeout=10)
         self.restore()
         commit=job.get("shader_commit")
         settings=dict(job.get("settings",{}))
@@ -1204,6 +1205,18 @@ class Session:
             output["completed_count"]=len(data)
             atomic_write(self.dir/("colourspace-"+str(job["id"])+".json"),json_bytes(output))
         try:
+            if job["variant"]=="shader":
+                attempted=True
+                self.local("measurement_prepare",timeout=10)
+                deadline=time.monotonic()+45
+                while time.monotonic()<deadline:
+                    self.check_stop()
+                    active=self.local("status",timeout=5).split()
+                    if {"technique_found","effects_enabled","technique_enabled","baseline_rendered"}<=set(active):
+                        break
+                    self.stop_event.wait(.2)
+                else:
+                    raise BridgeError("X36 did not render after temporary activation")
             if commit:
                 data=fetch_shader(commit)
                 self.check_stop()
@@ -1250,9 +1263,7 @@ class Session:
             if attempted:
                 try:self.local("measurement_end",timeout=10,cleanup=True)
                 except Exception:restored=False
-            if scoped:
-                try:self.local("restore_job",timeout=10,cleanup=True)
-                except Exception:restored=False
+            # measurement_end restores scoped settings before disabling X36.
             try:self.restore(cleanup=True)
             except Exception:restored=False
             output["restored_baseline"]=restored
@@ -1266,6 +1277,8 @@ class Session:
     def execute(self,job):
         self.check_stop()
         if job["op"]=="measure":return self.execute_measurement(job)
+        if self.colourspace is not None and job["op"] not in ("status","diagnostics","restore","finish"):
+            raise BridgeError("Use measurement jobs in ColourSpace mode; use a separate profiling session for timing operations")
         if "config" in job and job["op"] in ("test","compare") and self.benchmark is None:
             raise BridgeError("Benchmark config requires locally authorized benchmark mode")
         if job.get("close_after",False) and self.benchmark is None:
