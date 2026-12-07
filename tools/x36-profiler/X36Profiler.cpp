@@ -38,7 +38,10 @@ constexpr Setting settings[] = {
     {"BoostRollOff",'f'}, {"BoostRollOffShape",'f'}, {"MaxAPLBoostStrength",'f'},
     {"CompensationFreezeAPLPercent",'f'}, {"TransitionSpeed",'f'}, {"TransitionFallScale",'f'},
     {"APLReferenceWhiteNits",'f'}, {"SIGNAL_REFERENCE_NITS",'f'}, {"EnablePQHDRLUT",'b'}, {"ShowOSD",'b'},
-    {"ShowAPLGraph",'b'}
+    {"ShowAPLGraph",'b'},
+    {"EnablePerceptualColorBoost",'b'}, {"PerceptualColorBoostStrength",'f'},
+    {"EnableFixedColorVolumeBoost",'b'}, {"ColorVolumePeakNits",'f'},
+    {"ColorVolumeLuminanceRecoveryPercent",'i'}, {"EnableColorVolumeICtCp",'b'}
 };
 constexpr size_t SettingCount=sizeof(settings)/sizeof(settings[0]);
 constexpr size_t MaxFrames=100000;
@@ -71,6 +74,9 @@ struct LocalControl {
     char variant='A';
     PairUniforms pairSettings;
     uint64_t reloadGeneration=0,pairGeneration=0;
+    bool measurementActive=false, measurementRaw=false;
+    uint64_t measurementGeneration=0;
+    PairUniforms measurementSettings;
 };
 struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     bool recording=false, draining=false, overlay=false;
@@ -328,7 +334,13 @@ static bool allowed(size_t i,double v) {
     if(i>=SettingCount||!std::isfinite(v))return false;
     const std::string n=settings[i].name;
     if(n=="EnableEOTFBoost"||n=="EnableHighlightDetailRecovery"||n=="EnableNeuralSharpen"||
-       n=="EnableColorPreservingBoostMode"||n=="EnablePQHDRLUT"||n=="ShowOSD")return v==0||v==1;
+       n=="EnableColorPreservingBoostMode"||n=="EnablePQHDRLUT"||n=="ShowOSD"||
+       n=="ShowAPLGraph"||n=="EnablePerceptualColorBoost"||n=="EnableFixedColorVolumeBoost"||
+       n=="EnableColorVolumeICtCp")return v==0||v==1;
+    if(n=="ColorVolumePeakNits")return v>=400&&v<=2000;
+    if(n=="ColorVolumeLuminanceRecoveryPercent")return v>=0&&v<=100&&std::floor(v)==v;
+    if(n=="PerceptualColorBoostStrength")return v>=0&&v<=2;
+    if(n=="BoostRollOff")return v>=0&&v<=1500;
     if(n=="NeuralSharpenIntensity"||n=="NeuralSharpenMotionBoost"||n=="TransitionSpeed")return v>=0&&v<=2;
     if(n=="HDRSaturationPercent")return v>=0&&v<=150&&std::floor(v)==v;
     if(n=="APLMeasurementRate")return v>=0&&v<=240&&std::floor(v)==v;
@@ -337,7 +349,7 @@ static bool allowed(size_t i,double v) {
     return false;
 }
 static bool controllable(size_t i) {
-    return allowed(i,0)||allowed(i,1);
+    return allowed(i,0)||allowed(i,1)||allowed(i,1300);
 }
 static effect_uniform_variable controlHandle(effect_runtime* rt,size_t i) {
     return rt->find_uniform_variable(TargetEffect,settings[i].name);
@@ -360,8 +372,18 @@ static bool restoreJobSettings(effect_runtime* rt,LocalControl& c) {
     if(ok)c.jobOriginal.clear();
     return ok;
 }
+static bool endMeasurement(effect_runtime* rt,LocalControl& c) {
+    if(!c.measurementActive)return true;
+    auto h=rt->find_technique(TargetEffect,TargetTechnique);
+    if(!h.handle)return false;
+    rt->set_technique_state(h,true);
+    if(!rt->get_technique_state(h))return false;
+    c.measurementActive=false;c.measurementRaw=false;c.measurementSettings.clear();
+    return true;
+}
 static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
-    bool ok=restoreJobSettings(rt,c);
+    bool ok=endMeasurement(rt,c);
+    if(!restoreJobSettings(rt,c))ok=false;
     for(size_t i=0;i<SettingCount;++i) {
         if(!controllable(i)||!std::isfinite(c.original[i]))continue;
         auto h=controlHandle(rt,i);
@@ -453,6 +475,24 @@ static std::map<std::string,std::string> pairDefinitions(effect_runtime* rt,cons
         if(rt->get_preprocessor_definition_for_effect(effect,p,value.data(),&n))result.emplace(p,value.data());
     }
     return result;
+}
+static bool onlyMeasurementTarget(effect_runtime* rt,bool raw) {
+    auto h=rt->find_technique(TargetEffect,TargetTechnique);
+    if(!h.handle||!rt->get_effects_state()||rt->get_technique_state(h)==raw)return false;
+    bool ok=true;
+    rt->enumerate_techniques(nullptr,[&](effect_runtime*,effect_technique t){
+        if(rt->get_technique_state(t)&&(raw||t.handle!=h.handle))ok=false;
+    });
+    return ok;
+}
+static bool verifyMeasurement(effect_runtime* rt,State& s) {
+    auto& c=s.control;
+    if(!c.measurementActive||s.overlay||c.reloadGeneration!=c.measurementGeneration||
+       !onlyMeasurementTarget(rt,c.measurementRaw))return false;
+    if(c.measurementRaw)return true;
+    PairUniforms current;
+    return s.baselineRendered&&readPairUniforms(rt,TargetEffect,current)&&
+           samePairUniforms(current,c.measurementSettings,true);
 }
 static bool onlyPairEnabled(effect_runtime* rt,LocalControl& c) {
     auto a=rt->find_technique(TargetEffect,TargetTechnique),b=rt->find_technique(CandidateEffect,CandidateTechnique);
@@ -804,13 +844,41 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     if(op=="pair_verify"){
         const bool ok=verifyPair(rt,c);respond(c,ok,ok?"No reloads since priming; settings verified":"Pair invalidated");return;
     }
+    if(op=="measurement_end"){
+        const bool ok=endMeasurement(rt,c);
+        respond(c,ok,ok?"Measurement target restored":"Measurement restoration failed");return;
+    }
+    if(op=="measurement_verify"){
+        const bool ok=verifyMeasurement(rt,s);
+        respond(c,ok,ok?"Measurement state verified":"Measurement state changed");return;
+    }
+    if(op=="measurement_begin"){
+        std::string mode,extra;
+        if(!(in>>mode)||(in>>extra)||(mode!="raw"&&mode!="shader")||c.measurementActive||
+            c.pair||c.pairPreparing||s.overlay||!onlyMeasurementTarget(rt,false)||
+            !s.baselineRendered){
+            respond(c,false,"Measurement requires only X36 active, overlay closed and a rendered baseline");return;
+        }
+        c.measurementRaw=mode=="raw";
+        if(!c.measurementRaw&&!readPairUniforms(rt,TargetEffect,c.measurementSettings)){
+            respond(c,false,"Measurement settings snapshot unavailable");return;
+        }
+        c.measurementActive=true;c.measurementGeneration=c.reloadGeneration;
+        if(c.measurementRaw)rt->set_technique_state(rt->find_technique(TargetEffect,TargetTechnique),false);
+        if(!verifyMeasurement(rt,s)){
+            endMeasurement(rt,c);
+            respond(c,false,"Measurement state changed");return;
+        }
+        respond(c,true,"Measurement state verified");return;
+    }
+    if(c.measurementActive){respond(c,false,"Finish measurement before another operation");return;}
     if(op=="status") {
         auto tech=rt->find_technique(TargetEffect,TargetTechnique);
         std::string status=tech.handle?"technique_found":"technique_missing";
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
@@ -928,7 +996,7 @@ static bool overlay(effect_runtime* rt,bool open,input_source) {
     return false;
 }
 static void present(effect_runtime* rt) {
-    auto* s=rt->get_private_data<State>();if(!s||!s->bridgeAvailable)return;
+    auto* s=rt->get_private_data<State>();if(!s)return;
     try {
         auto now=Clock::now();
         if(s->lastPresent.time_since_epoch().count())s->presentInterval=ms(now-s->lastPresent);
