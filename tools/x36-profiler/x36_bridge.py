@@ -1648,7 +1648,7 @@ def self_test():
         try:Session.benchmark_measurement_end(owner,{"close_after":True},False)
         except BridgeError:pass
         else:raise AssertionError("Unrestored original reported as restored")
-    game=SimpleNamespace(benchmark=None,check_stop=lambda:None)
+    game=SimpleNamespace(benchmark=None,colourspace=None,check_stop=lambda:None)
     try:Session.execute(game,{"op":"test","close_after":True})
     except BridgeError:pass
     else:raise AssertionError("Game close_after accepted")
@@ -1667,7 +1667,7 @@ def self_test():
         nonlocal running
         events.append("cleanup")
         running=False
-    fake=SimpleNamespace(benchmark=object(),child=None,benchmark_config=dict(BENCH_DEFAULTS),
+    fake=SimpleNamespace(benchmark=object(),colourspace=None,child=None,benchmark_config=dict(BENCH_DEFAULTS),
         recovery_reload=False,check_stop=lambda:None,benchmark_running=lambda:running,
         restore_comparison_base=lambda r:events.append(("base",r)),
         stage_pair=lambda j:(events.append("stage"),prepared)[1],
