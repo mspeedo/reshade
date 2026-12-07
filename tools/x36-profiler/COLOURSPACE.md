@@ -1,0 +1,57 @@
+# X36 + ColourSpace measurement mode (experimental)
+
+This branch extends the existing X36 Bridge. It uses the same private GitHub mailbox, session ID, shader revision fetcher, and rollback mechanism. ColourSpace communicates with the bridge over its native Servant TCP protocol; ColourSpace itself controls DogeGen through its normal generator connection.
+
+## Local setup
+
+1. Enable Windows HDR and use your usual fixed X36 display/HDR settings. Connect and position your probe. Disable overlays, other effects, notifications and unwanted GPU/ICC color transforms. Keep HDR metadata, probe correction and panel mode constant.
+2. Run DogeGen in its HDR Resolve mode (e.g. `dogegen.exe "resolve_hdr 127.0.0.1"` when ColourSpace listens on localhost). Use fullscreen on the X36. Ensure ColourSpace's network generator is connected to DogeGen, not the local calibration window. The actual command/connection order depends on your installed DogeGen and ColourSpace settings.
+3. Inject a ReShade **full add-on support** x64 build compatible with this ReShade 6.8 add-on into DogeGen. Install the updated `X36Profiler.addon64` beside the ReShade DLL. Enable **only** `EOTF_Boost_X36.fx`, including during startup. Disable Performance Mode and SkipLoadingDisabledEffects. Close ReShade's overlay.
+4. Open a dedicated scratch profiling window in ColourSpace, connect the probe, choose Servant remote control, port 20102 (default), configure the HDR network generator and 10-bit FULL RGB. Set a real **pre-measurement patch delay** (start at 3 seconds, verify with repeat measurements; longer may be needed for OLED ABL). The bridge's warmup is a separate delay after shader setup and is not a patch settling delay. Set desired probe integration and stabilization locally. Do not mix the resulting experimental measurements with an existing calibration profile.
+5. Put the updated X36Bridge.exe beside EOTF_Boost_X36.fx and use the existing private mailbox-only token. Run:
+
+```bat
+X36Bridge.exe --repo mspeedo/x36-bridge-mailbox --game dogegen.exe --colourspace --minutes 60
+```
+
+If using Python instead, put x36_bridge.py and colourspace_measure.py together beside the shader and substitute `python x36_bridge.py`. If DogeGen has a different filename, use its actual image name or --pid. Only authorize the session while you are present. Q/Ctrl+C stops it. If the generator remains on the last patch, manually switch to black; external TPG blanking is not guaranteed by ColourSpace's calWindow command.
+
+The optional flags --colourspace-port, --colourspace-quoted-xml, --colourspace-max-patch-nits, --colourspace-max-bg-nits, --colourspace-max-area, --colourspace-max-patches are local-only. Defaults: port 20102, vendor example XML syntax, 1500/400 nit **input** channel caps, area <=100%, 32 patches. These are not limits on measured output or post-shader brightness. A batch has a 10-minute maximum plus local cleanup; individual probe replies have a 60-second timeout. Check the probe and panel if a test fails. The bridge never initializes, erases, saves or exports a ColourSpace profile.
+
+## Agent workflow
+
+Use the existing x36-bridge/status.json and x36-bridge/request.json in the private mailbox. Status advertises `colourspace_measurement: true`, limits, bridge protocol 5, and the session ID. Send strictly increasing integer job IDs. This mode is mutually exclusive with benchmark launch mode; ordinary X36 bridge operations are otherwise unchanged.
+
+Raw measurement job:
+```json
+{
+  "session": "SESSION_ID_FROM_STATUS",
+  "id": 1,
+  "op": "measure",
+  "variant": "raw",
+  "warmup_ms": 2000,
+  "patches": [
+    {"rgb":[520,520,520],"background":[0,0,0],"area":10,"label":"100nit-gray"},
+    {"rgb":[700,100,100],"background":[420,420,420],"area":10,"label":"red-on-gray"}
+  ]
+}
+```
+
+RGB and background values are integer 0..1023, full-range ST2084 Rec.2020 codes (not nits). Use colourspace_measure.pq_encode to convert channel nits; labels are merely annotations. Patch area is a percentage of the screen, and pos_x/pos_y default to 50. Validate generator geometry experimentally: protocol percentages and actual screen coverage must agree. Each job is either raw (temporarily disables X36, requires no other techniques active) or shader (enables only X36 and applies settings). For shader mode, add an optional full lowercase shader_commit SHA from mspeedo/QD-OLED-APL-FIXER and a settings object with allowlisted controls. Omitting shader_commit uses the original session shader. For instance:
+```json
+{"session":"SESSION_ID_FROM_STATUS","id":2,"op":"measure","variant":"shader","settings":{"EnableEOTFBoost":true,"EnablePQHDRLUT":false,"HDRSaturationPercent":100},"patches":[{"rgb":[520,520,520],"area":10}]}
+```
+Only uniforms supported by the loaded shader can be set. OSD and graph are forced off during processed measurements. The add-on verifies exclusive technique state, full scalar uniform snapshot and absence of reloads before/after each probe reading; the Python bridge additionally verifies the shader source hash. Actual known uniform values, source SHA256, requested settings, raw returned xyY and derived XYZ are recorded. The bridge cannot independently prove probe placement, display HDR metadata, background geometry, exact patch settling, or that a user did not change and revert settings between readbacks. Verify those locally and with smoke tests.
+
+Read results from x36-bridge/results/SESSION/ID/result.json. Each row includes the requested RGB and background, geometry, nominal signal Y values, measured xyY, derived XYZ and timing. A failed batch may include partial rows; locally verified readings are also saved in %LOCALAPPDATA%/X36Bridge/SESSION/colourspace-ID.csv and .json. The JSON is written after each reading. Repeat the same patch sequence in raw, baseline and candidate modes; alternate order (A-B-A) and repeat white references to detect drift. Do not interpret a raw-versus-shader difference as panel-only EOTF without checking the signal path and APL settling.
+
+## Initial hardware acceptance
+
+- Verify that the DogeGen runtime is the one controlled by the add-on; only X36 is enabled and no overlay is present.
+- Measure black and 100-nit gray in raw mode, then the same codes in shader mode with all processing disabled; verify repeatability and nominal signal accuracy.
+- Repeat selected patches at different backgrounds and geometry; check that ColourSpace actually forwards those settings to DogeGen.
+- Measure the same white/primary patches in A-B-A order and vary the GUI delay; establish the minimum stable settling time.
+- Check candidate reload, parameter readback, rollback after a normal batch, Q cancellation and probe timeout.
+- Only then collect the larger HDR color-volume sweep.
+
+The updated add-on's measurement control does not require the special GPU timestamp export, so stock compatible full-add-on ReShade is sufficient in principle. GPU timing still requires the instrumented build. Windows build and hardware acceptance are required before production use.
