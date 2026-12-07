@@ -117,7 +117,7 @@ class ProtocolTest(unittest.TestCase):
                 cs.acquire(session,self.job,self.limits,lambda:None,lambda r,s:None)
             self.assertNotIn("measurement",self.messages)
 class IdleControllerTest(unittest.TestCase):
-    def run_batch(self,variant,fail=False):
+    def run_batch(self,variant,fail=False,graph=True,missing=False):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
             shader=root/"EOTF_Boost_X36.fx"
@@ -127,17 +127,21 @@ class IdleControllerTest(unittest.TestCase):
             def local(command,**kwargs):
                 events.append(command)
                 if command=="status":
-                    return "technique_found effects_enabled "+("technique_enabled baseline_rendered" if state["enabled"] else "technique_disabled")+" colourspace_idle_v2"
+                    return "technique_found effects_enabled "+("technique_enabled baseline_rendered" if state["enabled"] else "technique_disabled")+" colourspace_idle_v2 colourspace_uniforms_v1"
                 if command=="measurement_idle":
                     self.assertFalse(state["enabled"])
                 if command=="measurement_prepare":
                     self.assertFalse(state["enabled"])
                     state["enabled"]=True
+                if command=="measurement_uniforms":
+                    self.assertTrue(state["enabled"])
+                    return "available ShowOSD"+(" ShowAPLGraph" if graph else "")
                 if command.startswith("set_job "):
                     self.assertTrue(state["enabled"])
+                    self.assertEqual("ShowAPLGraph" in command,graph)
                 if command.startswith("measurement_begin "):
                     self.assertEqual(state["enabled"],variant=="shader")
-                    return "verified ShowOSD=0 ShowAPLGraph=0" if variant=="shader" else "verified"
+                    return ("verified ShowOSD=0"+(" ShowAPLGraph=0" if graph else "")) if variant=="shader" else "verified"
                 if command=="measurement_verify":
                     self.assertEqual(state["enabled"],variant=="shader")
                 if command=="measurement_end":
@@ -149,6 +153,7 @@ class IdleControllerTest(unittest.TestCase):
                 check_stop=lambda:None,stop_event=SimpleNamespace(wait=lambda _:None),
                 local=local,restore=lambda **_:self.assertFalse(state["enabled"]))
             job={"id":1,"variant":variant,"patches":[{"rgb":[520,520,520]}],"warmup_ms":0}
+            if missing:job["settings"]={"EnablePQHDRLUT":False}
             def acquire(session,job,limits,verify,save,quoted):
                 verify()
                 if fail:raise ConnectionError("simulated failure")
@@ -157,11 +162,18 @@ class IdleControllerTest(unittest.TestCase):
                 result=x36.Session.execute_measurement(session,job)
             self.assertFalse(state["enabled"])
             self.assertTrue(result["restored_baseline"])
-            self.assertEqual(result["status"],"error" if fail else "ok")
+            self.assertEqual(result["status"],"error" if fail or missing else "ok")
+            if missing:
+                self.assertEqual(result["message"],"Requested measurement setting missing: EnablePQHDRLUT")
+                self.assertFalse(any(e.startswith("set_job ") for e in events))
+            if variant=="shader" and not graph and not missing:
+                self.assertEqual(result["absent_overlay_uniforms"],["ShowAPLGraph"])
             self.assertEqual("measurement_prepare" in events,variant=="shader")
             self.assertIn("measurement_end",events)
     def test_raw_never_enables(self):self.run_batch("raw")
     def test_shader_restores_disabled(self):self.run_batch("shader")
     def test_failed_probe_restores_disabled(self):self.run_batch("shader",True)
+    def test_compiled_out_graph(self):self.run_batch("shader",graph=False)
+    def test_missing_explicit_setting(self):self.run_batch("shader",missing=True)
 
 if __name__=="__main__":unittest.main()

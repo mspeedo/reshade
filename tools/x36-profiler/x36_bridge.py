@@ -1224,10 +1224,23 @@ class Session:
                     self.replace(data)
                     self.local("reload")
             if job["variant"]=="shader":
-                settings.update(ShowOSD=False,ShowAPLGraph=False)
+                if "colourspace_uniforms_v1" not in caps:
+                    raise BridgeError("Install the updated ColourSpace uniform-discovery add-on")
+                schema=self.local("measurement_uniforms",timeout=10).split()
+                if not schema or schema[0]!="available":raise BridgeError("Measurement uniform schema unavailable")
+                available=set(schema[1:])
+                output["available_settings"]=sorted(available & Session.PAIR_UNIFORMS)
+                # Explicit requested settings must exist; only automatically
+                # suppressed overlays may be absent from compiled shaders.
+                missing=sorted(set(settings)-available)
+                if missing:raise BridgeError("Requested measurement setting missing: "+", ".join(missing))
+                for name in ("ShowOSD","ShowAPLGraph"):
+                    if name in available:settings[name]=False
                 output["requested_settings"]=settings
-                scoped=True
-                self.local("set_job "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
+                output["absent_overlay_uniforms"]=sorted({"ShowOSD","ShowAPLGraph"}-available)
+                if settings:
+                    scoped=True
+                    self.local("set_job "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
             candidate_hash=self.current_hash
             output["shader_sha256"]=candidate_hash
             attempted=True
@@ -1243,8 +1256,11 @@ class Session:
                 if not math.isfinite(value):
                     raise BridgeError("Invalid measurement snapshot value")
                 actual[key]=value
-            if job["variant"]=="shader" and any(k not in actual or abs(actual[k]-float(v))>1e-5 for k,v in settings.items()):
-                raise BridgeError("Measurement setting snapshot mismatch")
+            if job["variant"]=="shader":
+                if any(k not in actual or abs(actual[k]-float(v))>1e-5 for k,v in settings.items()):
+                    raise BridgeError("Measurement setting snapshot mismatch")
+                if any(actual.get(k,0)!=0 for k in ("ShowOSD","ShowAPLGraph")):
+                    raise BridgeError("Measurement overlays not disabled")
             output["actual_settings"]=actual
             self.stop_event.wait(job.get("warmup_ms",2000)/1000)
             self.check_stop()

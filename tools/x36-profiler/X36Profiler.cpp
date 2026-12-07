@@ -905,6 +905,15 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         rt->reload_effect_next_frame(rt->find_technique(TargetEffect,TargetTechnique).handle?TargetEffect:nullptr);
         return;
     }
+    if(op=="measurement_uniforms"){
+        if(!c.measurementIdleMode||!c.measurementPrepared||c.measurementActive||s.overlay||
+           !onlyMeasurementTarget(rt,false)||!s.baselineRendered){
+            respond(c,false,"Measurement requires only X36 active, overlay closed and a rendered baseline");return;
+        }
+        std::ostringstream names;names<<"available";
+        for(size_t i=0;i<SettingCount;++i)if(controlHandle(rt,i).handle)names<<' '<<settings[i].name;
+        respond(c,true,names.str());return;
+    }
     if(op=="measurement_end"){
         const bool ok=endMeasurement(rt,c);
         respond(c,ok,ok?"Measurement target restored":"Measurement restoration failed");return;
@@ -948,7 +957,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
