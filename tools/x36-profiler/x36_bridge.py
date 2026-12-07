@@ -1218,7 +1218,21 @@ class Session:
             candidate_hash=self.current_hash
             output["shader_sha256"]=candidate_hash
             attempted=True
-            self.local("measurement_begin "+job["variant"],timeout=10)
+            snapshot=self.local("measurement_begin "+job["variant"],timeout=10).split()
+            if not snapshot or snapshot[0]!="verified":
+                raise BridgeError("Measurement snapshot unavailable")
+            actual={}
+            for item in snapshot[1:]:
+                key,value=item.split("=",1)
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*",key):
+                    raise BridgeError("Invalid measurement snapshot")
+                value=float(value)
+                if not math.isfinite(value):
+                    raise BridgeError("Invalid measurement snapshot value")
+                actual[key]=value
+            if job["variant"]=="shader" and any(k not in actual or abs(actual[k]-float(v))>1e-5 for k,v in settings.items()):
+                raise BridgeError("Measurement setting snapshot mismatch")
+            output["actual_settings"]=actual
             self.stop_event.wait(job.get("warmup_ms",2000)/1000)
             self.check_stop()
             verify()
