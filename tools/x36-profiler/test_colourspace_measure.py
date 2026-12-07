@@ -120,6 +120,65 @@ class ProtocolTest(unittest.TestCase):
                     self.assertEqual(len(rows),2)
                 self.assertEqual(self.connections,1)
             finally:client.close()
+    def test_remote_restart_validation(self):
+        job={"session":"a"*32,"id":2,"op":"colourspace_restart"}
+        self.assertEqual(x36.validate_job(job,"a"*32,1),job)
+        self.assertIsNone(x36.validate_job(job,"a"*32,2))
+        for extra in ({"port":1234},{"command":"init profile"},{"path":"C:/anything"}):
+            with self.assertRaises(x36.BridgeError):x36.validate_job(job|extra,"a"*32,1)
+
+    def test_restart_persistent_connection(self):
+        with tempfile.TemporaryDirectory() as td:
+            shader=Path(td)/x36.SHADER
+            shader.write_bytes(b"original")
+            events=[]
+            def local(command,**kwargs):
+                events.append(command)
+                return "verified" if command=="measurement_begin raw" else "ok"
+            session=SimpleNamespace(colourspace=self.limits|{"connect_first":True,"auto_restart":True,"quoted_xml":False},
+                original=b"original",shader=shader,end=time.monotonic()+30,check_stop=lambda:None,
+                stop_event=threading.Event(),local=local,restore=lambda **_:events.append("restore"),
+                dir=Path(td),colourspace_client=None)
+            old=cs.Servant(self.limits["port"],session.end,session.check_stop)
+            old.connect()
+            session.colourspace_client=old
+            try:
+                result=x36.Session.restart_colourspace(session)
+                self.assertEqual(result["status"],"ok")
+                self.assertTrue(result["restored_baseline"])
+                self.assertTrue(result["connected"])
+                self.assertEqual(result["black_cleanup"]["status"],"acknowledged")
+                self.assertIsNone(old.sock)
+                self.assertEqual(self.connections,2)
+                self.assertEqual(events,["measurement_idle","restore","measurement_begin raw","measurement_verify","measurement_verify","measurement_end","restore"])
+                self.assertIn("<area>100.000000</area>",self.wire[-3])
+                self.assertIn("<red>0</red>\n<green>0</green>\n<blue>0</blue>",self.wire[-1])
+                rows=cs.acquire(session,self.job,self.limits,lambda:None,lambda r,s:None)
+                self.assertEqual(len(rows),2)
+                self.assertEqual(self.connections,2)
+            finally:
+                old.close()
+                if session.colourspace_client:session.colourspace_client.close()
+
+    def test_restart_requires_local_opt_in(self):
+        session=SimpleNamespace(colourspace={"connect_first":True})
+        with self.assertRaisesRegex(x36.BridgeError,"local --colourspace-auto-restart"):
+            x36.Session.restart_colourspace(session)
+
+    def test_restart_unconfirmed_black_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            shader=Path(td)/x36.SHADER
+            shader.write_bytes(b"original")
+            session=SimpleNamespace(colourspace=self.limits|{"connect_first":True,"auto_restart":True,"quoted_xml":False},
+                original=b"original",shader=shader,end=time.monotonic()+30,check_stop=lambda:None,
+                stop_event=threading.Event(),local=lambda command,**_: "verified" if command=="measurement_begin raw" else "ok",
+                restore=lambda **_:None,colourspace_client=None)
+            with patch.object(cs.Servant,"blank",return_value={"status":"unconfirmed"}):
+                result=x36.Session.restart_colourspace(session)
+            self.assertEqual(result["status"],"error")
+            self.assertTrue(result["requires_local_inspection"])
+            self.assertFalse(result["connected"])
+
     def test_missing_optional_echo(self):
         client=cs.Servant(20102,time.monotonic()+1,lambda:None)
         response=ET.fromstring("<CS_RMC><result><x>.3127</x><y>.329</y><Y>100</Y></result></CS_RMC>")
@@ -169,7 +228,7 @@ class ProtocolTest(unittest.TestCase):
         self.assertEqual(send.call_args.args[1],{"red":0,"green":0,"blue":0,"bits":10,"mode":"FULL"})
         self.assertFalse(send.call_args.kwargs.get("reply",False))
 class IdleControllerTest(unittest.TestCase):
-    def run_batch(self,variant,fail=False,graph=True,missing=False,candidate=False,reload_fail=False):
+    def run_batch(self,variant,fail=False,graph=True,missing=False,candidate=False,reload_fail=False,auto_restart=False,unsafe_black=False):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td)
             shader=root/"EOTF_Boost_X36.fx"
@@ -205,8 +264,8 @@ class IdleControllerTest(unittest.TestCase):
                     state["enabled"]=False
                 return "ok"
             session=SimpleNamespace(colourspace={"max_patches":32,"max_patch_nits":1500,
-                "max_bg_nits":400,"max_area":100,"quoted_xml":False},
-                benchmark=None,dir=root,shader=shader,current_hash=x36.sha(shader.read_bytes()),
+                "max_bg_nits":400,"max_area":100,"quoted_xml":False,"auto_restart":auto_restart},
+                colourspace_client=SimpleNamespace(sock=object()),benchmark=None,dir=root,shader=shader,current_hash=x36.sha(shader.read_bytes()),
                 check_stop=lambda:None,stop_event=SimpleNamespace(wait=lambda _:None),
                 local=local,restore=lambda **_:self.assertFalse(state["enabled"]))
             def replace(data):
@@ -220,15 +279,32 @@ class IdleControllerTest(unittest.TestCase):
             job={"id":1,"variant":variant,"patches":[{"rgb":[520,520,520]}],"warmup_ms":0}
             if missing:job["settings"]={"EnablePQHDRLUT":False}
             if candidate:job["shader_commit"]="a"*40
+            def restart():
+                self.assertFalse(state["enabled"])
+                self.assertEqual(shader.read_bytes(),b"test shader")
+                events.append("restart")
+                return {"status":"ok","connected":True}
+            session.restart_colourspace=restart
             def acquire(session,job,limits,verify,save,quoted):
+                events.append("acquire")
                 verify()
-                if fail:raise ConnectionError("simulated failure")
+                if fail:
+                    save([{"Y":100}],"partial")
+                    session.colourspace_client.sock=None
+                    session.colourspace_blank_result={"status":"unconfirmed" if unsafe_black else "acknowledged"}
+                    raise ConnectionError("simulated failure")
                 save([{"Y":100}],"completed")
             with patch.object(cs,"acquire",acquire),patch.object(x36,"fetch_shader",return_value=b"candidate shader"):
                 result=x36.Session.execute_measurement(session,job)
             self.assertFalse(state["enabled"])
             self.assertTrue(result["restored_baseline"])
             self.assertEqual(result["status"],"error" if fail or missing or reload_fail else "ok")
+            if auto_restart and fail:
+                self.assertEqual(events.count("acquire"),1)
+                self.assertEqual(result["rows"],[{"Y":100}])
+                self.assertEqual("automatic_restart" in result,not unsafe_black)
+                if not unsafe_black:self.assertLess(events.index("measurement_end"),events.index("restart"))
+                else:self.assertTrue(result["requires_local_inspection"])
             self.assertEqual(shader.read_bytes(),b"test shader")
             if candidate:
                 self.assertIn("measurement_reload_idle",events)
@@ -242,6 +318,8 @@ class IdleControllerTest(unittest.TestCase):
                 self.assertEqual(result["absent_overlay_uniforms"],["ShowAPLGraph"])
             self.assertEqual("measurement_prepare" in events,variant=="shader" and not reload_fail)
             if not reload_fail:self.assertIn("measurement_end",events)
+    def test_auto_restart_preserves_partial_rows(self):self.run_batch("raw",fail=True,auto_restart=True)
+    def test_auto_restart_skips_unconfirmed_black(self):self.run_batch("raw",fail=True,auto_restart=True,unsafe_black=True)
     def test_raw_never_enables(self):self.run_batch("raw")
     def test_shader_restores_disabled(self):self.run_batch("shader")
     def test_failed_probe_restores_disabled(self):self.run_batch("shader",True)
