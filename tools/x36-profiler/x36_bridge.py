@@ -180,7 +180,7 @@ def validate_job(obj, session, last):
             validate_benchmark_config(obj.get("config",{}),live=op=="benchmark_set")
         if set(obj)-allowed:raise BridgeError("Unknown benchmark job fields")
         return obj
-    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "compare"):
+    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "compare", "colourspace_restart"):
         raise BridgeError("Unsupported operation")
     if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config", "close_after"}:
         raise BridgeError("Unknown job fields")
@@ -614,6 +614,7 @@ class Session:
         self.log_path=log_path
         self.benchmark=benchmark
         self.colourspace=None
+        self.colourspace_client=None
         self.child=None
         self.benchmark_config=dict(BENCH_DEFAULTS)
         self.standalone_base=None # comparison baseline saved before standalone revisions
@@ -916,6 +917,8 @@ class Session:
                          "bridge_protocol":6,"comparison_mode":"precompiled_pair_v1",
                           "colourspace_measurement":self.colourspace is not None,
                           "colourspace_limits":self.colourspace,
+                          "colourspace_restart_enabled":bool(self.colourspace and self.colourspace.get("auto_restart")),
+                          "colourspace_connected":bool(self.colourspace_client and self.colourspace_client.sock is not None),
                          "benchmark_control":self.benchmark is not None,
                          "benchmark_phase_sync":False,
                          "benchmark_scene_reset":self.benchmark is not None,
@@ -1183,10 +1186,69 @@ class Session:
             report.update(benchmark_result)
         self.box.put(base+"summary.json",json_bytes(report))
         return report
+    def restart_colourspace(self):
+        # Restart only the locally authorized localhost Servant connection.
+        # Never launch/kill applications, reset a profile, or change generator settings.
+        if not self.colourspace or not self.colourspace.get("auto_restart") or not self.colourspace.get("connect_first"):
+            raise BridgeError("ColourSpace restart requires local --colourspace-auto-restart authorization")
+        self.check_stop()
+        client=None
+        scoped=False
+        result={"status":"error","black_cleanup":{"status":"not_attempted"}}
+        try:
+            self.local("measurement_idle",timeout=10)
+            self.restore()
+            if self.original is None or sha(bounded_read(self.shader,MAX_SHADER))!=sha(self.original):
+                raise BridgeError("Original shader source not verified for ColourSpace restart")
+            # Verify raw idle across the black measurement, exactly as for profiling.
+            scoped=True
+            if self.local("measurement_begin raw",timeout=10).split()!=["verified"]:
+                raise BridgeError("Raw restart snapshot not verified")
+            self.local("measurement_verify",timeout=5)
+            if self.colourspace_client is not None:self.colourspace_client.close()
+            self.colourspace_client=None
+            self.check_stop()
+            client=colourspace_measure.Servant(self.colourspace["port"],
+                min(self.end,time.monotonic()+30),self.check_stop,self.colourspace["quoted_xml"])
+            client.connect()
+            self.check_stop()
+            result["black_cleanup"]=client.blank()
+            if result["black_cleanup"]["status"]!="acknowledged":
+                raise BridgeError("Restart black cleanup not confirmed; inspect DogeGen locally")
+            self.check_stop()
+            self.local("measurement_verify",timeout=5)
+            result["status"]="ok"
+        except StopRequested:
+            raise
+        except (BridgeError,colourspace_measure.ServantError,OSError,ValueError) as e:
+            result["message"]=str(e) if isinstance(e,(BridgeError,colourspace_measure.ServantError)) else type(e).__name__
+        finally:
+            # Do not keep a connection if restoration or any verification failed.
+            restored=True
+            if scoped:
+                try:self.local("measurement_end",timeout=10,cleanup=True)
+                except Exception:restored=False
+            try:self.restore(cleanup=True)
+            except Exception:restored=False
+            result["restored_baseline"]=restored
+            if not restored:
+                result["status"]="error"
+                result["message"]="Restart baseline restoration failed"
+            if not restored or result["black_cleanup"]["status"]=="unconfirmed":
+                result["requires_local_inspection"]=True
+            if client is not None:
+                if result["status"]=="ok" and not self.stop_event.is_set():
+                    self.colourspace_client=client
+                else:client.close()
+        result["connected"]=bool(self.colourspace_client and self.colourspace_client.sock is not None)
+        return result
+
     def execute_measurement(self,job):
         if self.colourspace is None or self.benchmark is not None:
             raise BridgeError("Measurement requires locally authorized ColourSpace mode")
         colourspace_measure.validate(job,self.colourspace)
+        if self.colourspace.get("auto_restart") and not (self.colourspace_client and self.colourspace_client.sock is not None):
+            raise BridgeError("ColourSpace disconnected; send colourspace_restart before measuring")
         caps=self.local("status",timeout=10).split()
         if "colourspace_idle_v2" not in caps:
             raise BridgeError("Install the updated ColourSpace idle-mode X36 add-on")
@@ -1301,11 +1363,24 @@ class Session:
                 output["message"]="Measurement rollback could not be verified; inspect local ReShade state."
                 output["requires_local_inspection"]=True
             save(output["rows"],output.get("measurement_state","failed"))
+        # A failed acquisition closes the persistent socket. Recover once, only
+        # after confirmed black and verified restoration, preserving partial rows.
+        # Never replay a batch or recover after local cancellation.
+        if (self.colourspace.get("auto_restart") and output["status"]=="error"
+                and output["restored_baseline"] and output["black_cleanup"]["status"]=="acknowledged"
+                and not output.get("requires_local_inspection")
+                and not (self.colourspace_client and self.colourspace_client.sock is not None)):
+            self.check_stop()
+            output["automatic_restart"]=self.restart_colourspace()
+            if output["automatic_restart"].get("requires_local_inspection"):
+                output["requires_local_inspection"]=True
+            save(output["rows"],output.get("measurement_state","failed"))
         return output
 
     def execute(self,job):
         self.check_stop()
         if job["op"]=="measure":return self.execute_measurement(job)
+        if job["op"]=="colourspace_restart":return self.restart_colourspace()
         if self.colourspace is not None and job["op"] not in ("status","diagnostics","restore","finish"):
             raise BridgeError("Use measurement jobs in ColourSpace mode; use a separate profiling session for timing operations")
         if "config" in job and job["op"] in ("test","compare") and self.benchmark is None:
@@ -1485,6 +1560,7 @@ class Session:
         self.stop_event.set()
         self.heartbeat_stop.set()
         if self.heartbeat_thread:self.heartbeat_thread.join()
+        if self.colourspace_client is not None:self.colourspace_client.close()
         if not self.owns_lock:
             self.guard.release()
             return
@@ -1771,6 +1847,7 @@ def main():
     parser.add_argument("--colourspace",action="store_true",help="Authorize local ColourSpace Servant HDR measurements")
     parser.add_argument("--colourspace-port",type=int,default=20102)
     parser.add_argument("--colourspace-connect-first",action="store_true",help="Connect to Servant before manually starting DogeGen; keep socket for session")
+    parser.add_argument("--colourspace-auto-restart",action="store_true",help="Authorize one automatic safe Servant reconnect after failed batch and remote colourspace_restart")
     parser.add_argument("--colourspace-init-scratch",action="store_true",help="Locally authorize init profile once on a disposable scratch profile; may reset profile")
     parser.add_argument("--colourspace-cal-window",action="store_true",help="Opt in to calWindow on/off")
     parser.add_argument("--colourspace-quoted-xml",action="store_true",help="Use quoted XML version attribute instead of vendor sample syntax")
@@ -1795,6 +1872,7 @@ def main():
     if os.name!="nt":raise BridgeError("Windows only")
     if args.colourspace and args.benchmark:raise BridgeError("ColourSpace mode requires a locally running pattern generator, not the benchmark")
     if args.colourspace_connect_first and not (args.colourspace and args.game and args.yes):raise BridgeError("Connect-first requires --colourspace --game and --yes")
+    if args.colourspace_auto_restart and not args.colourspace_connect_first:raise BridgeError("ColourSpace auto-restart requires --colourspace-connect-first")
     if args.colourspace_init_scratch and not args.colourspace_connect_first:raise BridgeError("Scratch initialization requires --colourspace-connect-first")
     if args.colourspace_cal_window and not args.colourspace:raise BridgeError("Calibration window requires --colourspace")
     if args.colourspace:
@@ -1871,7 +1949,7 @@ def main():
                              "max_bg_nits":args.colourspace_max_bg_nits,"max_area":args.colourspace_max_area,
                              "max_patches":args.colourspace_max_patches,"quoted_xml":args.colourspace_quoted_xml,
                              "connect_first":args.colourspace_connect_first,"cal_window":args.colourspace_cal_window,
-                             "scratch_init":args.colourspace_init_scratch}
+                             "scratch_init":args.colourspace_init_scratch,"auto_restart":args.colourspace_auto_restart}
         session.colourspace_client=preconnected
     # Cooperative shutdown also works in a CMD batch: no asynchronous Python
     # exception can interrupt an atomic file transaction or the rollback.
