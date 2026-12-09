@@ -22,6 +22,7 @@
 #include <atomic>
 #include <sstream>
 #include <cctype>
+#include <tuple>
 
 extern "C" __declspec(dllexport) const char *NAME = "X36 Live GPU Profiler";
 extern "C" __declspec(dllexport) const char *DESCRIPTION = "Raw named pass and whole-technique GPU timestamps for EOTF Boost.";
@@ -32,7 +33,7 @@ namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 struct Setting { const char *name; char kind; };
 constexpr Setting settings[] = {
-    {"EnableEOTFBoost",'b'}, {"EnableHighlightDetailRecovery",'b'}, {"EnableNeuralSharpen",'b'},
+    {"EnableEOTFBoost",'b'}, {"EnableHighlightDetailRecovery",'i'}, {"EnableNeuralSharpen",'b'},
     {"NeuralSharpenIntensity",'f'}, {"NeuralSharpenMotionBoost",'f'}, {"HDRSaturationPercent",'i'},
     {"EnableColorPreservingBoostMode",'b'}, {"APLMeasurementRate",'i'}, {"APLInputMode",'i'},
     {"BoostRollOff",'f'}, {"BoostRollOffShape",'f'}, {"MaxAPLBoostStrength",'f'},
@@ -59,6 +60,14 @@ struct Row {
 };
 struct PairUniform { format type=format::unknown; double value=0; };
 using PairUniforms=std::map<std::string,PairUniform>;
+using UniformKey=std::tuple<std::string,std::string,uint32_t>;
+using TechniqueKey=std::pair<std::string,std::string>;
+struct UniformValue {
+    format type=format::unknown;
+    uint32_t rows=0,cols=0,arrays=0;
+    std::vector<double> values;
+};
+using UniformChanges=std::map<UniformKey,UniformValue>;
 struct LocalControl {
     std::string session, retired;
     fs::path dir;
@@ -68,8 +77,8 @@ struct LocalControl {
     int profileSeconds=0,originalSeconds=20,pairWarmupMs=2000;
     bool pairReset=false;
     Clock::time_point poll{},deadline{},warmup{};
-    std::array<double,SettingCount> original{};
-    std::map<size_t,double> jobOriginal;
+    UniformChanges original,jobOriginal;
+    std::map<TechniqueKey,bool> originalTechniques;
     bool pair=false,pairInvalid=false,pairPreparing=false;
     char variant='A';
     PairUniforms pairSettings;
@@ -301,7 +310,7 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
     }
 }
 // Optional, explicitly leased local IPC for a manually started profiling session.
-// Only the named X36 effect and bounded numeric controls are accessible.
+// Runtime-discovered ReShade controls only: no arbitrary files or commands.
 static std::atomic<effect_runtime*> localOwner{nullptr};
 
 static fs::path ipcRoot() {
@@ -331,47 +340,214 @@ static size_t controlIndex(const std::string& name) {
     for(size_t i=0;i<SettingCount;++i)if(name==settings[i].name)return i;
     return SettingCount;
 }
-static bool allowed(size_t i,double v) {
-    if(i>=SettingCount||!std::isfinite(v))return false;
-    const std::string n=settings[i].name;
-    if(n=="EnableEOTFBoost"||n=="EnableHighlightDetailRecovery"||n=="EnableNeuralSharpen"||
-       n=="EnableColorPreservingBoostMode"||n=="EnablePQHDRLUT"||n=="ShowOSD"||
-       n=="ShowAPLGraph"||n=="EnablePerceptualColorBoost"||n=="EnableFixedColorVolumeBoost"||
-       n=="EnableColorVolumeICtCp")return v==0||v==1;
-    if(n=="ColorVolumePeakNits")return v>=400&&v<=2000;
-    if(n=="ColorVolumeLuminanceRecoveryPercent")return v>=0&&v<=100&&std::floor(v)==v;
-    if(n=="PerceptualColorBoostStrength")return v>=0&&v<=2;
-    if(n=="BoostRollOff")return v>=0&&v<=1500;
-    if(n=="NeuralSharpenIntensity"||n=="NeuralSharpenMotionBoost"||n=="TransitionSpeed")return v>=0&&v<=2;
-    if(n=="HDRSaturationPercent")return v>=0&&v<=150&&std::floor(v)==v;
-    if(n=="APLMeasurementRate")return v>=0&&v<=240&&std::floor(v)==v;
-    if(n=="MaxAPLBoostStrength")return v>=0&&v<=1;
-    if(n=="BoostRollOffShape")return v>=0.25&&v<=4;
-    return false;
+// User uniforms are validated against the loaded runtime type, not a shader-name or UI-range allowlist.
+static const char* uniformKind(format type) {
+    switch(type){
+    case format::r32_typeless:return "bool";
+    case format::r32_sint:return "int";
+    case format::r32_uint:return "uint";
+    case format::r32_float:return "float";
+    case format::r16_sint:return "min16int";
+    case format::r16_uint:return "min16uint";
+    case format::r16_float:return "min16float";
+    default:return nullptr;
+    }
 }
-static bool controllable(size_t i) {
-    return allowed(i,0)||allowed(i,1)||allowed(i,1300);
+static bool uniformInfo(effect_runtime* rt,effect_uniform_variable h,UniformValue& v) {
+    if(!h.handle)return false;
+    char source[256]={};
+    if(rt->get_annotation_string_from_uniform_variable(h,"source",source)&&source[0])return false;
+    rt->get_uniform_variable_type(h,&v.type,&v.rows,&v.cols,&v.arrays);
+    return uniformKind(v.type)&&v.rows>=1&&v.rows<=4&&v.cols>=1&&v.cols<=4;
 }
-static effect_uniform_variable controlHandle(effect_runtime* rt,size_t i) {
-    return rt->find_uniform_variable(TargetEffect,settings[i].name);
+static bool readUniform(effect_runtime* rt,const UniformKey& key,UniformValue& v) {
+    auto h=rt->find_uniform_variable(std::get<0>(key).c_str(),std::get<1>(key).c_str());
+    const uint32_t index=std::get<2>(key);
+    if(!uniformInfo(rt,h,v)||index>=std::max(1u,v.arrays))return false;
+    const size_t count=size_t(v.rows)*v.cols;
+    v.values.resize(count);
+    std::array<bool,16> bv{};
+    std::array<int32_t,16> iv{};
+    std::array<uint32_t,16> uv{};
+    std::array<float,16> fv{};
+    switch(v.type){
+    case format::r32_typeless:
+        rt->get_uniform_value_bool(h,bv.data(),count,index);
+        for(size_t i=0;i<count;++i)v.values[i]=bv[i]?1:0;break;
+    case format::r32_sint:case format::r16_sint:
+        rt->get_uniform_value_int(h,iv.data(),count,index);
+        for(size_t i=0;i<count;++i)v.values[i]=iv[i];break;
+    case format::r32_uint:case format::r16_uint:
+        rt->get_uniform_value_uint(h,uv.data(),count,index);
+        for(size_t i=0;i<count;++i)v.values[i]=uv[i];break;
+    case format::r32_float:case format::r16_float:
+        rt->get_uniform_value_float(h,fv.data(),count,index);
+        for(size_t i=0;i<count;++i)v.values[i]=fv[i];break;
+    default:return false;
+    }
+    return std::all_of(v.values.begin(),v.values.end(),[](double x){return std::isfinite(x);});
 }
-static void writeSetting(effect_runtime* rt,effect_uniform_variable h,size_t i,double v) {
-    if(!h.handle||!std::isfinite(v))return;
-    if(settings[i].kind=='b'){bool x=v!=0;rt->set_uniform_value_bool(h,&x,1);}
-    else if(settings[i].kind=='i'){int32_t x=int32_t(v);rt->set_uniform_value_int(h,&x,1);}
-    else {float x=float(v);rt->set_uniform_value_float(h,&x,1);}
+static bool sameUniformShape(const UniformValue& a,const UniformValue& b) {
+    return a.type==b.type&&a.rows==b.rows&&a.cols==b.cols&&a.arrays==b.arrays;
+}
+static bool normalizeUniform(UniformValue& v) {
+    if(v.values.size()!=size_t(v.rows)*v.cols)return false;
+    for(double& x:v.values){
+        if(!std::isfinite(x))return false;
+        switch(v.type){
+        case format::r32_typeless:if(x!=0&&x!=1)return false;break;
+        case format::r32_sint:case format::r16_sint:
+            if(std::floor(x)!=x||x<double(std::numeric_limits<int32_t>::min())||x>double(std::numeric_limits<int32_t>::max()))return false;break;
+        case format::r32_uint:case format::r16_uint:
+            if(std::floor(x)!=x||x<0||x>double(std::numeric_limits<uint32_t>::max()))return false;break;
+        case format::r32_float:case format::r16_float:
+            if(std::abs(x)>double(std::numeric_limits<float>::max()))return false;
+            x=double(float(x));break;
+        default:return false;
+        }
+    }
+    return true;
+}
+static bool writeUniform(effect_runtime* rt,const UniformKey& key,UniformValue v) {
+    auto h=rt->find_uniform_variable(std::get<0>(key).c_str(),std::get<1>(key).c_str());
+    const uint32_t index=std::get<2>(key);
+    UniformValue current;
+    if(!uniformInfo(rt,h,current)||!sameUniformShape(current,v)||index>=std::max(1u,v.arrays)||!normalizeUniform(v))return false;
+    const size_t count=v.values.size();
+    std::array<bool,16> bv{};
+    std::array<int32_t,16> iv{};
+    std::array<uint32_t,16> uv{};
+    std::array<float,16> fv{};
+    switch(v.type){
+    case format::r32_typeless:
+        for(size_t i=0;i<count;++i)bv[i]=v.values[i]!=0;
+        rt->set_uniform_value_bool(h,bv.data(),count,index);break;
+    case format::r32_sint:case format::r16_sint:
+        for(size_t i=0;i<count;++i)iv[i]=int32_t(v.values[i]);
+        rt->set_uniform_value_int(h,iv.data(),count,index);break;
+    case format::r32_uint:case format::r16_uint:
+        for(size_t i=0;i<count;++i)uv[i]=uint32_t(v.values[i]);
+        rt->set_uniform_value_uint(h,uv.data(),count,index);break;
+    case format::r32_float:case format::r16_float:
+        for(size_t i=0;i<count;++i)fv[i]=float(v.values[i]);
+        rt->set_uniform_value_float(h,fv.data(),count,index);break;
+    default:return false;
+    }
+    return readUniform(rt,key,current)&&sameUniformShape(current,v)&&current.values==v.values;
+}
+static bool restoreUniforms(effect_runtime* rt,UniformChanges& originals) {
+    bool ok=true;
+    for(auto it=originals.begin();it!=originals.end();){
+        if(writeUniform(rt,it->first,it->second))it=originals.erase(it);
+        else{ok=false;++it;}
+    }
+    return ok;
 }
 static bool restoreJobSettings(effect_runtime* rt,LocalControl& c) {
+    return restoreUniforms(rt,c.jobOriginal);
+}
+static bool restoreTechniques(effect_runtime* rt,LocalControl& c) {
     bool ok=true;
-    for(const auto& item:c.jobOriginal){
-        auto h=controlHandle(rt,item.first);
-        if(!h.handle){ok=false;continue;}
-        writeSetting(rt,h,item.first,item.second);
-        const double actual=settingValue(rt,h,settings[item.first].kind);
-        if(!std::isfinite(actual)||std::abs(actual-item.second)>1e-5)ok=false;
+    for(auto it=c.originalTechniques.begin();it!=c.originalTechniques.end();){
+        const auto h=rt->find_technique(it->first.first.c_str(),it->first.second.c_str());
+        if(h.handle){
+            rt->set_technique_state(h,it->second);
+            if(rt->get_technique_state(h)==it->second){it=c.originalTechniques.erase(it);continue;}
+        }
+        ok=false;++it;
     }
-    if(ok)c.jobOriginal.clear();
     return ok;
+}
+static std::string hexName(const std::string& name) {
+    static const char digits[]="0123456789abcdef";
+    std::string out;out.reserve(name.size()*2);
+    for(unsigned char x:name){out+=digits[x>>4];out+=digits[x&15];}
+    return out;
+}
+static bool unhexName(const std::string& encoded,std::string& name) {
+    if(encoded.empty()||encoded.size()>1024||encoded.size()%2)return false;
+    auto digit=[](char x)->int {return x>='0'&&x<='9'?x-'0':x>='a'&&x<='f'?x-'a'+10:-1;};
+    name.clear();
+    for(size_t i=0;i<encoded.size();i+=2){
+        int a=digit(encoded[i]),b=digit(encoded[i+1]);
+        if(a<0||b<0)return false;
+        int x=a*16+b;
+        if(x<32||x==127)return false;
+        name+=char(x);
+    }
+    return true;
+}
+static bool universalControl(effect_runtime* rt,LocalControl& c,const std::string& op,std::istream& in) {
+    if(op!="techniques"&&op!="uniforms"&&op!="technique_set"&&op!="uniform_get"&&op!="uniform_set")return false;
+    if(c.pair||c.pairPreparing||c.measurementActive||c.measurementPrepared||c.measurementIdleMode||!c.jobOriginal.empty()){
+        respond(c,false,"ReShade control unavailable during comparison or measurement");return true;
+    }
+    std::string effect,name,encoded,extra;
+    if(op!="techniques"&&(!(in>>encoded)||!unhexName(encoded,effect))){
+        respond(c,false,"Invalid ReShade control request");return true;
+    }
+    if(op=="techniques"||op=="uniforms"){
+        uint32_t offset=0;
+        if(!(in>>offset)||(in>>extra)){respond(c,false,"Invalid ReShade control request");return true;}
+        std::ostringstream records;uint64_t total=0,shown=0;
+        constexpr uint64_t pageSize=8;
+        if(op=="techniques"){
+            rt->enumerate_techniques(nullptr,[&](effect_runtime*,effect_technique h){
+                char e[513]={},n[513]={};
+                size_t es=sizeof(e),ns=sizeof(n);
+                rt->get_technique_effect_name(h,e,&es);rt->get_technique_name(h,n,&ns);
+                if(!e[0]||!n[0]||es>=sizeof(e)||ns>=sizeof(n))return;
+                if(total++<offset||shown>=pageSize)return;
+                records<<' '<<hexName(e)<<','<<hexName(n)<<','<<int(rt->get_technique_state(h));++shown;
+            });
+        }else{
+            rt->enumerate_uniform_variables(effect.c_str(),[&](effect_runtime*,effect_uniform_variable h){
+                UniformValue v;
+                if(!uniformInfo(rt,h,v))return;
+                char n[513]={};size_t ns=sizeof(n);rt->get_uniform_variable_name(h,n,&ns);
+                if(!n[0]||ns>=sizeof(n))return;
+                if(total++<offset||shown>=pageSize)return;
+                records<<' '<<hexName(n)<<','<<uniformKind(v.type)<<','<<v.rows<<','<<v.cols<<','<<v.arrays;++shown;
+            });
+        }
+        const auto message="catalog "+std::to_string(total)+" "+std::to_string(uint64_t(offset)+shown)+records.str();
+        if(message.size()>32000)respond(c,false,"ReShade catalog response too large");
+        else respond(c,true,message);
+        return true;
+    }
+    if(!(in>>encoded)||!unhexName(encoded,name)){respond(c,false,"Invalid ReShade control request");return true;}
+    if(op=="technique_set"){
+        int enabled=-1;
+        if(!(in>>enabled)||(in>>extra)||(enabled!=0&&enabled!=1)){respond(c,false,"Invalid ReShade control request");return true;}
+        auto h=rt->find_technique(effect.c_str(),name.c_str());
+        if(!h.handle){respond(c,false,"ReShade technique not found");return true;}
+        const bool previous=rt->get_technique_state(h);
+        c.originalTechniques.emplace(TechniqueKey{effect,name},previous);
+        rt->set_technique_state(h,enabled!=0);
+        const bool ok=rt->get_technique_state(h)==(enabled!=0);
+        if(!ok)rt->set_technique_state(h,previous);
+        respond(c,ok,ok?"ReShade control applied":"ReShade control readback mismatch");return true;
+    }
+    uint32_t index=0;
+    if(!(in>>index)){respond(c,false,"Invalid ReShade control request");return true;}
+    const UniformKey key{effect,name,index};
+    UniformValue old;
+    if(!readUniform(rt,key,old)){respond(c,false,"ReShade uniform not found or not editable");return true;}
+    if(op=="uniform_get"){
+        if(in>>extra){respond(c,false,"Invalid ReShade control request");return true;}
+        std::ostringstream out;out.imbue(std::locale::classic());out<<std::setprecision(17)<<"values";
+        for(double x:old.values)out<<' '<<x;
+        respond(c,true,out.str());return true;
+    }
+    size_t count=0;
+    if(!(in>>count)||count!=old.values.size()){respond(c,false,"ReShade uniform type or shape mismatch");return true;}
+    UniformValue next=old;
+    for(double& x:next.values)if(!(in>>x)){respond(c,false,"Invalid ReShade control request");return true;}
+    if((in>>extra)||!normalizeUniform(next)){respond(c,false,"ReShade uniform type or shape mismatch");return true;}
+    c.original.emplace(key,old);
+    const bool ok=writeUniform(rt,key,next);
+    if(!ok)writeUniform(rt,key,old);
+    respond(c,ok,ok?"ReShade control applied":"ReShade control readback mismatch");return true;
 }
 static bool allMeasurementTechniquesDisabled(effect_runtime* rt) {
     // A missing target can mean effects are loading; never accept an empty
@@ -405,14 +581,8 @@ static bool endMeasurement(effect_runtime* rt,LocalControl& c) {
 static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
     bool ok=endMeasurement(rt,c);
     if(!restoreJobSettings(rt,c))ok=false;
-    for(size_t i=0;i<SettingCount;++i) {
-        if(!controllable(i)||!std::isfinite(c.original[i]))continue;
-        auto h=controlHandle(rt,i);
-        if(!h.handle){ok=false;continue;}
-        writeSetting(rt,h,i,c.original[i]);
-        const double actual=settingValue(rt,h,settings[i].kind);
-        if(!std::isfinite(actual)||std::abs(actual-c.original[i])>1e-5)ok=false;
-    }
+    if(!restoreUniforms(rt,c.original))ok=false;
+    if(!restoreTechniques(rt,c))ok=false;
     return ok;
 }
 static bool readPairUniforms(effect_runtime* rt,const char* effect,PairUniforms& out) {
@@ -597,11 +767,10 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         effect_runtime* expected=nullptr;
         if(!localOwner.compare_exchange_strong(expected,rt))return;
         c.session=sid;c.dir=root/sid;c.last=0;c.originalSeconds=s.seconds;
-        c.original.fill(std::numeric_limits<double>::quiet_NaN());
+        c.original.clear();
         c.jobOriginal.clear();
+        c.originalTechniques.clear();
         c.measurementIdleMode=false;c.measurementPrepared=false;c.measurementActive=false;
-        for(size_t i=0;i<SettingCount;++i)if(controllable(i))
-            c.original[i]=settingValue(rt,controlHandle(rt,i),settings[i].kind);
         if(!reply(c.dir/L"ready.txt","ready\n")){releaseControl(rt,s);return;}
     }
     // Local shutdown may supersede a busy profiling/reload request.
@@ -911,7 +1080,12 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             respond(c,false,"Measurement requires only X36 active, overlay closed and a rendered baseline");return;
         }
         std::ostringstream names;names<<"available";
-        for(size_t i=0;i<SettingCount;++i)if(controlHandle(rt,i).handle)names<<' '<<settings[i].name;
+        rt->enumerate_uniform_variables(TargetEffect,[&](effect_runtime*,effect_uniform_variable h){
+            UniformValue v;char n[256]={};
+            if(uniformInfo(rt,h,v)&&v.rows==1&&v.cols==1&&v.arrays==0){
+                rt->get_uniform_variable_name(h,n);if(n[0])names<<' '<<n;
+            }
+        });
         respond(c,true,names.str());return;
     }
     if(op=="measurement_end"){
@@ -944,7 +1118,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         snapshot<<std::setprecision(17)<<"verified";
         if(!c.measurementRaw){
             for(const auto& item:c.measurementSettings){
-                if(controlIndex(item.first)!=SettingCount)
+                if(!item.first.empty())
                     snapshot<<' '<<item.first<<'='<<item.second.value;
             }
         }
@@ -957,10 +1131,11 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
+    if(universalControl(rt,c,op,in))return;
     if(op=="reload") {
         // A missing technique can indicate a parser failure; full effect reload
         // lets ReShade rediscover it. No other effect files are changed.
@@ -979,29 +1154,24 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         const bool scoped=op=="set_job";
         if(scoped&&!c.jobOriginal.empty()){respond(c,false,"Job settings already active");return;}
         std::string name;double value=0;
-        std::map<size_t,std::pair<effect_uniform_variable,double>> changes;
+        UniformChanges changes,originals;
         while(in>>name) {
             if(!(in>>value)){respond(c,false,"Missing numeric value");return;}
-            size_t i=controlIndex(name);
-            if(!allowed(i,value)||changes.count(i)){respond(c,false,"Setting not allowed");return;}
-            auto h=controlHandle(rt,i);
-            if(!h.handle){respond(c,false,"Setting missing");return;}
-            changes[i]={h,value};
+            const UniformKey key{TargetEffect,name,0};
+            UniformValue old;
+            if(changes.count(key)||!readUniform(rt,key,old)||old.rows!=1||old.cols!=1||old.arrays!=0){
+                respond(c,false,"ReShade uniform not found or not editable");return;
+            }
+            UniformValue next=old;next.values={value};
+            if(!normalizeUniform(next)){respond(c,false,"ReShade uniform type or shape mismatch");return;}
+            originals.emplace(key,old);changes.emplace(key,next);
         }
         if(changes.empty()){respond(c,false,"No settings");return;}
-        if(scoped){
-            std::map<size_t,double> originals;
-            for(const auto& item:changes){
-                const double previous=settingValue(rt,item.second.first,settings[item.first].kind);
-                if(!std::isfinite(previous)){respond(c,false,"Setting readback mismatch");return;}
-                originals.emplace(item.first,previous);
-            }
-            c.jobOriginal=std::move(originals);
-        }
-        for(const auto& item:changes)writeSetting(rt,item.second.first,item.first,item.second.second);
-        for(const auto& item:changes) {
-            const double actual=settingValue(rt,item.second.first,settings[item.first].kind);
-            if(!std::isfinite(actual)||std::abs(actual-item.second.second)>1e-5) {
+        if(scoped)c.jobOriginal=originals;
+        else for(const auto& item:originals)c.original.emplace(item.first,item.second);
+        for(const auto& item:changes){
+            if(!writeUniform(rt,item.first,item.second)){
+                restoreUniforms(rt,originals);
                 respond(c,false,"Setting readback mismatch");return;
             }
         }
