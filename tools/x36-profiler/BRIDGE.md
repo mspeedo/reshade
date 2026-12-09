@@ -1,9 +1,10 @@
-# X36 Live Bridge (experimental)
+# ReShade Universal Control / X36 Live Bridge (experimental)
 
 Run only while you want a profiling session. It is not a remote desktop agent:
 it has no listener, shell, arbitrary commands, directory browsing, screenshot
-upload, executable download or general PC access. It only operates on the
-canonical X36 shader and approved settings in a selected game's ReShade runtime.
+upload, executable download or general PC access. It can discover, enable, disable
+and configure loaded techniques and editable uniforms in the selected game's
+ReShade runtime. Shader replacement is still limited to the canonical X36 shader.
 An optional locally authorized benchmark mode additionally controls only the selected
 installed BenchmarkHost executable; normal game sessions cannot launch or close processes.
 
@@ -26,7 +27,7 @@ installed BenchmarkHost executable; normal game sessions cannot launch or close 
    and printed session ID, never the token.
 
 The bridge displays status in a console. Closing normally with Ctrl+C or
-expiry restores the original shader and approved settings, with a reload
+expiry restores the original shader and changed runtime uniforms/technique states, with a reload
 confirmation. If the game crashes, the process is killed, or reload fails,
 the original file may require manual recovery from
 .EOTF_Boost_X36.fx.bridge-original.bak (in the shader directory). Stale
@@ -49,7 +50,10 @@ Example:
 
 Only Shaders/EOTF_Boost_X36.fx at that exact public repository commit can be
 downloaded. Omit shader_commit to keep the current file. Settings are
-allowlisted and bounded; unspecified settings stay unchanged. seconds is
+resolved against the compiled X36 effect's actual scalar uniform types. No
+shader-specific setting name or UI-range allowlist is applied. Unspecified
+settings stay unchanged. Both bool and integer values are supported; use
+`EnableHighlightDetailRecovery: 2` for v10 Enhanced. seconds is
 1-30, warmup_ms 0-10000. raw=true includes original profiler CSVs and session
 metadata. Default uploads summary and compact per-frame timings with all
 named pass durations and gaps. No game images are uploaded.
@@ -64,6 +68,78 @@ Result: x36-bridge/results/<session>/<id>/result.json and summary.json
 line boundaries. Read all parts in order. Never supply arbitrary paths.
 Use separate shader commits for experiments, always verify result
 shader_sha256 and settings. Do not submit a new job until previous finishes.
+
+## Universal ReShade runtime control (protocol 7)
+
+Install the matching `X36Bridge.exe` and `X36Profiler.addon64` from the same
+build. The instrumented ReShade DLL is not required for runtime control,
+but it remains required for X36 GPU timing. Ordinary full-add-on ReShade
+must be compatible with the add-on API version.
+
+All normal game/profiling sessions support the following operations when
+the add-on advertises `universal_controls_v1` in its status. The selected
+runtime must be running and its effects loaded. For control without X36,
+place the controller anywhere locally and start:
+
+```bat
+X36Bridge.exe --control-only --repo mspeedo/x36-bridge-mailbox --game Game.exe --minutes 0 --token-file token.txt --yes
+```
+
+This optional mode does not require, read, back up or replace the X36
+shader and does not permit X36 profiling/replacement jobs. The current
+benchmark startup command is unchanged. For benchmark-mode universal
+control, first start the benchmark with the existing benchmark_start
+operation if it is stopped.
+
+Every operation uses the usual session ID and next job ID. Example
+requests (replace identifiers with discovered names):
+
+```json
+{"session":"SESSION","id":1,"op":"techniques"}
+{"session":"SESSION","id":2,"op":"techniques","offset":8}
+{"session":"SESSION","id":3,"op":"uniforms","effect":"SomeEffect.fx"}
+{"session":"SESSION","id":4,"op":"technique_set","effect":"SomeEffect.fx","technique":"SomeTechnique","enabled":true}
+{"session":"SESSION","id":5,"op":"uniform_get","effect":"SomeEffect.fx","uniform":"Tint"}
+{"session":"SESSION","id":6,"op":"uniform_set","effect":"SomeEffect.fx","uniform":"Tint","values":[0.8,0.9,1.0]}
+{"session":"SESSION","id":7,"op":"uniform_set","effect":"SomeEffect.fx","uniform":"Mode","values":[2]}
+{"session":"SESSION","id":8,"op":"uniform_set","effect":"SomeEffect.fx","uniform":"Weights","index":1,"values":[1,2,3,4]}
+```
+
+Technique discovery returns effect filename, technique name, and current
+enabled state. Uniform discovery returns the exact uniform name, runtime
+type, rows, columns, and array length. Catalogs are paginated; follow
+`next_offset` until null. `uniform_get` returns the values of one element;
+`uniform_set` accepts all components of the scalar, vector or matrix
+in row-major order. For arrays, use the zero-based `index` of the element.
+A non-array uniform uses index zero. Effect-wide uniforms can be shared by
+multiple techniques in the same effect.
+
+Supported types include bool, int, uint, float and ReShade min16 variants.
+Values are validated for native type/shape and finite representability,
+not hardcoded slider ranges or an X36 allowlist. Runtime-managed source
+uniforms (timer, frame count, etc.) are not editable user settings. Compile-time
+preprocessor definitions, texture bindings, presets and arbitrary shader
+files are outside this runtime-uniform protocol. Effects with ambiguous
+duplicate filenames are subject to ReShade's filename-based API lookup;
+use unique effect filenames. Disable SkipLoadingDisabledEffects and
+Performance Mode if effects or uniforms are missing from the catalog.
+The global ReShade effects switch is reported by status; enable it locally
+if technique toggles do not produce output.
+
+Each write is verified against runtime readback. Original values of modified
+uniforms and technique states are captured before their first change and
+restored on restore, clean shutdown or lease expiry when the runtime remains
+available. No new GPU passes are added. Normal X36 compare/measurement
+operations retain their existing exclusivity and integrity checks; generic
+control cannot interrupt an in-flight comparison, capture or calibration.
+The X36 legacy timing columns are retained for compatibility; they are
+not a control allowlist. Generic control is not a new arbitrary-technique
+GPU profiling operation.
+
+The private mailbox now contains requested technique names, editable uniform
+metadata and explicitly requested uniform values in addition to the prior
+timing/diagnostic data. Use a dedicated private mailbox, and stop the session
+when no longer needed.
 
 ## Limits
 
