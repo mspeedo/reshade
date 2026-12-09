@@ -1,7 +1,7 @@
 name: Build X36 ColourSpace bridge
 on:
   push:
-    branches: [test/x36-colourspace-bridge]
+    branches: [test/x36-colourspace-bridge, test/reshade-universal-bridge]
   workflow_dispatch:
 permissions:
   contents: read
