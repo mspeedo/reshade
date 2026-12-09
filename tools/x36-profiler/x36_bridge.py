@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Manually launched, X36-only profiling bridge. No remote shell or arbitrary file access."""
+"""Manually launched ReShade control and X36 profiling bridge. No remote shell or arbitrary file access."""
 import argparse
 import base64
 import csv
@@ -30,30 +30,30 @@ CANDIDATE_TECHNIQUE = "EOTF_Boost_1D_APL_LUT_BridgeCandidate"
 PREFIX = "x36-bridge"
 MAX_SHADER = 1024 * 1024
 MAX_REPLY = 32 * 1024 * 1024
-RULES = {
-    "EnableEOTFBoost": (0, 1, "b"),
-    "EnableHighlightDetailRecovery": (0, 1, "b"),
-    "EnableNeuralSharpen": (0, 1, "b"),
-    "EnableColorPreservingBoostMode": (0, 1, "b"),
-    "EnablePQHDRLUT": (0, 1, "b"),
-    "ShowOSD": (0, 1, "b"),
-    "NeuralSharpenIntensity": (0, 2, "f"),
-    "NeuralSharpenMotionBoost": (0, 2, "f"),
-    "TransitionSpeed": (0, 2, "f"),
-    "HDRSaturationPercent": (0, 150, "i"),
-    "APLMeasurementRate": (0, 240, "i"),
-    "MaxAPLBoostStrength": (0, 1, "f"),
-    "BoostRollOffShape": (.25, 4, "f"),
-    "BoostRollOff": (0, 1500, "f"),
-    "ShowAPLGraph": (0, 1, "b"),
-    "EnablePerceptualColorBoost": (0, 1, "b"),
-    "PerceptualColorBoostStrength": (0, 2, "f"),
-    "EnableFixedColorVolumeBoost": (0, 1, "b"),
-    "ColorVolumePeakNits": (400, 2000, "f"),
-    "ColorVolumeLuminanceRecoveryPercent": (0, 100, "i"),
-    "EnableColorVolumeICtCp": (0, 1, "b"),
-}
-
+# Legacy timing columns, not a control allowlist.
+REPORT_SETTINGS = [
+    "EnableEOTFBoost",
+    "EnableHighlightDetailRecovery",
+    "EnableNeuralSharpen",
+    "EnableColorPreservingBoostMode",
+    "EnablePQHDRLUT",
+    "ShowOSD",
+    "NeuralSharpenIntensity",
+    "NeuralSharpenMotionBoost",
+    "TransitionSpeed",
+    "HDRSaturationPercent",
+    "APLMeasurementRate",
+    "MaxAPLBoostStrength",
+    "BoostRollOffShape",
+    "BoostRollOff",
+    "ShowAPLGraph",
+    "EnablePerceptualColorBoost",
+    "PerceptualColorBoostStrength",
+    "EnableFixedColorVolumeBoost",
+    "ColorVolumePeakNits",
+    "ColorVolumeLuminanceRecoveryPercent",
+    "EnableColorVolumeICtCp"
+]
 class BridgeError(Exception):
     pass
 
@@ -155,6 +155,88 @@ def bounded_read(path, limit):
         raise BridgeError("File exceeds bridge limit")
     return data
 
+CONTROL_OPS = {"techniques", "uniforms", "technique_set", "uniform_get", "uniform_set"}
+
+def valid_control_name(value):
+    return isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 512 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+def valid_number(value):
+    return type(value) in (int, float, bool) and (type(value) is not int or abs(value) <= 2**53) and math.isfinite(value)
+
+def validate_controls(obj):
+    op = obj["op"]
+    fields = {
+        "techniques": {"offset"},
+        "uniforms": {"effect", "offset"},
+        "technique_set": {"effect", "technique", "enabled"},
+        "uniform_get": {"effect", "uniform", "index"},
+        "uniform_set": {"effect", "uniform", "index", "values"},
+    }[op]
+    if set(obj) - (fields | {"session", "id", "op"}):
+        raise BridgeError("Unknown ReShade control fields")
+    for field in ("effect", "technique", "uniform"):
+        if field in fields and not valid_control_name(obj.get(field)):
+            raise BridgeError("Invalid ReShade identifier")
+    for field in ("offset", "index"):
+        if field in fields:
+            value = obj.get(field, 0)
+            if type(value) is not int or not 0 <= value <= 0xffffffff:
+                raise BridgeError("Invalid ReShade index")
+    if op == "technique_set" and type(obj.get("enabled")) is not bool:
+        raise BridgeError("Invalid technique state")
+    if op == "uniform_set":
+        values = obj.get("values")
+        if not isinstance(values, list) or not 1 <= len(values) <= 16 or not all(valid_number(v) for v in values):
+            raise BridgeError("Invalid uniform values")
+    return obj
+
+def encode_control_name(name):
+    return name.encode("utf-8").hex()
+
+def decode_control_name(name):
+    return bytes.fromhex(name).decode("utf-8")
+
+def control_command(job):
+    op = job["op"]
+    if op == "techniques":
+        return f"techniques {job.get('offset', 0)}"
+    effect = encode_control_name(job["effect"])
+    if op == "uniforms":
+        return f"uniforms {effect} {job.get('offset', 0)}"
+    if op == "technique_set":
+        return f"technique_set {effect} {encode_control_name(job['technique'])} {int(job['enabled'])}"
+    cmd = f"{op} {effect} {encode_control_name(job['uniform'])} {job.get('index', 0)}"
+    if op == "uniform_set":
+        cmd += " " + str(len(job["values"])) + " " + " ".join(format(float(v), ".17g") for v in job["values"])
+    return cmd
+
+def parse_control_result(op, raw):
+    parts = raw.split()
+    if op in ("techniques", "uniforms"):
+        if len(parts) < 3 or parts[0] != "catalog":
+            raise BridgeError("Invalid ReShade catalog response")
+        total, next_offset = int(parts[1]), int(parts[2])
+        entries = []
+        for record in parts[3:]:
+            p = record.split(",")
+            if op == "techniques" and len(p) == 3:
+                entries.append({"effect": decode_control_name(p[0]), "technique": decode_control_name(p[1]), "enabled": p[2] == "1"})
+            elif op == "uniforms" and len(p) == 5:
+                entries.append({"uniform": decode_control_name(p[0]), "type": p[1], "rows": int(p[2]), "columns": int(p[3]), "array_length": int(p[4])})
+            else:
+                raise BridgeError("Invalid ReShade catalog entry")
+        return {"total": total, "next_offset": next_offset if next_offset < total else None, "entries": entries}
+    if op == "uniform_get":
+        if len(parts) < 2 or parts[0] != "values":
+            raise BridgeError("Invalid ReShade uniform response")
+        values = [float(v) for v in parts[1:]]
+        if not all(math.isfinite(v) for v in values):
+            raise BridgeError("Nonfinite ReShade uniform response")
+        return {"values": values}
+    if raw != "ReShade control applied":
+        raise BridgeError("Invalid ReShade control response")
+    return {"applied": True}
+
 def validate_job(obj, session, last):
     if not isinstance(obj, dict) or obj.get("session") != session:
         return None
@@ -162,6 +244,8 @@ def validate_job(obj, session, last):
     if type(jid) is not int or jid <= last or jid > 1000000000:
         return None
     op = obj.get("op")
+    if isinstance(op, str) and op in CONTROL_OPS:
+        return validate_controls(obj)
     if op=="measure":
         if set(obj)-{"session","id","op","variant","shader_commit","settings","patches","warmup_ms"}:
             raise BridgeError("Unknown measurement job fields")
@@ -210,16 +294,15 @@ def validate_job(obj, session, last):
     if commit is not None and (not isinstance(commit, str) or not re.fullmatch(r"[a-f0-9]{40}", commit)):
         raise BridgeError("Shader commit must be a full lowercase Git SHA")
     settings = obj.get("settings", {})
-    if not isinstance(settings, dict) or len(settings) > len(RULES):
+    if not isinstance(settings, dict) or len(settings) > 128:
         raise BridgeError("Invalid settings")
     for name, value in settings.items():
-        if name not in RULES or type(value) not in (int, float, bool):
-            raise BridgeError("Unsupported setting")
-        lo, hi, kind = RULES[name]
-        if not math.isfinite(value) or not lo <= value <= hi or kind in ("i","b") and int(value) != value:
-            raise BridgeError("Setting outside allowed range")
-        if type(value) is bool and kind != "b":
-            raise BridgeError("Boolean supplied for numeric setting")
+        # Legacy test/compare syntax targets a scalar uniform in X36.
+        # The add-on resolves its actual type at runtime; UI ranges are not policy.
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{0,255}", name) or not valid_number(value):
+            raise BridgeError("Invalid numeric uniform setting")
+    if len(" ".join(f"{n} {float(v):.17g}" for n, v in settings.items()).encode("ascii")) > 3900:
+        raise BridgeError("Settings request too large")
     seconds, warm = obj.get("seconds", 5 if op=="compare" else 10), obj.get("warmup_ms", 2000)
     if type(seconds) is not int or not 1 <= seconds <= 30 or type(warm) is not int or not 0 <= warm <= 10000:
         raise BridgeError("Invalid profile duration or warmup")
@@ -566,15 +649,15 @@ def profile_report(folder, root):
     # Compact per-frame measurements include pass durations and inter-pass gaps.
     out=io.StringIO(newline="")
     cols=["frame","elapsed_ms","previous_present_interval_ms","marker","overlay_open","status","technique_ms",
-          "sum_pass_ms","outside_pass_ms","host_epoch","host_frame",*RULES]
+          "sum_pass_ms","outside_pass_ms","host_epoch","host_frame",*REPORT_SETTINGS]
     writer=csv.writer(out)
     writer.writerow(cols+[n+suffix for n in names for suffix in ("_ms","_gap_before_ms")])
     for r in frames:
         p=by_frame[r["frame"]]
         writer.writerow([r.get(k,"") for k in cols]+[p.get(n,{}).get(k,"") for n in names for k in ("pass_ms","gap_before_ms")])
     report={"submitted":len(frames),"valid_without_overlay":len(valid),"statuses":dict(Counter(r["status"] for r in frames)),
-            "metrics_ms":metrics,"first_settings":{k:valid[0].get(k,"") for k in RULES} if valid else {},
-            "last_settings":{k:valid[-1].get(k,"") for k in RULES} if valid else {}}
+            "metrics_ms":metrics,"first_settings":{k:valid[0].get(k,"") for k in REPORT_SETTINGS} if valid else {},
+            "last_settings":{k:valid[-1].get(k,"") for k in REPORT_SETTINGS} if valid else {}}
     return report,out.getvalue().encode(),files
 
 # Locally selected log only: no arbitrary remote filesystem read.
@@ -930,7 +1013,7 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -1108,7 +1191,7 @@ class Session:
         try:
             if settings:
                 command="set_job" if scene_hwnd else "set"
-                self.local(command+" "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
+                self.local(command+" "+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items()),timeout=10)
             self.local("pair_load_preloaded" if preloaded else "pair_load",timeout=125)
             for i in range(rounds):
                 self.check_stop()
@@ -1300,7 +1383,7 @@ class Session:
                 schema=self.local("measurement_uniforms",timeout=10).split()
                 if not schema or schema[0]!="available":raise BridgeError("Measurement uniform schema unavailable")
                 available=set(schema[1:])
-                output["available_settings"]=sorted(available & Session.PAIR_UNIFORMS)
+                output["available_settings"]=sorted(available)
                 # Explicit requested settings must exist; only automatically
                 # suppressed overlays may be absent from compiled shaders.
                 missing=sorted(set(settings)-available)
@@ -1311,7 +1394,7 @@ class Session:
                 output["absent_overlay_uniforms"]=sorted({"ShowOSD","ShowAPLGraph"}-available)
                 if settings:
                     scoped=True
-                    self.local("set_job "+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items()),timeout=10)
+                    self.local("set_job "+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items()),timeout=10)
             candidate_hash=self.current_hash
             output["shader_sha256"]=candidate_hash
             attempted=True
@@ -1425,6 +1508,11 @@ class Session:
         self.check_stop()
         op=job["op"]
         if op in BENCH_OPS:return self.benchmark_execute(job)
+        if op in CONTROL_OPS:
+            caps=self.local("status",timeout=10).split()
+            if "universal_controls_v1" not in caps:
+                raise BridgeError("Install matching universal ReShade profiler add-on")
+            return {"status":"ok",**parse_control_result(op,self.local(control_command(job),timeout=10))}
         if op=="compare":return self.compare(job)
         if self.recovery_reload and op=="test":
             self.local("reload")
@@ -1475,7 +1563,7 @@ class Session:
             if "job_settings_v1" not in caps:
                 raise BridgeError("Install matching persistent bridge profiler add-on")
         if settings:
-            command=("set_job " if benchmark_test is not None else "set ")+" ".join(f"{n} {float(v):.9g}" for n,v in settings.items())
+            command=("set_job " if benchmark_test is not None else "set ")+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items())
             self.local(command,timeout=10)
         seconds=job.get("seconds",10);warm=job.get("warmup_ms",2000)
         if benchmark_test is not None:
@@ -1614,6 +1702,15 @@ def self_test():
     sid="a"*32
     j={"session":sid,"id":1,"op":"test","shader_commit":"b"*40,"settings":{"EnableNeuralSharpen":True,"HDRSaturationPercent":120},"seconds":3}
     assert validate_job(j,sid,0)==j
+    assert validate_job(j|{"settings":{"EnableHighlightDetailRecovery":2,"CustomUniform":42.5}},sid,0)["settings"]["EnableHighlightDetailRecovery"]==2
+    u={"session":sid,"id":1,"op":"uniform_set","effect":"Custom Effect.fx","uniform":"Tint","values":[0.5,1.0,2.0]}
+    assert validate_job(u,sid,0)==u
+    assert control_command(u).startswith("uniform_set ")
+    assert parse_control_result("techniques","catalog 1 1 546573742e6678,466f6f,1")["entries"][0]["technique"]=="Foo"
+    for bad in (u|{"values":[float("inf")]},u|{"effect":"bad\nname"},u|{"index":-1},u|{"path":"C:/"}):
+        try:validate_job(bad,sid,0)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid universal control accepted")
     assert validate_job(j|{"close_after":True},sid,0)["close_after"] is True
     assert validate_job(j|{"close_after":False},sid,0)["close_after"] is False
     assert validate_job(j|{"op":"compare","close_after":True},sid,0)["close_after"] is True
@@ -1627,7 +1724,7 @@ def self_test():
         else:raise AssertionError("close_after accepted on non-measurement operation")
     assert validate_job(j,sid,1) is None
     assert validate_job(j,"c"*32,0) is None
-    for bad in [{"shader_commit":"../x"}, {"settings":{"Other":1}}, {"settings":{"NeuralSharpenIntensity":3}}, {"seconds":1000}, {"op":"shell"}, {"path":"C:/"}]:
+    for bad in [{"shader_commit":"../x"}, {"settings":{"Bad Name":1}}, {"settings":{"Other":"3"}}, {"seconds":1000}, {"op":"shell"}, {"path":"C:/"}]:
         try: validate_job(j|bad,sid,0)
         except BridgeError: pass
         else: raise AssertionError("Unsafe job accepted")
