@@ -694,6 +694,7 @@ def discover_log(shader):
 class Session:
     def __init__(self,box,shader,pid,minutes,log_path,recover_original=False,benchmark=None):
         self.box,self.shader,self.pid=box,shader,pid
+        self.control_only=shader is None
         self.log_path=log_path
         self.benchmark=benchmark
         self.colourspace=None
@@ -709,10 +710,10 @@ class Session:
         self.dir.mkdir()
         self.lock=self.root/"active.lock" # compatibility marker for old bridge versions
         self.guard=SessionGuard(self.root/"session.guard")
-        self.backup=shader.with_name("."+SHADER+".bridge-original.bak")
-        self.journal=shader.with_name("."+SHADER+".bridge-state.json")
-        self.candidate=shader.with_name(CANDIDATE)
-        self.candidate_journal=shader.with_name("."+CANDIDATE+".bridge-state.json")
+        self.backup=shader.with_name("."+SHADER+".bridge-original.bak") if shader is not None else None
+        self.journal=shader.with_name("."+SHADER+".bridge-state.json") if shader is not None else None
+        self.candidate=shader.with_name(CANDIDATE) if shader is not None else None
+        self.candidate_journal=shader.with_name("."+CANDIDATE+".bridge-state.json") if shader is not None else None
         self.recover_original=recover_original
         self.recovery_reload=False
         self.touched=False
@@ -935,27 +936,28 @@ class Session:
         self.owns_lock=True
         with os.fdopen(fd,"w") as f:
             f.write("v2 "+self.session)
-        self.remove_candidate()
-        data=bounded_read(self.shader,MAX_SHADER)
-        if self.backup.exists():
-            backup=bounded_read(self.backup,MAX_SHADER)
-            journal=None
-            try:journal=json.loads(bounded_read(self.journal,8192))
-            except (OSError,ValueError,BridgeError):pass
-            if not recovery_matches(data,backup,journal) and not self.recover_original:
-                raise BridgeError("Original backup differs from current shader and cannot be verified; use --recover-original only if you want to restore that backup")
-            if data!=backup:
-                # A verified previous transaction (or explicit local recovery) can
-                # safely restore the original; retain the backup until clean exit.
-                atomic_write(self.shader,backup)
-                data=backup
-            self.recovery_reload=True
-            print("Recovered original shader from interrupted session.",flush=True)
-        else:
-            atomic_write(self.backup,data)
-        self.original=data;self.current_hash=sha(data)
-        self.touched=self.recovery_reload
-        self.write_journal([self.current_hash])
+        if not self.control_only:
+            self.remove_candidate()
+            data=bounded_read(self.shader,MAX_SHADER)
+            if self.backup.exists():
+                backup=bounded_read(self.backup,MAX_SHADER)
+                journal=None
+                try:journal=json.loads(bounded_read(self.journal,8192))
+                except (OSError,ValueError,BridgeError):pass
+                if not recovery_matches(data,backup,journal) and not self.recover_original:
+                    raise BridgeError("Original backup differs from current shader and cannot be verified; use --recover-original only if you want to restore that backup")
+                if data!=backup:
+                    # A verified previous transaction (or explicit local recovery) can
+                    # safely restore the original; retain the backup until clean exit.
+                    atomic_write(self.shader,backup)
+                    data=backup
+                self.recovery_reload=True
+                print("Recovered original shader from interrupted session.",flush=True)
+            else:
+                atomic_write(self.backup,data)
+            self.original=data;self.current_hash=sha(data)
+            self.touched=self.recovery_reload
+            self.write_journal([self.current_hash])
         self.lease()
         self.heartbeat_thread=threading.Thread(target=self.heartbeat,daemon=True);self.heartbeat_thread.start()
         # The mailbox is usable even if no effect runtime or compiled shader exists.
@@ -997,7 +999,8 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":6,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":7,"comparison_mode":"precompiled_pair_v1",
+                          "universal_controls":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
                           "colourspace_limits":self.colourspace,
                           "colourspace_restart_enabled":bool(self.colourspace and self.colourspace.get("auto_restart")),
@@ -1075,6 +1078,7 @@ class Session:
         self.write_journal([self.current_hash])
     def restore(self,cleanup=False):
         if self.original is None:
+            if self.control_only and (self.dir/"ready.txt").exists():self.local("restore",timeout=10,cleanup=cleanup)
             return
         if self.current_hash!=sha(self.original):
             self.replace(self.original)
@@ -1462,6 +1466,8 @@ class Session:
 
     def execute(self,job):
         self.check_stop()
+        if getattr(self,"control_only",False) and job["op"] not in CONTROL_OPS | {"status","diagnostics","restore","finish"}:
+            raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
         if job["op"]=="measure":return self.execute_measurement(job)
         if job["op"]=="colourspace_restart":return self.restart_colourspace()
         if self.colourspace is not None and job["op"] not in ("status","diagnostics","restore","finish"):
@@ -1656,7 +1662,12 @@ class Session:
         restored=False
         runtime_restored=None
         try:
-            if self.original is not None:
+            if self.control_only:
+                restored=True # no shader file was touched
+                if (self.dir/"ready.txt").exists():
+                    try:self.local("shutdown 0",timeout=35,cleanup=True);runtime_restored=True
+                    except Exception:runtime_restored=False;print("Runtime restoration not confirmed.",flush=True)
+            elif self.original is not None:
                 if self.current_hash!=sha(self.original):
                     self.replace(self.original)
                 restored=sha(bounded_read(self.shader,MAX_SHADER))==sha(self.original)
@@ -1939,8 +1950,9 @@ def find_game(name, wait_seconds):
         time.sleep(min(2,max(0,deadline-time.monotonic())))
 
 def main():
-    parser=argparse.ArgumentParser(description="Manual X36 shader profiling bridge")
+    parser=argparse.ArgumentParser(description="Manual ReShade runtime control and X36 profiling bridge")
     parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--control-only",action="store_true",help="Control any loaded ReShade effect without a local X36 shader file")
     parser.add_argument("--colourspace",action="store_true",help="Authorize local ColourSpace Servant HDR measurements")
     parser.add_argument("--colourspace-port",type=int,default=20102)
     parser.add_argument("--colourspace-connect-first",action="store_true",help="Connect to Servant before manually starting DogeGen; keep socket for session")
@@ -1967,6 +1979,7 @@ def main():
     if args.self_test:
         self_test();return
     if os.name!="nt":raise BridgeError("Windows only")
+    if args.control_only and (args.benchmark or args.colourspace or args.recover_original):raise BridgeError("Control-only is for a locally running game or PID, without shader replacement")
     if args.colourspace and args.benchmark:raise BridgeError("ColourSpace mode requires a locally running pattern generator, not the benchmark")
     if args.colourspace_connect_first and not (args.colourspace and args.game and args.yes):raise BridgeError("Connect-first requires --colourspace --game and --yes")
     if args.colourspace_auto_restart and not args.colourspace_connect_first:raise BridgeError("ColourSpace auto-restart requires --colourspace-connect-first")
@@ -1983,17 +1996,18 @@ def main():
     if not 0<=args.wait_game<=300:raise BridgeError("Wait must be 0-300 seconds")
     if args.wait_game and not args.game:raise BridgeError("--wait-game requires --game")
     folder=Path(sys.executable if getattr(sys,"frozen",False) else __file__).absolute().parent
-    shader=check_local(folder/SHADER)
-    if not shader.is_file():
+    shader=None if args.control_only else check_local(folder/SHADER)
+    if shader is not None and not shader.is_file():
         raise BridgeError("Place the bridge beside EOTF_Boost_X36.fx")
     benchmark=None
     if args.benchmark:
         benchmark=check_local(args.benchmark.expanduser().absolute())
         if benchmark.name.casefold() not in ("benchmarkhost12.exe","benchmarkhost.exe") or not benchmark.is_file():
             raise BridgeError("Select the installed BenchmarkHost12.exe or BenchmarkHost.exe locally")
-    print("X36 Bridge: only this shader and its supported ReShade settings can be changed.")
+    print("ReShade Bridge: mailbox can discover, toggle and configure loaded techniques and editable uniforms in the selected runtime.")
+    if not args.control_only:print("X36 profiling mode also permits controlled replacement of the canonical X36 shader.")
     if benchmark:print("Benchmark mode: mailbox can launch, configure and close only the locally selected benchmark.")
-    print("Private mailbox receives profile timing data and compiler diagnostics. No screen captures, other files or shell access.")
+    print("Private mailbox receives requested ReShade control metadata, profile timing data and compiler diagnostics. No screen captures, arbitrary files or shell access.")
     repo=args.repo
     if not repo:
         if args.yes:raise BridgeError("--yes requires --repo")
@@ -2030,7 +2044,7 @@ def main():
     minutes=args.minutes if args.minutes is not None else (20 if args.yes else int(input("Session minutes (0 = unlimited, 1-60, default 20): ").strip() or "20"))
     if not 0<=minutes<=60 or not (pid==0 if benchmark is not None else 1<=pid<=0xffffffff):
         raise BridgeError("Invalid session settings")
-    log=check_local(args.log.expanduser().absolute()) if args.log else (check_local(benchmark.parent/"ReShade.log") if benchmark else discover_log(shader))
+    log=check_local(args.log.expanduser().absolute()) if args.log else (check_local(benchmark.parent/"ReShade.log") if benchmark else (discover_log(shader) if shader is not None else None))
     if not args.yes and args.log is None:
         chosen=input("ReShade log path (Enter = "+(str(log) if log else "no log") + "): ").strip().strip('"')
         if chosen:log=check_local(Path(chosen).expanduser().absolute())
