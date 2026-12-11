@@ -79,6 +79,7 @@ struct LocalControl {
     Clock::time_point poll{},deadline{},warmup{};
     UniformChanges original,jobOriginal;
     std::map<TechniqueKey,bool> originalTechniques;
+    bool originalEffectsCaptured=false,originalEffectsState=true;
     bool pair=false,pairInvalid=false,pairPreparing=false;
     char variant='A';
     PairUniforms pairSettings;
@@ -89,7 +90,7 @@ struct LocalControl {
     PairUniforms measurementSettings;
 };
 struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
-    bool recording=false, draining=false, overlay=false;
+    bool recording=false, draining=false, overlay=false, fpsOnly=false;
     bool baselineRendered=false;
     int seconds=20, drainFrames=0;
     uint32_t marker=0;
@@ -182,7 +183,7 @@ static void save(effect_runtime* rt,State& s,const char* why) {
         frames<<'\n';
     }
     meta<<"Profiler schema: 1\nEffect: "<<s.effectName<<"\nTechnique: "<<
-        (s.effectName=="EOTF_Boost_X36_BridgeCandidate.fx"?"EOTF_Boost_1D_APL_LUT_BridgeCandidate":"EOTF_Boost_1D_APL_LUT")<<"\n"
+        (s.effectName=="FPS_ONLY"?"FPS_ONLY":(s.effectName=="EOTF_Boost_X36_BridgeCandidate.fx"?"EOTF_Boost_1D_APL_LUT_BridgeCandidate":"EOTF_Boost_1D_APL_LUT"))<<"\n"
         <<"API: "<<(rt->get_device()->get_api()==device_api::d3d12?"DX12":rt->get_device()->get_api()==device_api::d3d11?"DX11":"other")
         <<"\nStop reason: "<<why<<"\nSubmitted: "<<s.rows.size()<<"\nValid: "<<valid
         <<"\nUnavailable: "<<s.rows.size()-valid<<"\nPresent callbacks without target submission: "<<s.missingTechniqueFrames
@@ -196,14 +197,14 @@ static void save(effect_runtime* rt,State& s,const char* why) {
     const bool success=bool(frames)&&bool(passes)&&bool(meta);
     s.status=success?"Saved "+std::to_string(valid)+"/"+std::to_string(s.rows.size())+" valid frames.":"Failed to write profiler logs.";
     reshade::log::message(success?reshade::log::level::info:reshade::log::level::error,s.status.c_str());
-    s.rows.clear();s.passNames.clear();s.target={};s.handles={};
+    s.rows.clear();s.passNames.clear();s.target={};s.handles={};s.fpsOnly=false;
 }
 static void stop(State& s) {
     if(s.recording){s.recording=false;s.draining=true;s.drainFrames=0;s.status="Finishing pending GPU queries...";}
 }
 static void start(State& s) {
     s.rows.clear();s.rows.reserve(8192);s.passNames.clear();s.pending.clear();s.target={};s.handles={};
-    s.effectName.clear();s.output.clear();s.marker=0;s.missingTechniqueFrames=0;s.submittedSincePresent=false;
+    s.effectName.clear();s.output.clear();s.marker=0;s.missingTechniqueFrames=0;s.submittedSincePresent=false;s.fpsOnly=false;
     s.phaseEpoch=0;s.phaseFirst=s.phaseEnd=s.phaseSubmission=0;s.phaseSeen=false;
     s.recording=true;s.draining=false;s.drainFrames=0;s.start=Clock::now();s.status="Recording X36 GPU timestamps...";
 }
@@ -222,7 +223,7 @@ static const char* activeTechnique(const LocalControl& c) {return c.variant=='B'
 static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uint64_t frame,uint64_t heap,
                      uint32_t slot,uint64_t hz,uint32_t count,const uint64_t* ticks,const char*const* names) {
     auto* s=rt->get_private_data<State>();
-    if(!s||(!s->recording&&!s->draining))return false;
+    if(!s||s->fpsOnly||(!s->recording&&!s->draining))return false;
     try {
         if(phase==0) {
             if(s->phaseEpoch&&s->recording){
@@ -478,11 +479,21 @@ static bool unhexName(const std::string& encoded,std::string& name) {
     return true;
 }
 static bool universalControl(effect_runtime* rt,LocalControl& c,const std::string& op,std::istream& in) {
-    if(op!="techniques"&&op!="uniforms"&&op!="technique_set"&&op!="uniform_get"&&op!="uniform_set")return false;
+    if(op!="techniques"&&op!="uniforms"&&op!="technique_set"&&op!="uniform_get"&&op!="uniform_set"&&op!="effects_set")return false;
     if(c.pair||c.pairPreparing||c.measurementActive||c.measurementPrepared||c.measurementIdleMode||!c.jobOriginal.empty()){
         respond(c,false,"ReShade control unavailable during comparison or measurement");return true;
     }
     std::string effect,name,encoded,extra;
+    if(op=="effects_set"){
+        int enabled=-1;
+        if(!(in>>enabled)||(in>>extra)||(enabled!=0&&enabled!=1)){respond(c,false,"Invalid ReShade control request");return true;}
+        const bool previous=rt->get_effects_state();
+        if(!c.originalEffectsCaptured){c.originalEffectsCaptured=true;c.originalEffectsState=previous;}
+        rt->set_effects_state(enabled!=0);
+        const bool ok=rt->get_effects_state()==(enabled!=0);
+        if(!ok)rt->set_effects_state(previous);
+        respond(c,ok,ok?"ReShade control applied":"ReShade control readback mismatch");return true;
+    }
     if(op!="techniques"&&(!(in>>encoded)||!unhexName(encoded,effect))){
         respond(c,false,"Invalid ReShade control request");return true;
     }
@@ -583,6 +594,11 @@ static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
     if(!restoreJobSettings(rt,c))ok=false;
     if(!restoreUniforms(rt,c.original))ok=false;
     if(!restoreTechniques(rt,c))ok=false;
+    if(c.originalEffectsCaptured){
+        rt->set_effects_state(c.originalEffectsState);
+        if(rt->get_effects_state()==c.originalEffectsState)c.originalEffectsCaptured=false;
+        else ok=false;
+    }
     return ok;
 }
 static bool readPairUniforms(effect_runtime* rt,const char* effect,PairUniforms& out) {
@@ -770,6 +786,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         c.original.clear();
         c.jobOriginal.clear();
         c.originalTechniques.clear();
+        c.originalEffectsCaptured=false;c.originalEffectsState=true;
         c.measurementIdleMode=false;c.measurementPrepared=false;c.measurementActive=false;
         if(!reply(c.dir/L"ready.txt","ready\n")){releaseControl(rt,s);return;}
     }
@@ -961,6 +978,13 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             }
             return;
         }
+        if(c.action=="warmup_fps") {
+            if(now>=c.warmup&&!s.overlay) {
+                s.seconds=c.profileSeconds;start(s);s.fpsOnly=true;s.effectName="FPS_ONLY";
+                s.status="Recording present-interval FPS...";c.action="profile";
+            }
+            return;
+        }
         if(c.action=="warmup") {
             if(now>=c.warmup&&!s.overlay) {
                 if(!rt->get_effects_state()||!rt->find_technique(activeEffect(c),activeTechnique(c)).handle||
@@ -1131,7 +1155,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1";
+        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         respond(c,true,status);return;
     }
@@ -1192,6 +1216,14 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         }
         return;
     }
+    if(op=="profile_fps") {
+        int seconds=0,warm=0;std::string extra;
+        if(!(in>>seconds>>warm)||in>>extra||seconds<1||seconds>30||warm<0||warm>10000){
+            respond(c,false,"Invalid capture duration or warmup");return;
+        }
+        c.profileSeconds=seconds;c.warmup=now+std::chrono::milliseconds(warm);
+        c.action="warmup_fps";c.deadline=now+std::chrono::seconds(seconds+30);return;
+    }
     if(op=="profile") {
         int seconds=0,warm=0;std::string extra;
         if(!(in>>seconds>>warm)||in>>extra||seconds<1||seconds>30||warm<0||warm>10000){
@@ -1250,6 +1282,27 @@ static void present(effect_runtime* rt) {
         auto now=Clock::now();
         if(s->lastPresent.time_since_epoch().count())s->presentInterval=ms(now-s->lastPresent);
         s->lastPresent=now;
+        if(s->recording&&s->fpsOnly){
+            if(s->rows.size()>=MaxFrames)stop(*s);
+            else if(s->presentInterval>0.0){
+                Row row;
+                row.frame=s->rows.size()+1;
+                row.readFrame=row.frame;
+                row.freq=10000000ull;
+                row.count=0;
+                row.ticks={1ull,1ull};
+                row.marker=s->marker;
+                row.elapsed=ms(now-s->start);
+                row.presentInterval=s->presentInterval;
+                row.overlayOpen=s->overlay;
+                row.unixUs=std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+                rt->get_screenshot_width_and_height(&row.w,&row.h);
+                for(size_t i=0;i<SettingCount;++i)row.values[i]=std::numeric_limits<double>::quiet_NaN();
+                row.status="ok";
+                s->rows.push_back(std::move(row));
+                s->submittedSincePresent=true;
+            }
+        }
         if(s->recording&&s->phaseEpoch){
             uint32_t epoch=0;uint64_t index=0;
             if(hostPhase(epoch,index)&&epoch==s->phaseEpoch){

@@ -103,6 +103,8 @@ requests (replace identifiers with discovered names):
 {"session":"SESSION","id":6,"op":"uniform_set","effect":"SomeEffect.fx","uniform":"Tint","values":[0.8,0.9,1.0]}
 {"session":"SESSION","id":7,"op":"uniform_set","effect":"SomeEffect.fx","uniform":"Mode","values":[2]}
 {"session":"SESSION","id":8,"op":"uniform_set","effect":"SomeEffect.fx","uniform":"Weights","index":1,"values":[1,2,3,4]}
+{"session":"SESSION","id":9,"op":"effects_set","enabled":false}
+{"session":"SESSION","id":10,"op":"fps","seconds":10,"warmup_ms":2000,"effects_enabled":false}
 ```
 
 Technique discovery returns effect filename, technique name, and current
@@ -112,7 +114,13 @@ type, rows, columns, and array length. Catalogs are paginated; follow
 `uniform_set` accepts all components of the scalar, vector or matrix
 in row-major order. For arrays, use the zero-based `index` of the element.
 A non-array uniform uses index zero. Effect-wide uniforms can be shared by
-multiple techniques in the same effect.
+multiple techniques in the same effect. `effects_set` toggles ReShade's global
+effects enable switch and restores the original state on `restore` or shutdown.
+`fps` records present-interval frame times and computed FPS statistics
+(`from_mean_interval`, `from_median_interval`, `p01_low`, `p05_low`) even when
+all effects or X36 are disabled; both `fps` and `test` also accept optional
+inline `effects_enabled`, `techniques`, and `uniforms` overrides that are
+automatically restored after capture.
 
 Supported types include bool, int, uint, float and ReShade min16 variants.
 Values are validated for native type/shape and finite representability,
@@ -380,12 +388,18 @@ Start/restart config fields (omitted fields retain the previous configuration):
 - mode: pq, scrgb, sdr; width: 640–7680 or 0; height: 480–4320 or 0 (0 automatic monitor-relative size); fps: 0–1000 (0 uncapped);
   peak_nits: 100–10000; camera: pan, static; lighting: sunset, daylight, night.
 - dlss: off, dlaa, quality, balanced, performance, ultraperformance; framegen: 1–6
-  (1 off; hardware and runtime support determine which modes actually work).
+  (1 off; hardware and runtime support determine which modes actually work);
+  rt: off, medium, high, pathtraced (DXR 1.1 ray tracing / path tracing tier).
 - Boolean: taa, ao, bloom, balloons, artifact_stress, patterns, hdr_stats,
   gpu_profile, paused, flush_l2, fullscreen, fixed_scene_step, legacy_cloud_shader,
   legacy_cloud_motion. The last three are restart-only diagnostic options;
   normally leave them off. fixed_scene_step advances by the requested FPS
   timestep; the default interactive clock follows elapsed time.
+- Flexible benchmark parameters: any additional safe key/value pairs in `config`
+  (mapped to `--<key-with-dashes> [value]`, with `null` clearing a stored option)
+  and optional `"extra_args": [...]` token arrays are accepted at launch/restart.
+  File-path keys/flags (`path`, `exe`, `image`, `done_file`, `log`, etc.) and
+  shell/path characters remain blocked.
 
 Defaults: PQ, 3440x1440, 120 FPS, 1300 nits, static daylight, DLSS off, FG off,
 borderless fullscreen (native monitor resolution),

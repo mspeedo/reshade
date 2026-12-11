@@ -155,7 +155,7 @@ def bounded_read(path, limit):
         raise BridgeError("File exceeds bridge limit")
     return data
 
-CONTROL_OPS = {"techniques", "uniforms", "technique_set", "uniform_get", "uniform_set"}
+CONTROL_OPS = {"techniques", "uniforms", "technique_set", "uniform_get", "uniform_set", "effects_set"}
 
 def valid_control_name(value):
     return isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 512 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
@@ -171,6 +171,7 @@ def validate_controls(obj):
         "technique_set": {"effect", "technique", "enabled"},
         "uniform_get": {"effect", "uniform", "index"},
         "uniform_set": {"effect", "uniform", "index", "values"},
+        "effects_set": {"enabled"},
     }[op]
     if set(obj) - (fields | {"session", "id", "op"}):
         raise BridgeError("Unknown ReShade control fields")
@@ -182,13 +183,41 @@ def validate_controls(obj):
             value = obj.get(field, 0)
             if type(value) is not int or not 0 <= value <= 0xffffffff:
                 raise BridgeError("Invalid ReShade index")
-    if op == "technique_set" and type(obj.get("enabled")) is not bool:
+    if op in ("technique_set", "effects_set") and type(obj.get("enabled")) is not bool:
         raise BridgeError("Invalid technique state")
     if op == "uniform_set":
         values = obj.get("values")
         if not isinstance(values, list) or not 1 <= len(values) <= 16 or not all(valid_number(v) for v in values):
             raise BridgeError("Invalid uniform values")
     return obj
+
+def validate_inline_controls(obj):
+    if "effects_enabled" in obj and type(obj["effects_enabled"]) is not bool:
+        raise BridgeError("Invalid effects_enabled flag")
+    if "techniques" in obj:
+        items = obj["techniques"]
+        if not isinstance(items, list) or len(items) > 64:
+            raise BridgeError("Invalid techniques list")
+        for item in items:
+            if not isinstance(item, dict) or set(item) != {"effect", "technique", "enabled"}:
+                raise BridgeError("Invalid technique override entry")
+            if not valid_control_name(item["effect"]) or not valid_control_name(item["technique"]) or type(item["enabled"]) is not bool:
+                raise BridgeError("Invalid technique override value")
+    if "uniforms" in obj:
+        items = obj["uniforms"]
+        if not isinstance(items, list) or len(items) > 128:
+            raise BridgeError("Invalid uniforms list")
+        for item in items:
+            if not isinstance(item, dict) or set(item) - {"effect", "uniform", "index", "values"}:
+                raise BridgeError("Invalid uniform override entry")
+            if not valid_control_name(item.get("effect")) or not valid_control_name(item.get("uniform")):
+                raise BridgeError("Invalid ReShade identifier")
+            idx = item.get("index", 0)
+            if type(idx) is not int or not 0 <= idx <= 0xffffffff:
+                raise BridgeError("Invalid ReShade index")
+            values = item.get("values")
+            if not isinstance(values, list) or not 1 <= len(values) <= 16 or not all(valid_number(v) for v in values):
+                raise BridgeError("Invalid uniform values")
 
 def encode_control_name(name):
     return name.encode("utf-8").hex()
@@ -198,6 +227,8 @@ def decode_control_name(name):
 
 def control_command(job):
     op = job["op"]
+    if op == "effects_set":
+        return f"effects_set {int(job['enabled'])}"
     if op == "techniques":
         return f"techniques {job.get('offset', 0)}"
     effect = encode_control_name(job["effect"])
@@ -264,9 +295,9 @@ def validate_job(obj, session, last):
             validate_benchmark_config(obj.get("config",{}),live=op=="benchmark_set")
         if set(obj)-allowed:raise BridgeError("Unknown benchmark job fields")
         return obj
-    if op not in ("status", "test", "restore", "finish", "diagnostics", "reload", "compare", "colourspace_restart"):
+    if op not in ("status", "test", "fps", "restore", "finish", "diagnostics", "reload", "compare", "colourspace_restart"):
         raise BridgeError("Unsupported operation")
-    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config", "close_after"}:
+    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config", "close_after", "effects_enabled", "techniques", "uniforms"}:
         raise BridgeError("Unknown job fields")
     if op == "reload":
         if set(obj)-{"session","id","op","shader_commit"}:
@@ -276,6 +307,8 @@ def validate_job(obj, session, last):
             raise BridgeError("Invalid shader commit")
         return obj
     if op == "compare":
+        if set(obj) & {"effects_enabled", "techniques", "uniforms"}:
+            raise BridgeError("Inline ReShade controls do not apply to compare")
         if "shader_commit" not in obj or not isinstance(obj["shader_commit"],str) or not re.fullmatch(r"[a-f0-9]{40}",obj["shader_commit"]):
             raise BridgeError("Compare requires a full candidate shader commit")
         rounds=obj.get("rounds",5)
@@ -283,10 +316,12 @@ def validate_job(obj, session, last):
             raise BridgeError("Compare rounds must be 3, 5, 7 or 9 (A-B-...-A)")
     elif "rounds" in obj:
         raise BridgeError("rounds only applies to compare")
-    if op not in ("test","compare"):
+    if op not in ("test","compare","fps"):
         if set(obj) != {"session", "id", "op"}:
             raise BridgeError("Unexpected job fields")
         return obj
+    if op in ("test", "fps"):
+        validate_inline_controls(obj)
     if type(obj.get("close_after", False)) is not bool:
         raise BridgeError("Invalid close_after flag")
     if "config" in obj:validate_benchmark_config(obj["config"])
@@ -315,7 +350,8 @@ BENCH_OPS = {"benchmark_status","benchmark_start","benchmark_close","benchmark_r
              "benchmark_reset","benchmark_set"}
 BENCH_ENUMS = {"mode": ("pq","scrgb","sdr"), "camera": ("pan","static"),
                "lighting": ("sunset","daylight","night"),
-               "dlss": ("off","dlaa","quality","balanced","performance","ultraperformance")}
+               "dlss": ("off","dlaa","quality","balanced","performance","ultraperformance"),
+               "rt": ("off","medium","high","pathtraced")}
 BENCH_INTS = {"width":(640,7680), "height":(480,4320), "fps":(0,1000),
               "peak_nits":(100,10000), "framegen":(1,6)}
 BENCH_FLAGS = {"taa":"--no-taa", "ao":"--no-ao", "bloom":"--no-bloom",
@@ -334,10 +370,16 @@ BENCH_DEFAULTS = {"mode":"pq","width":3440,"height":1440,"fps":120,"peak_nits":1
 BENCH_LIVE = {"paused":2,"taa":3,"ao":4,"bloom":5,"balloons":6,"artifact_stress":7,
               "patterns":8,"gpu_profile":9,"hdr_stats":10,"camera":11,"lighting":12,
               "fullscreen":13}
+BENCH_BLOCKED_KEYS = frozenset({"path","exe","file","dir","image","done_file","log","output","input"})
+BENCH_BLOCKED_FLAGS = frozenset({"--image","--done-file","--output","--input","--log","--path","--file","--exe","--dir"})
+BENCH_SAFE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
+BENCH_SAFE_VALUE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 
 def validate_benchmark_config(config, live=False):
     if not isinstance(config,dict):
         raise BridgeError("Benchmark config must be an object")
+    if len(config) > 64:
+        raise BridgeError("Too many benchmark options")
     for k,v in config.items():
         if live and k not in BENCH_LIVE:
             raise BridgeError("Setting requires benchmark restart")
@@ -350,7 +392,27 @@ def validate_benchmark_config(config, live=False):
                 raise BridgeError("Benchmark numeric option outside allowed range")
         elif k in BENCH_FLAGS or k=="fullscreen":
             if type(v) is not bool:raise BridgeError("Benchmark flag must be boolean")
-        else:raise BridgeError("Unknown benchmark option")
+        elif k == "extra_args":
+            if v is None:continue
+            if not isinstance(v, list) or len(v) > 32:
+                raise BridgeError("Invalid extra_args list")
+            for tok in v:
+                if type(tok) is not str or not BENCH_SAFE_VALUE.fullmatch(tok) or ".." in tok or tok.casefold() in BENCH_BLOCKED_FLAGS:
+                    raise BridgeError("Unsafe benchmark argument")
+        else:
+            if type(k) is not str or not BENCH_SAFE_KEY.fullmatch(k) or k.casefold().replace("-", "_") in BENCH_BLOCKED_KEYS:
+                raise BridgeError("Unknown benchmark option")
+            if v is None or type(v) is bool:
+                continue
+            if type(v) is int:
+                if abs(v) > 2**31:raise BridgeError("Benchmark numeric option outside allowed range")
+            elif type(v) is float:
+                if not math.isfinite(v):raise BridgeError("Invalid benchmark option")
+            elif type(v) is str:
+                if not BENCH_SAFE_VALUE.fullmatch(v) or ".." in v or v.startswith("-"):
+                    raise BridgeError("Unsafe benchmark option value")
+            else:
+                raise BridgeError("Invalid benchmark option")
 
 def benchmark_argv(config):
     validate_benchmark_config(config)
@@ -371,6 +433,18 @@ def benchmark_argv(config):
             result.append(flag)
     if not config.get("artifact_stress",False):result.append("--no-artifact-stress")
     if config.get("fullscreen",False):result.append("--fullscreen")
+    known = set(BENCH_ENUMS) | set(BENCH_INTS) | set(BENCH_FLAGS) | {"fullscreen", "extra_args"}
+    for k, v in config.items():
+        if k in known or v is None:continue
+        flag = "--" + k.replace("_", "-")
+        if type(v) is bool:
+            if v:result.append(flag)
+        elif type(v) is float:
+            result.extend([flag, format(v, ".17g")])
+        else:
+            result.extend([flag, str(v)])
+    if config.get("extra_args"):
+        result.extend(config["extra_args"])
     return result
 
 def benchmark_window(pid):
@@ -655,8 +729,15 @@ def profile_report(folder, root):
     for r in frames:
         p=by_frame[r["frame"]]
         writer.writerow([r.get(k,"") for k in cols]+[p.get(n,{}).get(k,"") for n in names for k in ("pass_ms","gap_before_ms")])
+    intervals=[float(r["previous_present_interval_ms"]) for r in valid if r.get("previous_present_interval_ms") and float(r["previous_present_interval_ms"])>0]
+    fps_stats=summarize([1000.0/dt for dt in intervals])
+    if intervals:
+        fps_stats["from_mean_interval"]=1000.0/statistics.mean(intervals)
+        fps_stats["from_median_interval"]=1000.0/statistics.median(intervals)
+        fps_stats["p01_low"]=1000.0/percentile(intervals,.99)
+        fps_stats["p05_low"]=1000.0/percentile(intervals,.95)
     report={"submitted":len(frames),"valid_without_overlay":len(valid),"statuses":dict(Counter(r["status"] for r in frames)),
-            "metrics_ms":metrics,"first_settings":{k:valid[0].get(k,"") for k in REPORT_SETTINGS} if valid else {},
+            "metrics_ms":metrics,"fps":fps_stats,"first_settings":{k:valid[0].get(k,"") for k in REPORT_SETTINGS} if valid else {},
             "last_settings":{k:valid[-1].get(k,"") for k in REPORT_SETTINGS} if valid else {}}
     return report,out.getvalue().encode(),files
 
@@ -800,7 +881,7 @@ class Session:
             validate_benchmark_config(config)
             if op=="benchmark_start" and self.benchmark_running():
                 raise BridgeError("Benchmark already running; use benchmark_restart")
-            desired=self.benchmark_config|config
+            desired={k:v for k,v in (self.benchmark_config|config).items() if v is not None}
             argv=benchmark_argv(desired)
             if staged:self.benchmark_stop()
             else:self.close_benchmark_and_restore()
@@ -1000,7 +1081,8 @@ class Session:
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
                          "bridge_protocol":7,"comparison_mode":"precompiled_pair_v1",
-                          "universal_controls":True,"control_only":self.control_only,
+                         "universal_controls":True,"effects_control":True,"fps_profiling":True,
+                         "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
                           "colourspace_limits":self.colourspace,
                           "colourspace_restart_enabled":bool(self.colourspace and self.colourspace.get("auto_restart")),
@@ -1464,23 +1546,66 @@ class Session:
             save(output["rows"],output.get("measurement_state","failed"))
         return output
 
+    def wait_addon_ready(self):
+        deadline=time.monotonic()+45
+        while time.monotonic()<deadline:
+            self.check_stop()
+            if not self.benchmark_running():raise BridgeError("Benchmark exited before add-on was ready")
+            try:
+                self.local("status",timeout=10)
+            except BridgeError:
+                self.stop_event.wait(.25)
+                continue
+            hwnd=benchmark_window(self.child.pid)
+            if hwnd:
+                try:
+                    if benchmark_read_state(hwnd).get("rendered_frame",True):return
+                except BridgeError:
+                    return
+            else:
+                return
+            self.stop_event.wait(.2)
+        raise BridgeError("Benchmark add-on did not become ready")
+
+    def apply_inline_controls(self,job):
+        has_effects="effects_enabled" in job
+        techs=job.get("techniques") or []
+        unifs=job.get("uniforms") or []
+        if not has_effects and not techs and not unifs:
+            return False
+        caps=self.local("status",timeout=10).split()
+        if "universal_controls_v1" not in caps:
+            raise BridgeError("Install matching universal ReShade profiler add-on")
+        if has_effects and "effects_set_v1" not in caps:
+            raise BridgeError("Install matching ReShade profiler add-on with effects_set support")
+        for item in techs:
+            parse_control_result("technique_set",self.local(control_command({"op":"technique_set",**item}),timeout=10))
+        for item in unifs:
+            parse_control_result("uniform_set",self.local(control_command({"op":"uniform_set",**item}),timeout=10))
+        if has_effects:
+            parse_control_result("effects_set",self.local(control_command({"op":"effects_set","enabled":job["effects_enabled"]}),timeout=10))
+        return True
+
     def execute(self,job):
         self.check_stop()
-        if getattr(self,"control_only",False) and job["op"] not in CONTROL_OPS | {"status","diagnostics","restore","finish"}:
-            raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
+        if getattr(self,"control_only",False):
+            if job["op"] not in CONTROL_OPS | {"status","diagnostics","restore","finish","fps"}:
+                raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
+            if job["op"]=="fps" and (job.get("shader_commit") or job.get("settings")):
+                raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
         if job["op"]=="measure":return self.execute_measurement(job)
         if job["op"]=="colourspace_restart":return self.restart_colourspace()
         if self.colourspace is not None and job["op"] not in ("status","diagnostics","restore","finish"):
             raise BridgeError("Use measurement jobs in ColourSpace mode; use a separate profiling session for timing operations")
-        if "config" in job and job["op"] in ("test","compare") and self.benchmark is None:
+        if "config" in job and job["op"] in ("test","compare","fps") and self.benchmark is None:
             raise BridgeError("Benchmark config requires locally authorized benchmark mode")
         if job.get("close_after",False) and self.benchmark is None:
             raise BridgeError("close_after requires locally authorized benchmark mode")
-        if self.benchmark is not None and job["op"] in ("test","compare"):
+        if self.benchmark is not None and job["op"] in ("test","compare","fps"):
             running=self.benchmark_running()
             config=job.get("config",{})
             validate_benchmark_config(config)
-            benchmark_argv(self.benchmark_config|config)
+            benchmark_argv({k:v for k,v in (self.benchmark_config|config).items() if v is not None})
             if running and any(self.benchmark_config.get(k)!=v for k,v in config.items()):
                 raise BridgeError("Benchmark launch config changed; use benchmark_restart explicitly")
             try:
@@ -1498,7 +1623,10 @@ class Session:
                     state=self.benchmark_execute({"op":"benchmark_start","config":config},staged=True)
                     if not state["benchmark"]["addon_connected"]:
                         raise BridgeError("Benchmark profiler did not connect")
-                self.wait_baseline_ready()
+                if job["op"]=="fps":
+                    self.wait_addon_ready()
+                else:
+                    self.wait_baseline_ready()
                 self.recovery_reload=False
                 if job["op"]=="compare":
                     return self.compare(job,prepared)
@@ -1518,6 +1646,8 @@ class Session:
             caps=self.local("status",timeout=10).split()
             if "universal_controls_v1" not in caps:
                 raise BridgeError("Install matching universal ReShade profiler add-on")
+            if op=="effects_set" and "effects_set_v1" not in caps:
+                raise BridgeError("Install matching ReShade profiler add-on with effects_set support")
             return {"status":"ok",**parse_control_result(op,self.local(control_command(job),timeout=10))}
         if op=="compare":return self.compare(job)
         if self.recovery_reload and op=="test":
@@ -1528,8 +1658,11 @@ class Session:
         if op=="status":
             try:
                 status=self.local("status",timeout=10)
+                tokens=status.split()
                 return {"status":"ok","addon_connected":True,"technique_status":status,
-                        "compare_supported":"precompiled_pair_v1" in status.split(),**self.diagnostics()}
+                        "compare_supported":"precompiled_pair_v1" in tokens,
+                        "effects_set_supported":"effects_set_v1" in tokens,
+                        "fps_profile_supported":"fps_profile_v1" in tokens,**self.diagnostics()}
             except BridgeError:
                 return {"status":"ok","addon_connected":False,**self.diagnostics()}
         if op=="reload":
@@ -1551,6 +1684,7 @@ class Session:
             return {"status":"ok","restored":True}
         if op=="finish":
             return {"status":"ok","finish":True}
+        fps_mode=(op=="fps")
         commit=job.get("shader_commit")
         if commit and benchmark_test is None:
             data=fetch_shader(commit)
@@ -1564,51 +1698,81 @@ class Session:
                     raise BridgeError("Candidate failed reload; original restored")
         settings=job.get("settings",{})
         self.check_stop()
-        if benchmark_test is not None:
-            caps=self.local("status",timeout=10).split()
-            if "job_settings_v1" not in caps:
-                raise BridgeError("Install matching persistent bridge profiler add-on")
-        if settings:
-            command=("set_job " if benchmark_test is not None else "set ")+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items())
-            self.local(command,timeout=10)
+        caps=self.local("status",timeout=10).split()
+        if fps_mode and "fps_profile_v1" not in caps:
+            raise BridgeError("Install matching FPS-profiling ReShade profiler add-on")
+        if benchmark_test is not None and settings and "job_settings_v1" not in caps:
+            raise BridgeError("Install matching persistent bridge profiler add-on")
+        if benchmark_test is not None and not fps_mode and "job_settings_v1" not in caps:
+            raise BridgeError("Install matching persistent bridge profiler add-on")
         seconds=job.get("seconds",10);warm=job.get("warmup_ms",2000)
-        if benchmark_test is not None:
-            hwnd=benchmark_window(self.child.pid)
-            if not hwnd:raise BridgeError("Benchmark main window not ready")
-            def workload():
-                current=benchmark_read_state(hwnd)
-                if current.get("reset_pending") or not current.get("rendered_frame",True):
-                    raise BridgeError("Benchmark scene not ready")
-                if any(current.get(k) for k in ("hdr_stats","gpu_profile","inspection_zoom")):
-                    raise BridgeError("Disable H/G diagnostics and reset zoom before tests")
-                return {k:v for k,v in current.items() if k not in ("reset_pending","rendered_frame","fg_active")}
-            scene_workload=workload()
-            self.reset_benchmark_scene(hwnd)
-            print(f"Scene reset confirmed: test; warmup {warm} ms",flush=True)
-        folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
-        report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
-        if report["valid_without_overlay"]==0:
-            raise BridgeError("No valid gameplay timing samples")
+        inline_applied=False
+        job_settings_applied=False
+        scene_workload=None
+        succeeded=False
+        try:
+            inline_applied=self.apply_inline_controls(job)
+            if settings:
+                command=("set_job " if benchmark_test is not None else "set ")+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items())
+                self.local(command,timeout=10)
+                job_settings_applied=True
+            if benchmark_test is not None:
+                hwnd=benchmark_window(self.child.pid)
+                if not hwnd:raise BridgeError("Benchmark main window not ready")
+                def workload():
+                    current=benchmark_read_state(hwnd)
+                    if current.get("reset_pending") or not current.get("rendered_frame",True):
+                        raise BridgeError("Benchmark scene not ready")
+                    if any(current.get(k) for k in ("hdr_stats","gpu_profile","inspection_zoom")):
+                        raise BridgeError("Disable H/G diagnostics and reset zoom before tests")
+                    return {k:v for k,v in current.items() if k not in ("reset_pending","rendered_frame","fg_active")}
+                scene_workload=workload()
+                self.reset_benchmark_scene(hwnd)
+                print(f"Scene reset confirmed: {op}; warmup {warm} ms",flush=True)
+            profile_cmd=f"profile_fps {seconds} {warm}" if fps_mode else f"profile {seconds} {warm}"
+            folder=Path(self.local(profile_cmd,timeout=seconds+35))
+            tech_status=self.local("status",timeout=10)
+            report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
+            if report["valid_without_overlay"]==0:
+                raise BridgeError("No valid gameplay timing samples")
+            if benchmark_test is not None:
+                if workload()!=scene_workload:raise BridgeError("Benchmark workload changed during test")
+                expected_effect="Effect: FPS_ONLY" if fps_mode else ("Effect: "+SHADER)
+                if expected_effect not in raw["session.txt"].decode("utf-8-sig").splitlines():
+                    raise BridgeError("Captured the wrong effect")
+                if report["valid_without_overlay"]!=report["submitted"]:
+                    raise BridgeError("Test contains invalid samples")
+                if not fps_mode and report["first_settings"]!=report["last_settings"]:
+                    raise BridgeError("Test contains changed settings")
+                if self.shader is not None and sha(bounded_read(self.shader,MAX_SHADER))!=self.current_hash:
+                    raise BridgeError("Shader source changed during test")
+            succeeded=True
+        finally:
+            if self.benchmark is None or self.benchmark_running():
+                if job_settings_applied and benchmark_test is not None:
+                    try:self.local("restore_job",timeout=10,cleanup=not succeeded)
+                    except BridgeError:
+                        if succeeded:raise
+                if inline_applied:
+                    try:self.local("restore",timeout=10,cleanup=not succeeded)
+                    except BridgeError:
+                        if succeeded:raise
         base="results/"+self.session+"/"+str(job["id"])+"/"
         # Write summary first, so it remains accessible even if optional raw transfer fails.
         report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
-                       "requested_settings":settings,"seconds":seconds,"warmup_ms":warm})
+                       "requested_settings":settings,"technique_status":tech_status,
+                       "seconds":seconds,"warmup_ms":warm})
+        if "effects_enabled" in job:report["requested_effects_enabled"]=job["effects_enabled"]
+        if "techniques" in job:report["requested_techniques"]=job["techniques"]
+        if "uniforms" in job:report["requested_uniforms"]=job["uniforms"]
         if benchmark_test is not None:
-            if workload()!=scene_workload:raise BridgeError("Benchmark workload changed during test")
-            if ("Effect: "+SHADER) not in raw["session.txt"].decode("utf-8-sig").splitlines():
-                raise BridgeError("Captured the wrong effect")
-            if report["valid_without_overlay"]!=report["submitted"] or report["first_settings"]!=report["last_settings"]:
-                raise BridgeError("Test contains invalid samples or changed settings")
-            if sha(bounded_read(self.shader,MAX_SHADER))!=self.current_hash:
-                raise BridgeError("Shader source changed during test")
-            if settings:self.local("restore_job",timeout=10)
             cold,reloaded=benchmark_test
             benchmark_result=self.benchmark_measurement_end(job,not cold)
             report.update({**benchmark_result,"candidate_staged_before_launch":bool(cold and commit),
                            "shader_reload_performed":reloaded,"scene_reset":True,
                            "scene_workload":scene_workload,
                            "restored_baseline":self.standalone_base is None,
-                           "measurement_mode":"standalone"})
+                           "measurement_mode":"fps" if fps_mode else "standalone"})
 
         self.box.put(base+"summary.json",json_bytes(report))
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
@@ -1915,6 +2079,45 @@ def self_test():
     try:validate_job(pair|{"config":{"path":"C:/"}},sid,1)
     except BridgeError:pass
     else:raise AssertionError("Unsafe measurement config accepted")
+    # Global effects toggle, inline controls, fps op, flexible benchmark parameters and FPS stats.
+    ef={"session":sid,"id":2,"op":"effects_set","enabled":False}
+    assert validate_job(ef,sid,1)==ef
+    assert control_command(ef)=="effects_set 0"
+    assert parse_control_result("effects_set","ReShade control applied")=={"applied":True}
+    try:validate_job(ef|{"enabled":0},sid,1)
+    except BridgeError:pass
+    else:raise AssertionError("Non-bool effects_set accepted")
+    fps_job={"session":sid,"id":3,"op":"fps","seconds":5,"warmup_ms":1000,
+             "effects_enabled":False,
+             "techniques":[{"effect":"Other.fx","technique":"TechA","enabled":True}],
+             "uniforms":[{"effect":"Other.fx","uniform":"Gain","values":[1.25]}],
+             "config":{"rt":"high","fps":0,"sun_scale":1.5,"custom_flag":True,"extra_args":["--future-opt","42"]}}
+    assert validate_job(fps_job,sid,2)==fps_job
+    argv_flex=benchmark_argv(fps_job["config"])
+    assert "--rt" in argv_flex and "high" in argv_flex and "--sun-scale" in argv_flex and "1.5" in argv_flex
+    assert "--custom-flag" in argv_flex and "--future-opt" in argv_flex and "42" in argv_flex
+    for bad_cfg in ({"rt":"ultra"},{"extra_args":["--image","C:/x.png"]},{"extra_args":["../evil"]},
+                    {"custom":"C:/bad"},{"custom":"--flag"},{"image":"foo.png"},{"done_file":"x"}):
+        try:validate_benchmark_config(bad_cfg)
+        except BridgeError:pass
+        else:raise AssertionError(f"Unsafe flexible benchmark config accepted: {bad_cfg}")
+    fake.benchmark_execute=launch
+    fake.wait_addon_ready=lambda:events.append("addon_ready")
+    events.clear()
+    running=False
+    assert Session.execute(fake,{"op":"fps"})["test"]==(True,False)
+    assert events==[("test_stage",False),"launch","addon_ready"]
+    with tempfile.TemporaryDirectory() as td:
+        prof=Path(td)/"cap";prof.mkdir()
+        (prof/"frames.csv").write_text(
+            "frame,read_frame,elapsed_ms,unix_us,previous_present_interval_ms,width,height,marker,overlay_open,status,timestamp_hz,technique_ms,sum_pass_ms,outside_pass_ms,host_epoch,host_frame\n"
+            "1,1,10,100,10.0,3440,1440,0,0,ok,10000000,0,0,0,,\n"
+            "2,2,30,200,20.0,3440,1440,0,0,ok,10000000,0,0,0,,\n",encoding="utf-8")
+        (prof/"passes.csv").write_text("frame,pass_index,pass_name,start_ticks,end_ticks,start_relative_ms,end_relative_ms,pass_ms,gap_before_ms\n",encoding="utf-8")
+        (prof/"session.txt").write_text("Effect: FPS_ONLY\n",encoding="utf-8")
+        rep,_,_=profile_report(prof,Path(td))
+        assert abs(rep["fps"]["from_mean_interval"]-(1000.0/15.0))<1e-6
+        assert abs(rep["fps"]["p01_low"]-50.0)<1.0
     print("Bridge self-test passed")
 
 def parse_processes(text, name):
