@@ -174,6 +174,7 @@ namespace reshade
 		int bridge_config(unsigned action, const char *section, const char *key, unsigned *value);
 		int bridge_config_values(bool write, const char *section, const char *key, const char *const *values, size_t count, char *output, size_t *output_size);
 		int bridge_capture(unsigned action, unsigned mode, uint32_t *metadata, void *data, size_t capacity);
+		int bridge_compile_preset(unsigned action, const char *target, const char *const *items, size_t count, char *output, size_t *output_size);
 		void load_config();
 		void save_config() const;
 
@@ -291,6 +292,11 @@ namespace reshade
 
 		std::vector<std::pair<std::string, std::string>> _global_preprocessor_definitions;
 		std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> _preset_preprocessor_definitions;
+#if RESHADE_ADDON
+		std::string _bridge_compile_effect;
+		std::vector<std::pair<std::string, std::string>> _bridge_compile_definitions;
+		bool _bridge_compile_clear_pending = false;
+#endif
 		std::vector<std::pair<size_t, size_t>> _reload_required_effects;
 
 		std::filesystem::path _effect_cache_path;
