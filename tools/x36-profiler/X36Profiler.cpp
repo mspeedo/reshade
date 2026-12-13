@@ -114,6 +114,8 @@ struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
 };
 X36ProfileRegister registerBridge=nullptr;
 bool pairTimestampAvailable=false;
+using BridgeConfigFn=int(*)(effect_runtime*,unsigned,const char*,const char*,unsigned*);
+BridgeConfigFn bridgeConfig=nullptr;
 // A host submission index is available only in the matching benchmark.
 // Never infer a host frame from wall-clock time or ReShade's counter.
 static bool hostPhase(uint32_t& epoch,uint64_t& frame) {
@@ -479,11 +481,31 @@ static bool unhexName(const std::string& encoded,std::string& name) {
     return true;
 }
 static bool universalControl(effect_runtime* rt,LocalControl& c,const std::string& op,std::istream& in) {
-    if(op!="techniques"&&op!="uniforms"&&op!="technique_set"&&op!="uniform_get"&&op!="uniform_set"&&op!="effects_set")return false;
+    const bool configOp=op=="config_get"||op=="config_set"||op=="config_reload";
+    if(!configOp&&op!="techniques"&&op!="uniforms"&&op!="technique_set"&&op!="uniform_get"&&op!="uniform_set"&&op!="effects_set")return false;
     if(c.pair||c.pairPreparing||c.measurementActive||c.measurementPrepared||c.measurementIdleMode||!c.jobOriginal.empty()){
         respond(c,false,"ReShade control unavailable during comparison or measurement");return true;
     }
     std::string effect,name,encoded,extra;
+    if(configOp){
+        if(!bridgeConfig){respond(c,false,"Matching runtime configuration ABI required");return true;}
+        if(op!="config_get"&&(!c.original.empty()||!c.originalTechniques.empty()||c.originalEffectsCaptured)){
+            respond(c,false,"Restore temporary ReShade overrides before configuration changes");return true;
+        }
+        unsigned value=0,action=op=="config_get"?0u:op=="config_set"?1u:2u;
+        if(action!=2&&(!(in>>encoded)||!unhexName(encoded,effect)||!(in>>encoded)||!unhexName(encoded,name))){
+            respond(c,false,"Invalid ReShade control request");return true;
+        }
+        if((action==1&&!(in>>value))||(in>>extra)){respond(c,false,"Invalid ReShade control request");return true;}
+        const int result=bridgeConfig(rt,action,effect.c_str(),name.c_str(),&value);
+        if(result==2){
+            c.action="config_wait";c.deadline=Clock::now()+std::chrono::seconds(120);return true;
+        }
+        if(result==1){
+            respond(c,true,action==0?"config_value "+std::to_string(value):"ReShade config applied");return true;
+        }
+        respond(c,false,result==3?"ReShade runtime is busy":result==6?"Save or discard unsaved preset changes first":"Unsupported ReShade configuration setting or value");return true;
+    }
     if(op=="effects_set"){
         int enabled=-1;
         if(!(in>>enabled)||(in>>extra)||(enabled!=0&&enabled!=1)){respond(c,false,"Invalid ReShade control request");return true;}
@@ -958,6 +980,13 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             }
             return;
         }
+        if(c.action=="config_wait"){
+            const int result=bridgeConfig(rt,3,nullptr,nullptr,nullptr);
+            if(result==1){respond(c,true,"ReShade config applied and effects reloaded");return;}
+            if(result==5){respond(c,false,"ReShade config saved but effect compilation failed");return;}
+            if(now>=c.deadline){respond(c,false,"ReShade config saved but reload timed out");return;}
+            return;
+        }
         if(now>=c.deadline) {
             if((c.action=="profile"||c.action=="profile_phase")&&s.recording)stop(s);
             respond(c,false,"Local operation timed out");return;
@@ -1157,6 +1186,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(s.baselineRendered)status+=" baseline_rendered";
         status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
+        if(bridgeConfig)status+=" runtime_config_v1";
         respond(c,true,status);return;
     }
     if(universalControl(rt,c,op,in))return;
@@ -1344,6 +1374,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID) {
     if(reason==DLL_PROCESS_ATTACH) {
         if(!reshade::register_addon(mod))return FALSE;
         auto module=reshade::internal::get_reshade_module_handle();
+        bridgeConfig=reinterpret_cast<BridgeConfigFn>(GetProcAddress(module,"ReShadeBridgeConfig"));
         registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"ReShadeProfilerSetCallback"));
         if(!registerBridge)
             registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"X36ProfilerSetCallback"));
