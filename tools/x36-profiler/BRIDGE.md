@@ -799,9 +799,13 @@ marker must match the benchmark PID. No agent-supplied paths are accepted.
 - Ordered independent base64 chunks, compression, checksums and transfer
   limits remain unchanged (128 MiB native / 32 MiB compressed per image).
   The capture format and transfer semantics are unchanged for agents.
-- `reshade_capabilities` reports capture readiness from the benchmark
-  add-on, not the native ReShade DLL. The old frame_capture_v1 runtime
-  token is retired. No capture readback code remains in the custom DLL.
+- `reshade_capabilities` and connected `status` responses report
+  `frame_capture_supported` (boolean) and `capture_provider` (`benchmark_addon_v1`).
+  Readiness is true only when the owned benchmark is running and the
+  benchmark add-on's readiness marker matches its current PID. It is false
+  for a connected non-benchmark runtime or missing/stale marker; the provider
+  identifies the implementation, not availability. The old `frame_capture_v1`
+  runtime token is retired. No capture readback code remains in the custom DLL.
 
 ## Universal technique profiling and runtime discovery (protocol 16)
 

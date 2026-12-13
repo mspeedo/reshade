@@ -660,7 +660,7 @@ def operation_manifest():
         "status":"Read connected runtime status.","diagnostics":"Get current diagnostic manifest.",
         "logs":"Alias for diagnostics.","restore":"Restore original shader and temporary controls.",
         "finish":"Close the locally authorized session.","protocol_discover":"Discover bridge operation schemas.",
-        "reshade_capabilities":"Discover connected runtime capabilities."
+        "reshade_capabilities":"Discover connected runtime capabilities and native benchmark capture readiness."
     }.items():add(op,desc,scope="session")
     add("techniques","List loaded techniques (paginated).",{"offset":index})
     add("uniforms","List editable uniforms for an effect (paginated).",{"effect":name,"offset":index},("effect",))
@@ -3110,7 +3110,10 @@ class Session:
             tokens=self.local("status",timeout=10).split()
             return {"status":"ok","capabilities":sorted(t for t in tokens if re.fullmatch(r"[a-z0-9_]+_v[0-9]+",t)),
                     "effects_enabled":"effects_enabled" in tokens,"generic_profile":"generic_profile_v1" in tokens,
-                    "uniform_metadata":"uniform_metadata_v1" in tokens,"catalog_operations":["techniques","uniforms","uniform_metadata","uniform_get"]}
+                    "uniform_metadata":"uniform_metadata_v1" in tokens,
+                    "frame_capture_supported":self.benchmark_capture_available(),
+                    "capture_provider":"benchmark_addon_v1",
+                    "catalog_operations":["techniques","uniforms","uniform_metadata","uniform_get"]}
         if op in CONTROL_OPS:
             caps=self.local("status",timeout=10).split()
             if "universal_controls_v1" not in caps:
@@ -3452,6 +3455,35 @@ def self_test():
     assert set(manifest["operations"])==CONTROL_OPS|BENCH_OPS|{"status","diagnostics","logs","restore","finish","protocol_discover","reshade_capabilities","reload","test","fps","profile","compare","test_matrix","test_plan","capture","gpu_telemetry","measure","colourspace_restart"}
     assert len(json_bytes(manifest))<400000
     assert validate_job({"session":sid,"id":1,"op":"protocol_discover"},sid,0)
+    # Runtime discovery must report live benchmark capture readiness, not a
+    # retired native ReShade capture capability or a stale process marker.
+    with tempfile.TemporaryDirectory() as td:
+        root=Path(td)
+        fake=SimpleNamespace(check_stop=lambda:None,
+            local=lambda *args,**kwargs:"effects_enabled generic_profile_v1 uniform_metadata_v1",
+            diagnostics=lambda:{},benchmark_capture_root=root,
+            child=SimpleNamespace(pid=123,poll=lambda:None))
+        fake.benchmark_running=lambda:Session.benchmark_running(fake)
+        fake.benchmark_capture_available=lambda:Session.benchmark_capture_available(fake)
+        marker=root/"ready.txt"
+        def check_capture_capability(expected):
+            caps=Session.execute_job(fake,{"op":"reshade_capabilities"})
+            status=Session.execute_job(fake,{"op":"status"})
+            assert caps["status"]=="ok" and caps["effects_enabled"] and caps["generic_profile"] and caps["uniform_metadata"]
+            assert caps["frame_capture_supported"] is expected
+            assert caps["capture_provider"]=="benchmark_addon_v1"
+            assert caps["frame_capture_supported"]==status["frame_capture_supported"]
+            assert caps["capture_provider"]==status["capture_provider"]
+        check_capture_capability(False)
+        marker.write_bytes(b"456")
+        check_capture_capability(False)
+        marker.write_bytes(b"123")
+        check_capture_capability(True)
+        fake.child.poll=lambda:0
+        check_capture_capability(False)
+        fake.child=None
+        fake.benchmark_capture_root=None
+        check_capture_capability(False)
     for op,entry in manifest["operations"].items():
         schema=entry["inputSchema"]
         assert set(schema["required"])<=set(schema["properties"])
