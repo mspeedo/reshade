@@ -170,6 +170,8 @@ namespace reshade
 
 		void reload_effect_next_frame(const char *effect_name) final;
 
+		// Optional bridge ABI: typed, bounded live runtime configuration.
+		int bridge_config(unsigned action, const char *section, const char *key, unsigned *value);
 		void load_config();
 		void save_config() const;
 
