@@ -1477,7 +1477,7 @@ class Session:
             report={"status":"ok","mode":"compare","cases":results,"pair_reused":True,"baseline_sha256":sha(original),
                     "candidate_commit":job["shader_commit"],"candidate_sha256":sha(candidate),
                     "candidate_staged_before_launch":staged_before_launch,"pair_reload_skipped":preloaded,
-                    "scene_reset_per_window":True,"restored_baseline":True,**benchmark_result}
+                    "scene_reset_per_window":True,"scene_workload":scene_workload,"restored_baseline":True,**benchmark_result}
             self.box.put(base+"summary.json",json_bytes(report))
             return report
         seconds=job.get("seconds",5);warm=job.get("warmup_ms",2000);rounds=job.get("rounds",5)
@@ -1817,6 +1817,7 @@ class Session:
             captures=[]
             pid=self.child.pid
             pending_bytes=0
+            matrix_workload=None
             for i,(name,case_job) in enumerate(cases,1):
                 self.check_stop()
                 if not self.benchmark_running() or self.child.pid!=pid:
@@ -1824,6 +1825,9 @@ class Session:
                 print(f"Matrix case {i}/{len(cases)}: {name}",flush=True)
                 result=self.execute_job(case_job,benchmark_test=(not running and i==1,reloaded and i==1),defer_upload=True)
                 report,compact,raw=result
+                if i==1:matrix_workload=report["scene_workload"]
+                elif report["scene_workload"]!=matrix_workload:
+                    raise BridgeError("Benchmark workload changed between matrix cases")
                 pending_bytes+=len(compact)+sum(len(v) for v in raw.values())
                 if pending_bytes>128*1024*1024:
                     raise BridgeError("Test matrix capture payload too large; split the matrix")
@@ -1842,7 +1846,7 @@ class Session:
                                 "metrics_ms":{k:v for k,v in report["metrics_ms"].items() if k!="passes"},
                                 "fps":report.get("fps"),"requested_settings":report["requested_settings"]})
             report={"status":"ok","mode":mode,"cases":results,"shader_commit":job.get("shader_commit"),
-                    "scene_reset_per_window":True,**lifecycle}
+                    "scene_reset_per_window":True,"scene_workload":matrix_workload,**lifecycle}
             self.box.put(base+"summary.json",json_bytes(report))
             return report
         except BaseException:
@@ -1881,6 +1885,7 @@ class Session:
                 tokens=status.split()
                 return {"status":"ok","addon_connected":True,"technique_status":status,
                         "compare_supported":"precompiled_pair_v1" in tokens,
+                        "pair_matrix_supported":"pair_matrix_v1" in tokens,
                         "effects_set_supported":"effects_set_v1" in tokens,
                         "fps_profile_supported":"fps_profile_v1" in tokens,
                         "runtime_config_supported":"runtime_config_v1" in tokens,
@@ -1990,7 +1995,8 @@ class Session:
         if "uniforms" in job:report["requested_uniforms"]=job["uniforms"]
         if benchmark_test is not None:
             cold,reloaded=benchmark_test
-            benchmark_result=self.benchmark_measurement_end(job,not cold)
+            benchmark_result=({"benchmark_pid":self.child.pid,"benchmark_reused":not cold,"benchmark_closed":False,"close_after":False}
+                              if defer_upload else self.benchmark_measurement_end(job,not cold))
             report.update({**benchmark_result,"candidate_staged_before_launch":bool(cold and commit),
                            "shader_reload_performed":reloaded,"scene_reset":True,
                            "scene_workload":scene_workload,
@@ -2316,6 +2322,38 @@ def self_test():
     except BridgeError:pass
     else:raise AssertionError("Launch failure swallowed")
     assert events==[("base",False),"stage","launch","cleanup"]
+    # A matrix starts/stages once, captures all cases, closes once, then uploads.
+    matrix_events=[]
+    matrix_fake=SimpleNamespace(benchmark=object(),colourspace=None,control_only=False,child=None,
+        benchmark_config=dict(BENCH_DEFAULTS),session=sid,check_stop=lambda:None)
+    matrix_fake.benchmark_running=lambda:matrix_fake.child is not None
+    matrix_fake.prepare_standalone=lambda job,running:(matrix_events.append("stage"),False)[1]
+    def matrix_launch(job,staged=False):
+        matrix_events.append("launch")
+        matrix_fake.child=SimpleNamespace(pid=123)
+        return {"benchmark":{"addon_connected":True}}
+    matrix_fake.benchmark_execute=matrix_launch
+    matrix_fake.wait_baseline_ready=lambda:matrix_events.append("ready")
+    def matrix_capture(job,benchmark_test,defer_upload=False):
+        assert defer_upload and not job["close_after"]
+        matrix_events.append(("capture",benchmark_test))
+        return {"metrics_ms":{},"requested_settings":job["settings"],"scene_workload":{"camera":"static"}},b"timing",{}
+    matrix_fake.execute_job=matrix_capture
+    matrix_fake.benchmark_measurement_end=lambda job,reused:(matrix_events.append("finish"),{"benchmark_pid":123})[1]
+    matrix_fake.close_benchmark_and_restore=lambda:matrix_events.append("cleanup")
+    matrix_fake.box=SimpleNamespace(upload=lambda *a:(matrix_events.append("upload"),[])[1],
+                                    put=lambda *a:matrix_events.append("put"))
+    result=Session.test_matrix(matrix_fake,matrix)
+    assert len(result["cases"])==2 and matrix_events[:6]==["stage","launch","ready",("capture",(True,False)),("capture",(False,False)),"finish"]
+    assert matrix_events.count("launch")==1 and matrix_events.count("finish")==1
+    matrix_events.clear()
+    def matrix_fail(job,benchmark_test,defer_upload=False):
+        raise BridgeError("test failure")
+    matrix_fake.execute_job=matrix_fail
+    try:Session.test_matrix(matrix_fake,matrix)
+    except BridgeError:pass
+    else:raise AssertionError("Matrix failure swallowed")
+    assert matrix_events==["stage","ready","cleanup"]
     assert validate_job(pair|{"config":{"dlss":"quality","framegen":2}},sid,1)
     try:validate_job(pair|{"config":{"path":"C:/"}},sid,1)
     except BridgeError:pass
