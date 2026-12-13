@@ -617,7 +617,7 @@ def plan_steps(job):
         result.append((name,config,preprocessor,sub))
     return result
 
-BRIDGE_PROTOCOL=21
+BRIDGE_PROTOCOL=22
 
 def operation_manifest():
     """JSON Schema describes job shape; the native validators remain authoritative."""
@@ -698,7 +698,7 @@ def operation_manifest():
     add("profile","Profile one arbitrary loaded technique.",profile,("target",),capability="generic_profile_v1")
     add("compare","Precompiled X36 A-B-A comparison.",compare,("shader_commit",),capability="precompiled_pair_v1")
     capture={**inline,"settings":settings,"stage":enum(("before","after","both"),"after"),"warmup_ms":timing["warmup_ms"],"reset":boolean,"transfer":enum(("preview","raw","local"),"preview")}
-    add("capture","Capture native benchmark frame(s) separately from timing.",capture,scope="benchmark",capability="frame_capture_v1")
+    add("capture","Capture native benchmark frame(s) separately from timing.",capture,scope="benchmark")
     case=obj({"name":name,**timing,**inline,"settings":settings,"rounds":compare["rounds"]})
     matrix=common|{"target":target,"rounds":compare["rounds"],"mode":enum(("test","fps","profile","compare"),"test"),"cases":array(case,16,1)}
     add("test_matrix","Run cases with shared launch config and revision/target.",matrix,("cases",),scope="benchmark")
@@ -1799,6 +1799,12 @@ class Session:
         self.heartbeat_stop=threading.Event()
         self.heartbeat_thread=None
         self.lease_lock=threading.Lock()
+    def benchmark_capture_available(self):
+        root=getattr(self,"benchmark_capture_root",None)
+        if root is None or not self.benchmark_running():return False
+        try:return bounded_read(check_local(root/"ready.txt"),64).decode("ascii").strip()==str(self.child.pid)
+        except (BridgeError,OSError,ValueError):return False
+
     def benchmark_running(self):
         return self.child is not None and self.child.poll() is None
 
@@ -1897,6 +1903,11 @@ class Session:
             # Capture locally; only filtered and redacted diagnostic records leave the machine.
             launch_log=check_local(self.dir/"benchmark-launch.log")
             self.benchmark_launch_generation+=1
+            self.benchmark_capture_root=check_local(self.dir/("benchmark-capture-"+str(self.benchmark_launch_generation)))
+            self.benchmark_capture_root.mkdir()
+            self.benchmark_capture_seq=0
+            env["X36_BENCH_CAPTURE_DIR"]=str(self.benchmark_capture_root)
+            env.pop("X36_BENCH_CAPTURE_REQUEST",None)
             self.benchmark_last_exit=None
             with launch_log.open("wb") as output:
                 # A frozen PyInstaller parent changes Windows DLL lookup.
@@ -2185,7 +2196,7 @@ class Session:
         try:self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":BRIDGE_PROTOCOL,"protocol_manifest":PREFIX+"/protocol.json","queued_jobs":True,"remote_benchmark_cancellation":True,"durable_result_outbox":True,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":BRIDGE_PROTOCOL,"protocol_manifest":PREFIX+"/protocol.json","queued_jobs":True,"remote_benchmark_cancellation":True,"durable_result_outbox":True,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"capture_provider":"benchmark_addon_v1","transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -2929,13 +2940,15 @@ class Session:
         if self.benchmark is None or self.colourspace is not None or not self.benchmark_running():
             raise BridgeError("Frame capture requires the running locally authorized benchmark")
         caps=self.local("status",timeout=10).split()
-        if "frame_capture_v1" not in caps:
-            raise BridgeError("Install matching ReShade DLL and profiler add-on for frame capture")
+        if not self.benchmark_capture_available():
+            raise BridgeError("Install matching benchmark executable and ShaderBench.addon64 for frame capture")
         scoped=bool(job.get("settings") or job.get("uniforms") or job.get("techniques") or "effects_enabled" in job)
         if scoped and "scoped_controls_v1" not in caps:
             raise BridgeError("Install matching profiler add-on for scoped capture settings")
         hwnd=benchmark_window(self.child.pid)
         if not hwnd:raise BridgeError("Benchmark main window not ready")
+        if benchmark_message(hwnd,20)!=0x39000001:
+            raise BridgeError("Installed benchmark does not support capture IPC")
         scope_started=False
         folder=None
         stage={"before":1,"after":2,"both":3}[job.get("stage","after")]
@@ -2951,8 +2964,28 @@ class Session:
             state=benchmark_read_state(hwnd)
             if state.get("inspection_zoom") or state.get("gpu_profile") or state.get("hdr_stats"):
                 raise BridgeError("Disable benchmark diagnostics and inspection zoom before capture")
+            if "effects_enabled" not in self.local("status",timeout=10).split():
+                raise BridgeError("Benchmark capture requires globally enabled ReShade effects; disable individual techniques for bypass")
             if job.get("reset",True):self.reset_benchmark_scene(hwnd)
-            folder=Path(self.local(f"capture {stage} {warm}",timeout=45))
+            deadline=time.monotonic()+warm/1000
+            while time.monotonic()<deadline:
+                self.check_stop()
+                if not self.benchmark_running():raise BridgeError("Benchmark exited during capture warmup")
+                self.stop_event.wait(min(.05,max(0,deadline-time.monotonic())))
+            if scoped:self.local("scope_verify",timeout=10)
+            self.benchmark_capture_seq+=1
+            if self.benchmark_capture_seq>0x1fffffff:raise BridgeError("Capture sequence exhausted")
+            folder=check_local(self.benchmark_capture_root/("capture-"+str(self.benchmark_capture_seq)))
+            folder.mkdir()
+            if benchmark_message(hwnd,21,self.benchmark_capture_seq*4+stage)!=1:
+                raise BridgeError("Benchmark rejected capture arm")
+            deadline=time.monotonic()+30
+            while not (folder/"capture.txt").is_file():
+                self.check_stop()
+                if (folder/"error.txt").exists():raise BridgeError("Benchmark frame capture failed or unavailable")
+                if not self.benchmark_running():raise BridgeError("Benchmark exited during frame capture")
+                if time.monotonic()>=deadline:raise BridgeError("Benchmark capture timed out waiting for effect callbacks")
+                self.stop_event.wait(.05)
             if scoped:self.local("scope_verify",timeout=10)
             after=benchmark_read_state(hwnd)
             for key in ("output_resolution","render_resolution","camera","lighting","fullscreen","fg_multiplier","dlss_enabled"):
@@ -2961,7 +2994,7 @@ class Session:
         except BaseException:
             # Close the owned benchmark if a pending capture cannot be safely
             # cancelled, including loss of local IPC.
-            if not scoped:self.close_benchmark_and_restore()
+            self.close_benchmark_and_restore()
             raise
         finally:
             if scope_started and self.benchmark_running():
@@ -2969,10 +3002,10 @@ class Session:
                 except (BridgeError,OSError) as exc:
                     self.close_benchmark_and_restore()
                     raise RestorationError("Capture settings restoration not verified; session requires recovery") from exc
-        meta=capture_metadata(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
+        meta=capture_metadata(folder,self.benchmark_capture_root)
         if meta["mode"]!=stage:raise BridgeError("Capture stage mismatch")
         result={"status":"ok","metadata":meta,"scene_reset":job.get("reset",True),"warmup_ms":warm,
-                "same_frame":stage==3,"benchmark_pid":self.child.pid,"captures":{}}
+                "same_frame":stage==3,"benchmark_pid":self.child.pid,"capture_provider":"benchmark_addon_v1","captures":{}}
         base=Session.result_root(self,job)
         for bit,name in ((1,"before"),(2,"after")):
             if not stage&bit:continue
@@ -3118,7 +3151,8 @@ class Session:
                         "uniform_metadata_supported":"uniform_metadata_v1" in tokens,
                         "compile_preset_supported":"compile_preset_v1" in tokens,
                         "temporary_defines_active":"temporary_defines_active" in tokens,
-                        "frame_capture_supported":"frame_capture_v1" in tokens and self.benchmark is not None,
+                        "frame_capture_supported":self.benchmark_capture_available(),
+                        "capture_provider":"benchmark_addon_v1",
                         "effects_set_supported":"effects_set_v1" in tokens,
                         "fps_profile_supported":"fps_profile_v1" in tokens,
                         "runtime_config_supported":"runtime_config_v1" in tokens,
