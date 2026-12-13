@@ -1135,3 +1135,85 @@ progress documents are best effort and are not durably queued. This is
 single-session ordered execution with durable result delivery, not a
 distributed exactly-once execution service. No background agent or
 unattended restart is installed.
+
+
+## Agent interoperability (protocol 21)
+
+An agent does not need to memorize this entire manual. The bridge publishes
+`x36-bridge/protocol.json` on session startup and identifies it in status.json.
+Match both session ID and protocol version against the live status before
+using it. The catalog describes all supported operation input shapes,
+required fields, scopes, capability requirements, persistent mutations,
+cancellation availability, transport paths and request limits. JSON Schema
+uses draft 2020-12 keywords. The schema describes structural inputs, not
+every cross-field rule, hardware capability or authorization decision.
+Existing native/runtime validation remains authoritative.
+
+The same manifest can be obtained via the request
+`{"session":"SESSION","id":44,"op":"protocol_discover"}` or offline
+by running `X36Bridge.exe --describe-protocol`. Use the separate
+benchmark_capabilities manifest for installed executable parameters,
+reshade_capabilities for connected runtime features, and techniques,
+uniforms and uniform_metadata for actual compiled shader parameters.
+
+### Provider-neutral agent client
+
+The packaged `bridge_agent.py` is an optional agent-side client. It runs
+on the agent's machine (or in an agent tool environment), not necessarily
+on the Windows benchmark computer. It uses only Python's standard library
+and the packaged bridge modules for ordinary CLI use. Provide environment
+variables X36_BRIDGE_REPO (dedicated private mailbox), X36_BRIDGE_SESSION
+(the explicitly authorized 32-character session ID), and X36_BRIDGE_TOKEN
+(a mailbox-only GitHub credential). Never put credentials in prompts,
+arguments to remote bridge jobs, checked-in config, or public repositories.
+
+```text
+python bridge_agent.py discover
+python bridge_agent.py submit --id 45 --job '{"op":"benchmark_capabilities"}'
+python bridge_agent.py progress --id 45
+python bridge_agent.py result --id 45
+python bridge_agent.py cancel --id 45
+```
+
+Shell quoting differs on Windows; use --job - with a JSON document on stdin
+where needed. Choose stable increasing IDs above last_job and all queued
+IDs, and omit session/id from the operation object. A successful submit
+means the queue document was published, not that the job executed. Retrying
+an identical still-queued job is idempotent; if its ID was already accepted
+and pruned, inspect the result rather than creating a replacement ID. The
+client uses SHA-conditional queue updates, retries conflicts and preserves
+pending jobs. Use a single logical queue writer where possible; the
+mailbox remains a single-session ordered executor, not a distributed lock.
+
+Read result artifacts with `artifact --id 45 --path PATH` using the exact
+path reported by a result. The CLI returns bounded base64 byte ranges with
+next_offset for continuation. It rejects paths outside the selected job
+and session. Results and artifacts of the explicitly selected session can
+also be retrieved after it closes. Cancellation is a cooperative request
+and is limited by the actual bridge's benchmark cancellation policy.
+
+### Optional MCP stdio adapter
+
+For agents that support Model Context Protocol, install the official Python
+SDK 1.x in the agent environment:
+
+```text
+python -m pip install "mcp>=1.12,<2"
+```
+
+Configure the MCP host to start `python /absolute/path/bridge_agent.py mcp`
+with the same three environment variables supplied through its secret/env
+configuration. It exposes discover, status, submit, progress, result, cancel
+and artifact tools. The discovery response supplies the operation-specific
+schemas; submit receives the operation object and job ID separately.
+The MCP adapter is optional, uses stdio only, and does not open a port on
+the benchmark PC. It does not install a connector in any AI provider, bypass
+local authorization, or start a new bridge session. Agents with direct GitHub
+access can continue using the original mailbox documents without the client.
+
+The build packages protocol.json and bridge_agent.py alongside the existing
+Python files. CI exercises the client with a mock mailbox and checks MCP tool
+registration with the SDK. Universal builds also rebuild the instrumented
+ReShade64.dll and check its required native bridge exports, alongside the
+controller and add-on. A successful CI run is still not proof of GPU/runtime
+behavior on the user's actual machine.
