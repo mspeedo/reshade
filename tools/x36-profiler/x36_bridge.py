@@ -434,6 +434,44 @@ def matrix_jobs(job):
         raise BridgeError("Test matrix exceeds 48 capture windows")
     return result
 
+PLAN_ACTIONS={"test","fps","profile","compare","test_matrix","capture"}
+PLAN_WINDOW_LIMIT=96
+PLAN_BUFFER_LIMIT=128*1024*1024
+
+def plan_steps(job):
+    steps=job.get("steps")
+    if not isinstance(steps,list) or not 1<=len(steps)<=24:
+        raise BridgeError("Test plan requires 1 to 24 steps")
+    result=[];windows=0;names=set()
+    for i,step in enumerate(steps,1):
+        if not isinstance(step,dict) or set(step)-{"name","config","preprocessor","job"}:
+            raise BridgeError("Invalid test plan step")
+        name=step.get("name",f"step-{i}")
+        if not valid_control_name(name) or len(name.encode("utf-8"))>128 or name in names:
+            raise BridgeError("Invalid or duplicate test plan step name")
+        names.add(name)
+        config=step.get("config",{})
+        validate_benchmark_config(config)
+        action=step.get("job")
+        if not isinstance(action,dict) or action.get("op") not in PLAN_ACTIONS or set(action)&{"session","id","config","close_after"}:
+            raise BridgeError("Invalid test plan action")
+        sub=action|{"session":job["session"],"id":job["id"]}
+        validate_job(sub,job["session"],job["id"]-1)
+        preprocessor=step.get("preprocessor")
+        if preprocessor is not None:
+            if not isinstance(preprocessor,dict) or set(preprocessor)!={"effect","definitions"}:
+                raise BridgeError("Invalid plan preprocessor batch")
+            if action.get("shader_commit") or action["op"]=="compare" or (action["op"]=="test_matrix" and action.get("mode")=="compare"):
+                raise BridgeError("Plan compile overrides require installed shader and non-pair tests")
+            validate_controls({"op":"preprocessor_set",**preprocessor})
+        if action["op"]=="test_matrix":
+            windows+=sum(case.get("rounds",5) if case["op"]=="compare" else 1 for _,case in matrix_jobs(sub))
+        else:
+            windows+=sub.get("rounds",5) if sub["op"]=="compare" else 1
+        if windows>PLAN_WINDOW_LIMIT:raise BridgeError("Test plan exceeds capture window limit")
+        result.append((name,config,preprocessor,sub))
+    return result
+
 def validate_job(obj, session, last):
     if not isinstance(obj, dict) or obj.get("session") != session:
         return None
@@ -441,6 +479,11 @@ def validate_job(obj, session, last):
     if type(jid) is not int or jid <= last or jid > 1000000000:
         return None
     op = obj.get("op")
+    if op=="test_plan":
+        if set(obj)-{"session","id","op","steps","close_after"} or type(obj.get("close_after",True)) is not bool:
+            raise BridgeError("Invalid test plan fields")
+        plan_steps(obj)
+        return obj
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
     if op=="profile":
@@ -626,6 +669,22 @@ def merge_benchmark_config(current, incoming):
             return {"argv": list(current["argv"])}
         current = BENCH_DEFAULTS
     return {k:v for k,v in (current|incoming).items() if v is not None}
+
+def plan_transition(current,desired,running,runtime=None):
+    """Use live IPC only when launch semantics and actual runtime permit it."""
+    if not running:return "start",{}
+    if current==desired:return "reuse",{}
+    if "argv" in current or "argv" in desired or not runtime or runtime.get("fixed_scene") or current.get("extra_args") or desired.get("extra_args"):
+        return "restart",{}
+    changed={k for k in current.keys()|desired.keys() if current.get(k)!=desired.get(k)}
+    if not changed or not changed<=BENCH_LIVE.keys() or "fullscreen" in changed or not changed<=desired.keys():
+        return "restart",{}
+    live={k:desired[k] for k in sorted(changed)}
+    # Avoid translating arbitrary future CLI values into the legacy IPC
+    # encoding. Exact documented bool/enum values can be changed live.
+    if any((type(v) is not str or v not in BENCH_LIVE_ENUMS[k]) if k in BENCH_LIVE_ENUMS else type(v) is not bool for k,v in live.items()):
+        return "restart",{}
+    return "live",live
 
 def benchmark_argv(config):
     validate_benchmark_config(config)
@@ -894,6 +953,22 @@ class Mailbox:
             p=name if len(parts)==1 else name+".part"+str(i+1).zfill(3)
             self.put(p,part);paths.append(PREFIX+"/"+p)
         return paths
+
+class PlanBuffer:
+    """Defer result writes; preserve the normal mailbox file format and links."""
+    def __init__(self,box,root):
+        self.box=box;self.root=root;self.token=getattr(box,"token",None)
+        self.files={};self.bytes=0
+    def put(self,name,data):
+        if not name.startswith(self.root) or len(data)>450000:
+            raise BridgeError("Invalid plan result file")
+        size=self.bytes-len(self.files.get(name,b""))+len(data)
+        if size>PLAN_BUFFER_LIMIT:raise BridgeError("Test plan result buffer full; split the plan")
+        self.files[name]=data;self.bytes=size
+    def upload(self,name,data):
+        return Mailbox.upload(self,name,data)
+    def flush(self):
+        for name,data in self.files.items():self.box.put(name,data)
 
 CAPTURE_LIMIT=128*1024*1024
 
@@ -1695,7 +1770,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":17,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":18,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1966,7 +2041,7 @@ class Session:
         # timing uploads. Keep the process alive by default.
         benchmark_result=self.benchmark_measurement_end(job,not staged_before_launch) if scene_hwnd else {}
         # Upload only after all windows: no GitHub round trips between A/B captures.
-        base="results/"+self.session+"/"+str(job["id"])+"/"
+        base=Session.result_root(self,job)
         if matrix is not None:
             results=[]
             for i,(name,case_job,windows,pending) in enumerate(cases,1):
@@ -2238,8 +2313,12 @@ class Session:
             parse_control_result("effects_set",self.local(control_command({"op":"effects_set","enabled":job["effects_enabled"]}),timeout=10))
         return True
 
+    def result_root(self,job):
+        return getattr(self,"plan_step_root",None) or ("results/"+self.session+"/"+str(job["id"])+"/")
+
     def execute(self,job):
         self.check_stop()
+        if job["op"]=="test_plan":return self.test_plan(job)
         if job["op"]=="capture":return self.capture_frame(job)
         if job["op"]=="test_matrix":return self.test_matrix(job)
         if getattr(self,"control_only",False):
@@ -2293,6 +2372,109 @@ class Session:
                 raise
         return self.execute_job(job)
 
+    def plan_diagnostics(self,checkpoint,buffer,path):
+        try:
+            sources,payloads,exit_info=self.diagnostic_snapshot(checkpoint)
+            report={"sources":sources,"benchmark_exit":exit_info,"scope":"new_since_step_start"}
+            for source,payload in payloads.items():
+                if payload:sources[source]["files"]=buffer.upload(path+source+"-diagnostics.txt",payload)
+            return report
+        except (BridgeError,OSError,ValueError):
+            return {"available":False,"message":"Step diagnostic collection unavailable"}
+
+    def test_plan(self,job):
+        if self.benchmark is None or self.colourspace is not None or self.control_only:
+            raise BridgeError("Test plan requires locally authorized benchmark mode")
+        steps=plan_steps(job)
+        if self.benchmark_running():
+            caps=self.local("status",timeout=10).split()
+            if "temporary_defines_active" in caps:
+                raise BridgeError("Clear existing temporary preprocessor definitions before test plan")
+        # Validate all launch transitions before the first measurement.
+        desired=dict(self.benchmark_config)
+        for _,config,_,_ in steps:
+            desired=merge_benchmark_config(desired,config)
+            benchmark_argv(desired)
+        root=Session.result_root(self,job)
+        original_box=self.box
+        buffer=PlanBuffer(original_box,root+"steps/")
+        results=[];failure=None;active_index=0;checkpoint=None
+        generation=self.benchmark_launch_generation
+        self.box=buffer
+        try:
+            for i,(name,config,preprocessor,sub) in enumerate(steps,1):
+                active_index=i
+                self.check_stop()
+                self.plan_step_root=root+f"steps/{i}/"
+                checkpoint=self.diagnostic_checkpoint()
+                running=self.benchmark_running()
+                current=dict(self.benchmark_config)
+                desired=merge_benchmark_config(current,config)
+                state=self.benchmark_state() if running and current!=desired else {}
+                transition,live=plan_transition(current,desired,running,state.get("runtime"))
+                print(f"Plan step {i}/{len(steps)}: {name} [{transition}]",flush=True)
+                if transition=="restart":
+                    self.close_benchmark_and_restore()
+                elif transition=="live":
+                    self.benchmark_execute({"op":"benchmark_set","config":live})
+                    if self.benchmark_config!=desired:
+                        raise BridgeError("Live plan configuration not committed")
+                # A cold measurement can stage the requested shader before
+                # launch. Capture/compile operations require a running host.
+                if (preprocessor is not None or sub["op"]=="capture") and not self.benchmark_running():
+                    launched=self.benchmark_execute({"op":"benchmark_start","config":config})
+                    if not launched["benchmark"]["addon_connected"]:raise BridgeError("Benchmark profiler did not connect")
+                    self.wait_addon_ready()
+                if preprocessor is not None:
+                    self.execute_job({"op":"preprocessor_set",**preprocessor})
+                try:
+                    effective=dict(sub)
+                    if sub["op"]!="capture" and not self.benchmark_running():
+                        effective["config"]=config
+                    report=self.execute(effective)
+                    if report.get("status")!="ok":raise BridgeError("Test plan step returned an error")
+                finally:
+                    if preprocessor is not None and self.benchmark_running():
+                        try:self.execute_job({"op":"preprocessor_clear"})
+                        except (BridgeError,OSError) as exc:
+                            raise RestorationError("Plan compile override restoration not verified") from exc
+                report["step_diagnostics"]=Session.plan_diagnostics(self,checkpoint,buffer,self.plan_step_root)
+                report.update({"name":name,"index":i,"transition":transition,
+                               "requested_config":config,"effective_launch_config":dict(self.benchmark_config),
+                               "temporary_preprocessor":preprocessor})
+                path=self.plan_step_root+"result.json"
+                buffer.put(path,json_bytes(report))
+                results.append({"name":name,"index":i,"transition":transition,"result":path,
+                                "benchmark_pid":report.get("benchmark_pid"),"status":"ok"})
+            if job.get("close_after",True):
+                self.close_benchmark_and_restore()
+                if self.benchmark_running():raise RestorationError("Plan benchmark closure not confirmed")
+        except (BridgeError,OSError,ValueError,KeyError) as exc:
+            failure={"step":active_index,"message":str(exc) if isinstance(exc,BridgeError) else type(exc).__name__,
+                     "error_code":"RESTORATION_FAILED" if isinstance(exc,RestorationError) else "PLAN_STEP_FAILED"}
+            try:self.close_benchmark_and_restore()
+            except (BridgeError,OSError):
+                failure["error_code"]="RESTORATION_FAILED"
+            if checkpoint is not None and self.plan_step_root is not None:
+                failure["step_diagnostics"]=Session.plan_diagnostics(self,checkpoint,buffer,self.plan_step_root)
+        except BaseException:
+            self.close_benchmark_and_restore()
+            raise
+        finally:
+            self.box=original_box
+            self.plan_step_root=None
+        # The timed windows are finished and cleanup has run. Publish files
+        # only now, keeping normal per-case and per-window paths intact.
+        report={"status":"error" if failure else "ok","steps":results,"completed_steps":len(results),
+                "total_steps":len(steps),"benchmark_launches":self.benchmark_launch_generation-generation,
+                "benchmark_closed":not self.benchmark_running(),"close_after":job.get("close_after",True)}
+        if failure:
+            report.update(failure)
+            if failure["error_code"]=="RESTORATION_FAILED":report["requires_local_inspection"]=True
+        buffer.flush()
+        original_box.put(root+"summary.json",json_bytes(report))
+        return report
+
     def capture_frame(self,job):
         # Only the locally authorized benchmark window, not arbitrary game,
         # desktop or other applications. No remote output paths.
@@ -2343,7 +2525,7 @@ class Session:
         if meta["mode"]!=stage:raise BridgeError("Capture stage mismatch")
         result={"status":"ok","metadata":meta,"scene_reset":job.get("reset",True),"warmup_ms":warm,
                 "same_frame":stage==3,"benchmark_pid":self.child.pid,"captures":{}}
-        base="results/"+self.session+"/"+str(job["id"])+"/"
+        base=Session.result_root(self,job)
         for bit,name in ((1,"before"),(2,"after")):
             if not stage&bit:continue
             data=bounded_read(folder/(name+".raw"),CAPTURE_LIMIT)
@@ -2416,7 +2598,7 @@ class Session:
                 captures.append((name,report,compact,raw))
             # Close only once, after the final capture and before any upload.
             lifecycle=self.benchmark_measurement_end(job,running)
-            base="results/"+self.session+"/"+str(job["id"])+"/"
+            base=Session.result_root(self,job)
             results=[]
             for i,(name,report,compact,raw) in enumerate(captures,1):
                 path=base+f"cases/{i}/"
@@ -2614,7 +2796,7 @@ class Session:
                 try:self.local("scope_end",timeout=15,cleanup=True)
                 except (BridgeError,OSError) as exc:
                     raise RestorationError("Test settings restoration not verified; session requires recovery") from exc
-        base="results/"+self.session+"/"+str(job["id"])+"/"
+        base=Session.result_root(self,job)
         # Write summary first, so it remains accessible even if optional raw transfer fails.
         report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
                        "requested_settings":settings,"technique_status":tech_status,
@@ -2751,7 +2933,81 @@ class Session:
         print("Session closed. No more remote operations.",flush=True)
 
 def self_test():
+    from types import SimpleNamespace
     sid="a"*32
+    plan={"session":sid,"id":1,"op":"test_plan","steps":[
+        {"name":"DLAA","config":{"dlss":"dlaa"},"job":{"op":"fps","seconds":5}},
+        {"name":"night","config":{"lighting":"night"},"job":{"op":"test_matrix","cases":[{},{}]}},
+        {"name":"compile","preprocessor":{"effect":"Example.fx","definitions":{"FEATURE":"1"}},"job":{"op":"capture","transfer":"local"}}]}
+    assert validate_job(plan,sid,0)==plan and len(plan_steps(plan))==3
+    for invalid in (plan|{"steps":[]},plan|{"steps":[{"job":{"op":"finish"}}]},
+                    plan|{"steps":[{"job":{"op":"test_plan","steps":[]}}]},
+                    plan|{"steps":[{"job":{"op":"fps","close_after":True}}]},
+                    plan|{"steps":[{"job":{"op":"fps","config":{}}}]},
+                    plan|{"steps":[{"job":{"op":"compare","shader_commit":"a"*40},"preprocessor":{"effect":"Example.fx","definitions":{"A":"1"}}}]}):
+        try:validate_job(invalid,sid,0)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid plan accepted")
+    current=dict(BENCH_DEFAULTS);runtime={"fixed_scene":False}
+    assert plan_transition(current,current,False)==("start",{})
+    assert plan_transition(current,current,True)==("reuse",{})
+    assert plan_transition(current,current|{"lighting":"night"},True,runtime)==("live",{"lighting":"night"})
+    assert plan_transition(current,current|{"framegen":4},True,runtime)==("restart",{})
+    assert plan_transition(current,current|{"lighting":"future"},True,runtime)==("restart",{})
+    assert plan_transition(current,current|{"lighting":"night"},True,{"fixed_scene":True})==("restart",{})
+    writes=[]
+    sink=SimpleNamespace(put=lambda name,data:writes.append((name,data)))
+    deferred=PlanBuffer(sink,"steps/")
+    assert deferred.upload("steps/1/timings.csv",b"sample\n")==[PREFIX+"/steps/1/timings.csv"]
+    assert not writes
+    deferred.flush()
+    assert writes==[("steps/1/timings.csv",b"sample\n")]
+    # Exercise the actual orchestration method without a GPU or mailbox.
+    events=[]
+    fake=SimpleNamespace(benchmark=object(),colourspace=None,control_only=False,session=sid,
+        benchmark_config=dict(BENCH_DEFAULTS),benchmark_launch_generation=0,child=None,
+        plan_step_root=None,check_stop=lambda:None,diagnostic_checkpoint=lambda:{},
+        diagnostic_snapshot=lambda checkpoint:({}, {}, None))
+    fake.box=SimpleNamespace(put=lambda name,data:events.append(("upload",name)))
+    fake.benchmark_running=lambda:fake.child is not None
+    fake.local=lambda *a,**k:"compile_preset_v1"
+    fake.benchmark_state=lambda:{"runtime":{"fixed_scene":False}}
+    def plan_launch(job):
+        fake.benchmark_config=merge_benchmark_config(fake.benchmark_config,job.get("config",{}))
+        if job["op"]=="benchmark_start":
+            fake.benchmark_launch_generation+=1
+            fake.child=SimpleNamespace(pid=fake.benchmark_launch_generation)
+        events.append((job["op"],fake.child.pid))
+        return {"benchmark":{"addon_connected":True}}
+    fake.benchmark_execute=plan_launch
+    fake.wait_addon_ready=lambda:None
+    fake.execute_job=lambda job:events.append((job["op"],fake.child.pid)) or {"status":"ok"}
+    def plan_close():
+        events.append(("close",fake.child.pid if fake.child else None))
+        fake.child=None
+    fake.close_benchmark_and_restore=plan_close
+    def plan_run(job):
+        if not fake.benchmark_running():plan_launch({"op":"benchmark_start","config":job.get("config",{})})
+        events.append(("capture",fake.child.pid))
+        fake.box.put(Session.result_root(fake,job)+"timings.csv",b"sample")
+        return {"status":"ok","benchmark_pid":fake.child.pid}
+    fake.execute=plan_run
+    full_plan=plan|{"steps":plan["steps"]+[{"name":"new FG","config":{"framegen":4},"job":{"op":"fps"}}]}
+    report=Session.test_plan(fake,full_plan)
+    assert report["status"]=="ok" and report["benchmark_launches"]==2 and report["benchmark_closed"]
+    assert [s["transition"] for s in report["steps"]]==["start","live","reuse","restart"]
+    assert [e[1] for e in events if e[0]=="capture"]==[1,1,1,2]
+    assert ("preprocessor_set",1) in events and ("preprocessor_clear",1) in events
+    assert max(i for i,e in enumerate(events) if e[0]=="capture")<min(i for i,e in enumerate(events) if e[0]=="upload")
+    events.clear();fake.benchmark_config=dict(BENCH_DEFAULTS)
+    def failing_plan(job):
+        if job["op"]=="test_matrix":raise BridgeError("mock failed capture")
+        return plan_run(job)
+    fake.execute=failing_plan
+    failed=Session.test_plan(fake,plan)
+    assert failed["status"]=="error" and failed["step"]==2 and failed["completed_steps"]==1 and failed["benchmark_closed"]
+    assert not any(e[0]=="preprocessor_set" for e in events)
+    assert any(e[0]=="upload" and e[1].endswith("steps/1/result.json") for e in events)
     compile_job={"session":sid,"id":1,"op":"preprocessor_set","effect":"Example.fx","definitions":{"FEATURE":"1","SCALE":"(2.0 + 1.0)"}}
     assert validate_job(compile_job,sid,0)==compile_job
     assert control_command(compile_job).startswith("preprocessor_set 4578616d706c652e6678 2 ")
