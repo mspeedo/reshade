@@ -1187,16 +1187,20 @@ class PlanBuffer:
     def __init__(self,box,root):
         self.box=box;self.root=root;self.token=getattr(box,"token",None)
         self.files={};self.bytes=0
+        self.disk_backed=getattr(box,"outbox",None) is not None
     def put(self,name,data):
         if not name.startswith(self.root) or len(data)>450000:
             raise BridgeError("Invalid plan result file")
-        size=self.bytes-len(self.files.get(name,b""))+len(data)
+        previous=self.files.get(name,0 if self.disk_backed else b"")
+        size=self.bytes-(previous if self.disk_backed else len(previous))+len(data)
         if size>PLAN_BUFFER_LIMIT:raise BridgeError("Test plan result buffer full; split the plan")
-        self.files[name]=data;self.bytes=size
+        if self.disk_backed:self.box.put(name,data)
+        self.files[name]=len(data) if self.disk_backed else data;self.bytes=size
     def upload(self,name,data):
         return Mailbox.upload(self,name,data)
     def flush(self):
-        for name,data in self.files.items():self.box.put(name,data)
+        if not self.disk_backed:
+            for name,data in self.files.items():self.box.put(name,data)
 
 CAPTURE_LIMIT=128*1024*1024
 
@@ -2024,8 +2028,10 @@ class Session:
         return result
 
     def flush_results(self,limit=32):
+        self.outbox_upload_failed=False
         try:return self.box.outbox.flush(self.box.send,limit)
         except (BridgeError,OSError):
+            self.outbox_upload_failed=True
             print("Result publication deferred; local outbox retained.",flush=True)
             return len(self.box.outbox.files)
 
@@ -2279,7 +2285,7 @@ class Session:
             for i in range(rounds):
                 self.check_stop()
                 label="A" if i%2==0 else "B"
-                self.set_progress("comparison_window",window=i+1,total=rounds,variant=label)
+                if hasattr(self,"progress_lock"):self.set_progress("comparison_window",window=i+1,total=rounds,variant=label)
                 print(f"Compare {i+1}/{rounds}: {label}",flush=True)
                 if scene_hwnd and workload()!=scene_workload:
                     raise BridgeError("Benchmark workload changed between comparison windows")
@@ -3151,10 +3157,17 @@ class Session:
         return report
     def loop(self):
         last=0
+        upload_pending=False
         while not self.stop_event.is_set() and time.monotonic()<self.end:
             self.lease()
-            if self.flush_results():
+            pending=self.flush_results()
+            if pending:
+                upload_pending=True
+                if self.outbox_upload_failed and self.benchmark_running():self.close_benchmark_and_restore()
                 self.stop_event.wait(3);continue
+            if upload_pending:
+                self.publish("ready",last,pending_result_files=0,**({"result":"results/"+self.session+"/"+str(last)+"/result.json"} if last else {}))
+                upload_pending=False
             obj=None
             try:
                 obj=self.box.queued_request(self.session,last)
@@ -3168,8 +3181,9 @@ class Session:
                     path="results/"+self.session+"/"+str(last)+"/result.json"
                     rejection={"status":"error","error_code":"INVALID_REQUEST","message":str(e) if isinstance(e,BridgeError) else "Invalid request payload","session":self.session,"id":last}
                     self.box.put(path,json_bytes(rejection))
-                    self.flush_results()
-                    self.publish("ready",last,result=path)
+                    pending=self.flush_results()
+                    upload_pending=bool(pending)
+                    self.publish("upload_pending" if pending else "ready",last,result=path,pending_result_files=pending)
                 self.stop_event.wait(3);continue
             self.check_stop()
             if job:
@@ -3202,7 +3216,8 @@ class Session:
                 result.update({"session":self.session,"id":last})
                 self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
                 pending=self.flush_results()
-                if pending and self.benchmark_running():self.close_benchmark_and_restore()
+                upload_pending=bool(pending)
+                if self.outbox_upload_failed and self.benchmark_running():self.close_benchmark_and_restore()
                 if job["op"]=="finish" or result.get("requires_local_inspection"):break
                 self.publish("upload_pending" if pending else "ready",last,result="results/"+self.session+"/"+str(last)+"/result.json",pending_result_files=pending,
                              addon_connected=(self.dir/"ready.txt").exists() and
@@ -3283,6 +3298,9 @@ def self_test():
     assert queue_requests(None,queued,sid,0)["id"]==2
     assert queue_requests({"session":sid,"id":1,"op":"status"},queued,sid,0)["id"]==1
     assert queue_requests(None,queued,sid,3) is None
+    try:queue_requests({"session":sid,"id":2,"op":"fps"},queued,sid,0)
+    except BridgeError:pass
+    else:raise AssertionError("Conflicting queue IDs accepted")
     assert cancel_matches({"session":sid,"id":2},sid,2) and not cancel_matches({"session":sid,"id":3},sid,2)
     with tempfile.TemporaryDirectory() as td:
         root=Path(td)/"outbox";out=ResultOutbox(root)
