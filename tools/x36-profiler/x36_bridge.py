@@ -3459,7 +3459,7 @@ def self_test():
     # retired native ReShade capture capability or a stale process marker.
     with tempfile.TemporaryDirectory() as td:
         root=Path(td)
-        fake=SimpleNamespace(check_stop=lambda:None,
+        fake=SimpleNamespace(check_stop=lambda:None,recovery_reload=False,
             local=lambda *args,**kwargs:"effects_enabled generic_profile_v1 uniform_metadata_v1",
             diagnostics=lambda:{},benchmark_capture_root=root,
             child=SimpleNamespace(pid=123,poll=lambda:None))
