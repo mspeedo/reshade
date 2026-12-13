@@ -77,6 +77,8 @@ struct LocalControl {
     int profileSeconds=0,originalSeconds=20,pairWarmupMs=2000;
     bool pairReset=false;
     int captureMode=0;
+    std::string profileEffect,profileTechnique;
+    uint64_t profileGeneration=0;
     Clock::time_point poll{},deadline{},warmup{};
     UniformChanges original,jobOriginal;
     std::map<TechniqueKey,bool> originalTechniques;
@@ -111,7 +113,7 @@ struct __declspec(uuid("D43E8559-66EC-4584-B0D0-AD8F8BC2B258")) State {
     Clock::time_point start{}, lastPresent{};
     double presentInterval=0;
     effect_technique target={};
-    std::string effectName;
+    std::string effectName,techniqueName;
     std::array<effect_uniform_variable,SettingCount> handles{};
     std::vector<std::string> passNames;
     std::vector<Row> rows;
@@ -198,7 +200,7 @@ static void save(effect_runtime* rt,State& s,const char* why) {
         frames<<'\n';
     }
     meta<<"Profiler schema: 1\nEffect: "<<s.effectName<<"\nTechnique: "<<
-        (s.effectName=="FPS_ONLY"?"FPS_ONLY":(s.effectName=="EOTF_Boost_X36_BridgeCandidate.fx"?"EOTF_Boost_1D_APL_LUT_BridgeCandidate":"EOTF_Boost_1D_APL_LUT"))<<"\n"
+        (s.effectName=="FPS_ONLY"?"FPS_ONLY":s.techniqueName.c_str())<<"\n"
         <<"API: "<<(rt->get_device()->get_api()==device_api::d3d12?"DX12":rt->get_device()->get_api()==device_api::d3d11?"DX11":"other")
         <<"\nStop reason: "<<why<<"\nSubmitted: "<<s.rows.size()<<"\nValid: "<<valid
         <<"\nUnavailable: "<<s.rows.size()-valid<<"\nPresent callbacks without target submission: "<<s.missingTechniqueFrames
@@ -219,7 +221,7 @@ static void stop(State& s) {
 }
 static void start(State& s) {
     s.rows.clear();s.rows.reserve(8192);s.passNames.clear();s.pending.clear();s.target={};s.handles={};
-    s.effectName.clear();s.output.clear();s.marker=0;s.missingTechniqueFrames=0;s.submittedSincePresent=false;s.fpsOnly=false;
+    s.effectName.clear();s.techniqueName.clear();s.output.clear();s.marker=0;s.missingTechniqueFrames=0;s.submittedSincePresent=false;s.fpsOnly=false;
     s.phaseEpoch=0;s.phaseFirst=s.phaseEnd=s.phaseSubmission=0;s.phaseSeen=false;
     s.recording=true;s.draining=false;s.drainFrames=0;s.start=Clock::now();s.status="Recording X36 GPU timestamps...";
 }
@@ -259,16 +261,23 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
                 char effect[1024]={};size_t len=sizeof(effect);
                 rt->get_technique_effect_name(tech,effect,&len);
                 if(!s->control.session.empty()) {
-                    if(std::string(effect)!=activeEffect(s->control))return false;
-                    if(rt->find_technique(activeEffect(s->control),activeTechnique(s->control)).handle!=tech.handle)return false;
+                    const auto& c=s->control;
+                    const char* e=c.profileEffect.empty()?activeEffect(c):c.profileEffect.c_str();
+                    const char* t=c.profileTechnique.empty()?activeTechnique(c):c.profileTechnique.c_str();
+                    if(std::string(effect)!=e||rt->find_technique(e,t).handle!=tech.handle)return false;
                 } else {
                     // Preserve manual X36 capture behavior on a generic DLL.
                     // Other consumers can select any technique through the ABI.
                     if(rt->find_technique(effect,TargetTechnique).handle!=tech.handle)return false;
                 }
-                s->effectName=effect;s->target=tech;
-                for(size_t i=0;i<SettingCount;++i)
-                    s->handles[i]=rt->find_uniform_variable(effect,settings[i].name);
+                char technique[513]={};size_t tn=sizeof(technique);
+                rt->get_technique_name(tech,technique,&tn);
+                if(!technique[0]||tn>=sizeof(technique))return false;
+                s->effectName=effect;s->techniqueName=technique;s->target=tech;
+                // Keep legacy X36 columns only for the existing X36 path.
+                if(s->control.profileEffect.empty())
+                    for(size_t i=0;i<SettingCount;++i)
+                        s->handles[i]=rt->find_uniform_variable(effect,settings[i].name);
             }
             return s->target.handle==tech.handle;
         }
@@ -347,7 +356,7 @@ static bool reply(const fs::path& path,const std::string& body) {
 }
 static void respond(LocalControl& c,bool ok,const std::string& message) {
     if(c.pending)reply(c.dir/(std::to_string(c.pending)+".result"),std::string(ok?"ok\n":"error\n")+message+"\n");
-    c.pending=0;c.action.clear();
+    c.pending=0;c.action.clear();c.profileEffect.clear();c.profileTechnique.clear();
     // A completed capture may have left a slow polling deadline. Resume
     // transition polling immediately so the next resident switch is prompt.
     if(c.pair||c.pairPreparing)c.poll=Clock::now();
@@ -496,7 +505,7 @@ static bool unhexName(const std::string& encoded,std::string& name) {
 static bool universalControl(effect_runtime* rt,LocalControl& c,const std::string& op,std::istream& in) {
     const bool genericConfig=op=="config_read"||op=="config_write";
     const bool configOp=genericConfig||op=="config_get"||op=="config_set"||op=="config_reload";
-    if(!configOp&&op!="techniques"&&op!="uniforms"&&op!="technique_set"&&op!="uniform_get"&&op!="uniform_set"&&op!="effects_set")return false;
+    if(!configOp&&op!="uniform_metadata"&&op!="techniques"&&op!="uniforms"&&op!="technique_set"&&op!="uniform_get"&&op!="uniform_set"&&op!="effects_set")return false;
     if(c.pair||c.pairPreparing||c.measurementActive||c.measurementPrepared||c.measurementIdleMode||!c.jobOriginal.empty()){
         respond(c,false,"ReShade control unavailable during comparison or measurement");return true;
     }
@@ -615,6 +624,32 @@ static bool universalControl(effect_runtime* rt,LocalControl& c,const std::strin
         return true;
     }
     if(!(in>>encoded)||!unhexName(encoded,name)){respond(c,false,"Invalid ReShade control request");return true;}
+    if(op=="uniform_metadata"){
+        uint32_t index=0;
+        if(!(in>>index)||(in>>extra)){respond(c,false,"Invalid ReShade control request");return true;}
+        UniformValue v;
+        if(!readUniform(rt,UniformKey{effect,name,index},v)){respond(c,false,"ReShade uniform not found or not editable");return true;}
+        const auto h=rt->find_uniform_variable(effect.c_str(),name.c_str());
+        std::ostringstream out;out.imbue(std::locale::classic());out<<std::setprecision(17);
+        out<<"metadata "<<uniformKind(v.type)<<' '<<v.rows<<' '<<v.cols<<' '<<v.arrays<<' '<<v.values.size();
+        for(double x:v.values)out<<' '<<x;
+        for(const char* key:{"ui_label","ui_type","ui_category","ui_tooltip","ui_items"}){
+            char buf[2048]={};size_t size=sizeof(buf);
+            if(rt->get_annotation_string_from_uniform_variable(h,key,buf,&size)&&size<sizeof(buf)){
+                // ui_items may contain embedded NUL separators; preserve them.
+                std::string value(buf,size);while(!value.empty()&&value.back()=='\0')value.pop_back();
+                if(!value.empty())out<<' '<<key<<'='<<hexName(value);
+            }
+        }
+        for(const char* key:{"ui_min","ui_max","ui_step"}){
+            float value=0;
+            if(rt->get_annotation_float_from_uniform_variable(h,key,&value,1)&&std::isfinite(value))
+                out<<' '<<key<<'='<<value;
+        }
+        if(out.str().size()>32000)respond(c,false,"ReShade catalog response too large");
+        else respond(c,true,out.str());
+        return true;
+    }
     if(op=="technique_set"){
         int enabled=-1;
         if(!(in>>enabled)||(in>>extra)||(enabled!=0&&enabled!=1)){respond(c,false,"Invalid ReShade control request");return true;}
@@ -1175,7 +1210,10 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         }
         if(c.action=="warmup") {
             if(now>=c.warmup&&!s.overlay) {
-                if(!rt->get_effects_state()||!rt->find_technique(activeEffect(c),activeTechnique(c)).handle||
+                const auto tech=rt->find_technique(c.profileEffect.empty()?activeEffect(c):c.profileEffect.c_str(),
+                    c.profileTechnique.empty()?activeTechnique(c):c.profileTechnique.c_str());
+                if(!rt->get_effects_state()||!tech.handle||!rt->get_technique_state(tech)||
+                   (!c.profileEffect.empty()&&c.profileGeneration!=c.reloadGeneration)||
                    (c.pair&&!verifyPair(rt,c))) {
                     respond(c,false,"Target effect not ready");return;
                 }
@@ -1186,7 +1224,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(c.action=="profile"||c.action=="profile_phase") {
             if(!s.recording&&!s.draining) {
                 s.seconds=c.originalSeconds;
-                if(c.pair&&!verifyPair(rt,c))respond(c,false,"Comparison invalidated by reload or settings change");
+                if(!c.profileEffect.empty()&&(c.profileGeneration!=c.reloadGeneration||!rt->get_effects_state()||!rt->get_technique_state(rt->find_technique(c.profileEffect.c_str(),c.profileTechnique.c_str()))))respond(c,false,"Profile target changed during capture");
+                else if(c.pair&&!verifyPair(rt,c))respond(c,false,"Comparison invalidated by reload or settings change");
                 else if(s.status.rfind("Saved ",0)==0&&!s.output.empty())respond(c,true,s.output.u8string());
                 else respond(c,false,"Profiler did not save valid logs");
             }
@@ -1404,6 +1443,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(s.baselineRendered)status+=" baseline_rendered";
         status+=" scoped_controls_v1 pair_matrix_v1 precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
+        if(registerBridge)status+=" generic_profile_v1";
+        status+=" uniform_metadata_v1";
         if(bridgeCapture)status+=" frame_capture_v1";
         if(bridgeConfig){
             status+=" runtime_config_v1";
@@ -1486,6 +1527,19 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         }
         c.profileSeconds=seconds;c.warmup=now+std::chrono::milliseconds(warm);
         c.action="warmup_fps";c.deadline=now+std::chrono::seconds(seconds+30);return;
+    }
+    if(op=="profile_target") {
+        std::string e,t,extra;int seconds=0,warm=0;
+        if(!registerBridge||c.pair||c.pairPreparing||c.measurementIdleMode||c.measurementPrepared||c.measurementActive||
+           !(in>>e>>t>>seconds>>warm)||(in>>extra)||!unhexName(e,c.profileEffect)||!unhexName(t,c.profileTechnique)||
+           seconds<1||seconds>30||warm<0||warm>10000){respond(c,false,"Invalid generic profile request");return;}
+        const auto tech=rt->find_technique(c.profileEffect.c_str(),c.profileTechnique.c_str());
+        if(!tech.handle||!rt->get_technique_state(tech)||!rt->get_effects_state()){
+            respond(c,false,"Requested technique must be loaded and enabled");return;
+        }
+        c.profileGeneration=c.reloadGeneration;
+        c.profileSeconds=seconds;c.warmup=now+std::chrono::milliseconds(warm);
+        c.action="warmup";c.deadline=now+std::chrono::seconds(seconds+30);return;
     }
     if(op=="profile") {
         int seconds=0,warm=0;std::string extra;
