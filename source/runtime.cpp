@@ -32,6 +32,12 @@ extern "C" __declspec(dllexport) void X36ProfilerSetCallback(X36ProfileCallback 
 #include "addon_manager.hpp"
 #include "input.hpp"
 #include "platform_utils.hpp"
+#if RESHADE_ADDON
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 #include "reshade_api_object_impl.hpp"
 #include <set>
 #include <cmath> // std::abs, std::fmod
@@ -1333,6 +1339,13 @@ int reshade::runtime::bridge_compile_preset(unsigned action, const char *target,
 		return 2;
 	}
 	if (busy || _bridge_compile_clear_pending) return 3;
+	if (action == 9)
+	{
+		const auto target_effect = std::find_if(_effects.begin(), _effects.end(), [&](const effect &e) {
+			return e.source_file.filename().u8string() == _bridge_compile_effect;
+		});
+		return !_bridge_compile_definitions.empty() && target_effect != _effects.end() && target_effect->compiled && !target_effect->skipped ? 1 : 8;
+	}
 	const auto emit = [&](const std::vector<std::string> &values) {
 		if (!output || !output_size) return 0;
 		size_t used = 0;
@@ -1396,7 +1409,7 @@ int reshade::runtime::bridge_compile_preset(unsigned action, const char *target,
 			next.emplace_back(key,value);
 		}
 		std::sort(next.begin(),next.end());
-		if (name == _bridge_compile_effect && next == _bridge_compile_definitions) return 1;
+		if (name == _bridge_compile_effect && next == _bridge_compile_definitions && effect_it->compiled && !effect_it->skipped && _last_reload_successful.load()) return 1;
 		_bridge_compile_effect = name;
 		_bridge_compile_definitions = std::move(next);
 		reload_effect_next_frame(nullptr);
@@ -1411,6 +1424,7 @@ int reshade::runtime::bridge_compile_preset(unsigned action, const char *target,
 		const auto attributes = GetFileAttributesW(path.c_str());
 		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
 		if (path.extension()!=L".ini" && path.extension()!=L".txt") return false;
+		if (std::filesystem::file_size(path,ec)>4u*1024u*1024u || ec) return false;
 		auto canonical = std::filesystem::canonical(path,ec);
 		if (ec) return false;
 		auto directory = std::filesystem::canonical(root,ec);
@@ -1420,8 +1434,10 @@ int reshade::runtime::bridge_compile_preset(unsigned action, const char *target,
 	{
 		std::vector<std::string> names;
 		std::error_code ec;
+		size_t scanned = 0;
 		for (std::filesystem::directory_iterator it(root,ec), end; !ec && it!=end; it.increment(ec))
 		{
+			if (++scanned > 4096) return 9;
 			if (valid_preset(it->path())) names.push_back(it->path().filename().u8string());
 			if (names.size()>512) return 9;
 		}
@@ -1449,6 +1465,9 @@ int reshade::runtime::bridge_compile_preset(unsigned action, const char *target,
 	{
 		save_current_preset();
 		if (!ini_file::flush_cache(_current_preset_path)) return 8;
+#if RESHADE_GUI
+		_preset_is_modified = false;
+#endif
 		return 1;
 	}
 #endif
