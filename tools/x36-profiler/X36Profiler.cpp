@@ -76,6 +76,7 @@ struct LocalControl {
     bool reloadSeen=false,renderSeen=false;
     int profileSeconds=0,originalSeconds=20,pairWarmupMs=2000;
     bool pairReset=false;
+    int captureMode=0;
     Clock::time_point poll{},deadline{},warmup{};
     UniformChanges original,jobOriginal;
     std::map<TechniqueKey,bool> originalTechniques;
@@ -126,6 +127,8 @@ using BridgeConfigFn=int(*)(effect_runtime*,unsigned,const char*,const char*,uns
 BridgeConfigFn bridgeConfig=nullptr;
 using BridgeConfigValuesFn=int(*)(effect_runtime*,bool,const char*,const char*,const char*const*,size_t,char*,size_t*);
 BridgeConfigValuesFn bridgeConfigValues=nullptr;
+using BridgeCaptureFn=int(*)(effect_runtime*,unsigned,unsigned,uint32_t*,void*,size_t);
+BridgeCaptureFn bridgeCapture=nullptr;
 // A host submission index is available only in the matching benchmark.
 // Never infer a host frame from wall-clock time or ReShade's counter.
 static bool hostPhase(uint32_t& epoch,uint64_t& frame) {
@@ -871,6 +874,7 @@ static bool verifyPair(effect_runtime* rt,LocalControl& c) {
 static void releaseControl(effect_runtime* rt,State& s,bool restore=true) {
     auto& c=s.control;
     if(c.session.empty())return;
+    if(bridgeCapture)bridgeCapture(rt,5,0,nullptr,nullptr,0);
     if(s.recording)stop(s);
     if(restore){
         if(c.pair||c.pairPreparing||c.variant=='B')endPair(rt,c);
@@ -923,6 +927,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             uint64_t seq=0;std::string op,extra;int reloadOriginal=0;
             if((in>>seq>>op)&&seq>c.last&&op=="shutdown"&&
                (in>>reloadOriginal)&&!(in>>extra)&&(reloadOriginal==0||reloadOriginal==1)) {
+                if(bridgeCapture)bridgeCapture(rt,5,0,nullptr,nullptr,0);
                 if(c.pending)respond(c,false,"Cancelled by local shutdown");
                 c.last=seq;c.pending=seq;c.action="shutdown";c.deadline=now+std::chrono::seconds(30);
                 if(s.recording||s.draining)save(rt,s,"bridge shutdown");
@@ -962,6 +967,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     {
         std::ifstream in(c.dir/L"command.txt");uint64_t seq=0;std::string op,extra;
         if((in>>seq>>op)&&seq>c.last&&op=="scope_end"&&!(in>>extra)&&c.scoped){
+            if(bridgeCapture)bridgeCapture(rt,5,0,nullptr,nullptr,0);
             if(c.pending)respond(c,false,"Cancelled by scope cleanup");
             c.last=seq;c.pending=seq;
             if(s.recording||s.draining)save(rt,s,"scope cleanup");
@@ -1091,6 +1097,42 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 respond(c,false,"Shutdown reload timed out");releaseControl(rt,s,false);
             }
             return;
+        }
+        if(c.action=="capture_warmup"||c.action=="capture_readback"){
+            if(now>=c.deadline||s.overlay){
+                bridgeCapture(rt,5,0,nullptr,nullptr,0);
+                respond(c,false,"Capture timed out or overlay opened");return;
+            }
+            if(c.action=="capture_warmup"){
+                if(now<c.warmup)return;
+                if(bridgeCapture(rt,1,unsigned(c.captureMode),nullptr,nullptr,0)!=1){
+                    respond(c,false,"Runtime capture could not be armed");return;
+                }
+                c.action="capture_readback";return;
+            }
+            uint32_t meta[6]={};
+            int result=bridgeCapture(rt,2,0,meta,nullptr,0);
+            if(result==2)return;
+            if(result!=1||!meta[4]||meta[4]>128u*1024u*1024u){
+                bridgeCapture(rt,5,0,nullptr,nullptr,0);
+                respond(c,false,"Runtime frame capture failed or unsupported format");return;
+            }
+            bool ok=true;fs::path out;
+            try {
+                out=directory();
+                std::vector<uint8_t> pixels(meta[4]);
+                for(unsigned bit=1;bit<=2;bit*=2)if(c.captureMode&bit){
+                    if(bridgeCapture(rt,bit==1?3:4,0,nullptr,pixels.data(),pixels.size())!=1){ok=false;break;}
+                    std::ofstream file(out/(bit==1?"before.raw":"after.raw"),std::ios::binary);
+                    file.write(reinterpret_cast<const char*>(pixels.data()),pixels.size());file.close();
+                    if(!file){ok=false;break;}
+                }
+                std::ofstream manifest(out/"capture.txt");
+                manifest<<meta[0]<<' '<<meta[1]<<' '<<meta[2]<<' '<<meta[3]<<' '<<meta[4]<<' '<<meta[5]<<' '<<c.captureMode<<'\n';
+                manifest.close();ok=ok&&bool(manifest);
+            }catch(...){ok=false;}
+            bridgeCapture(rt,5,0,nullptr,nullptr,0);
+            respond(c,ok,ok?out.u8string():"Runtime frame capture write failed");return;
         }
         if(c.action=="config_wait"||c.action=="config_wait_clean"||c.action=="config_wait_cache_disabled"){
             const int result=bridgeConfig(rt,3,nullptr,nullptr,nullptr);
@@ -1362,6 +1404,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(s.baselineRendered)status+=" baseline_rendered";
         status+=" scoped_controls_v1 pair_matrix_v1 precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
+        if(bridgeCapture)status+=" frame_capture_v1";
         if(bridgeConfig){
             status+=" runtime_config_v1";
             if(bridgeConfig(rt,5,nullptr,nullptr,nullptr)==1)status+=" clean_reload_v1";
@@ -1426,6 +1469,15 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             stop(s);respond(c,false,"Could not acknowledge phase arm");
         }
         return;
+    }
+    if(op=="capture"){
+        int mode=0,warm=0;std::string extra;
+        if(!bridgeCapture||!(in>>mode>>warm)||(in>>extra)||mode<1||mode>3||warm<0||warm>10000||
+           s.overlay||c.pair||c.pairPreparing||c.measurementActive||c.measurementPrepared||c.measurementIdleMode){
+            respond(c,false,"Runtime frame capture unavailable");return;
+        }
+        c.captureMode=mode;c.warmup=now+std::chrono::milliseconds(warm);
+        c.action="capture_warmup";c.deadline=now+std::chrono::milliseconds(warm)+std::chrono::seconds(30);return;
     }
     if(op=="profile_fps") {
         int seconds=0,warm=0;std::string extra;
@@ -1557,6 +1609,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID) {
         auto module=reshade::internal::get_reshade_module_handle();
         bridgeConfig=reinterpret_cast<BridgeConfigFn>(GetProcAddress(module,"ReShadeBridgeConfig"));
         bridgeConfigValues=reinterpret_cast<BridgeConfigValuesFn>(GetProcAddress(module,"ReShadeBridgeConfigValues"));
+        bridgeCapture=reinterpret_cast<BridgeCaptureFn>(GetProcAddress(module,"ReShadeBridgeCapture"));
         registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"ReShadeProfilerSetCallback"));
         if(!registerBridge)
             registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"X36ProfilerSetCallback"));

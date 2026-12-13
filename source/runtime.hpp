@@ -173,6 +173,7 @@ namespace reshade
 		// Optional bridge ABI: typed, bounded live runtime configuration.
 		int bridge_config(unsigned action, const char *section, const char *key, unsigned *value);
 		int bridge_config_values(bool write, const char *section, const char *key, const char *const *values, size_t count, char *output, size_t *output_size);
+		int bridge_capture(unsigned action, unsigned mode, uint32_t *metadata, void *data, size_t capacity);
 		void load_config();
 		void save_config() const;
 
@@ -364,6 +365,12 @@ namespace reshade
 		bool _screenshot_post_save_command_hide_window = false;
 
 		bool _should_save_screenshot = false;
+#if RESHADE_ADDON
+		void bridge_capture_frame(bool before);
+		unsigned _bridge_capture_mode = 0, _bridge_capture_status = 0;
+		uint32_t _bridge_capture_meta[6] = {};
+		std::vector<uint8_t> _bridge_capture_before, _bridge_capture_after;
+#endif
 		std::atomic<bool> _last_screenshot_save_successful = true;
 		bool _screenshot_directory_creation_successful = true;
 		std::filesystem::path _last_screenshot_file;

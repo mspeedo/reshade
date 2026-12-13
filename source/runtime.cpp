@@ -748,6 +748,10 @@ void reshade::runtime::on_present()
 
 	_current_time = std::chrono::system_clock::now();
 
+	#if RESHADE_ADDON
+	bridge_capture_frame(true);
+	#endif
+
 	if (_should_save_screenshot && _screenshot_save_before && _effects_enabled && !_effects_rendered_this_frame)
 		save_screenshot("Before");
 
@@ -764,6 +768,10 @@ void reshade::runtime::on_present()
 			cmd_list->barrier(back_buffer_resource, api::resource_usage::render_target, api::resource_usage::present);
 		}
 	}
+
+	#if RESHADE_ADDON
+	bridge_capture_frame(false);
+	#endif
 
 	if (_should_save_screenshot)
 		save_screenshot(_screenshot_save_before ? "After" : nullptr);
@@ -1192,6 +1200,119 @@ extern "C" __declspec(dllexport) int ReShadeBridgeConfigValues(reshade::api::eff
 	const char *section, const char *key, const char *const *values, size_t count, char *output, size_t *output_size)
 {
 	return rt ? static_cast<reshade::runtime *>(rt)->bridge_config_values(write, section, key, values, count, output, output_size) : 0;
+}
+#endif
+
+// Separate one-shot bridge capture, not the native screenshot command:
+// no screenshot uniforms, preset writes, sound, post-save commands or GUI.
+int reshade::runtime::bridge_capture(unsigned action, unsigned mode, uint32_t *metadata, void *data, size_t capacity)
+{
+#if RESHADE_ADDON
+	if (action == 0) return 1;
+	if (action == 5)
+	{
+		_bridge_capture_mode = _bridge_capture_status = 0;
+		_bridge_capture_before.clear(); _bridge_capture_after.clear();
+		return 1;
+	}
+	if (action == 1)
+	{
+		if (mode < 1 || mode > 3 || _bridge_capture_status == 2 || is_loading()) return 0;
+		_bridge_capture_before.clear(); _bridge_capture_after.clear();
+		_bridge_capture_mode = mode; _bridge_capture_status = 2;
+		return 1;
+	}
+	if (action == 2)
+	{
+		if (_bridge_capture_status == 1 && metadata)
+			std::memcpy(metadata, _bridge_capture_meta, sizeof(_bridge_capture_meta));
+		return _bridge_capture_status;
+	}
+	if ((action == 3 || action == 4) && _bridge_capture_status == 1)
+	{
+		const auto &pixels = action == 3 ? _bridge_capture_before : _bridge_capture_after;
+		if (pixels.empty() || !data || capacity != pixels.size()) return 0;
+		std::memcpy(data, pixels.data(), pixels.size());
+		return 1;
+	}
+#endif
+	return 0;
+}
+#if RESHADE_ADDON
+void reshade::runtime::bridge_capture_frame(bool before)
+{
+	if (_bridge_capture_status != 2) return;
+	// External add-on rendering may already have modified the back buffer.
+	// Refuse to label a post-effect image as a genuine before-effects capture.
+	if (before && (_bridge_capture_mode & 1) && _effects_rendered_this_frame)
+	{
+		_bridge_capture_status = 3; return;
+	}
+	if (is_loading() || !_reload_required_effects.empty() || _should_save_screenshot)
+	{
+		_bridge_capture_status = 3; return;
+	}
+#if RESHADE_GUI
+	if (_show_overlay)
+	{
+		_bridge_capture_status = 3; return;
+	}
+#endif
+	if (!(_bridge_capture_mode & (before ? 1u : 2u)))
+	{
+		if (!before) _bridge_capture_status = 1;
+		return;
+	}
+	const api::format fmt = api::format_to_default_typed(_back_buffer_format, 0);
+	unsigned pixel_format = 0, color = 0, stride = 0;
+	switch (fmt)
+	{
+	case api::format::r10g10b10a2_unorm: pixel_format = 1; stride = 4; break;
+	case api::format::b10g10r10a2_unorm: pixel_format = 2; stride = 4; break;
+	case api::format::r16g16b16a16_float: pixel_format = 3; stride = 8; break;
+	case api::format::r8g8b8a8_unorm: pixel_format = 4; stride = 4; break;
+	case api::format::b8g8r8a8_unorm: pixel_format = 5; stride = 4; break;
+	default: _bridge_capture_status = 3; return;
+	}
+	switch (_back_buffer_color_space)
+	{
+	case api::color_space::hdr10_pq: color = 1; break;
+	case api::color_space::scrgb: color = 2; break;
+	case api::color_space::srgb: color = 3; break;
+	case api::color_space::hdr10_hlg: color = 4; break;
+	default: color = 0; break;
+	}
+	const uint64_t bytes = uint64_t(_width) * _height * stride;
+	if (!bytes || bytes > 128ull * 1024 * 1024)
+	{
+		_bridge_capture_status = 3; return;
+	}
+	const uint32_t meta[6] = {_width, _height, pixel_format, color, static_cast<uint32_t>(bytes), static_cast<uint32_t>(_frame_count)};
+	if (!before && (_bridge_capture_mode & 1) && std::memcmp(meta, _bridge_capture_meta, sizeof(meta)) != 0)
+	{
+		_bridge_capture_status = 3; return;
+	}
+	try
+	{
+		auto &pixels = before ? _bridge_capture_before : _bridge_capture_after;
+		pixels.resize(static_cast<size_t>(bytes));
+		if (!get_texture_data(_back_buffer_resolved != 0 ? _back_buffer_resolved : _swapchain->get_current_back_buffer(),
+			_back_buffer_resolved != 0 ? api::resource_usage::render_target : api::resource_usage::present,
+			pixels.data(), fmt))
+		{
+			_bridge_capture_status = 3; return;
+		}
+		std::memcpy(_bridge_capture_meta, meta, sizeof(meta));
+		if (!before) _bridge_capture_status = 1;
+	}
+	catch (...)
+	{
+		_bridge_capture_status = 3;
+	}
+}
+extern "C" __declspec(dllexport) int ReShadeBridgeCapture(reshade::api::effect_runtime *rt, unsigned action, unsigned mode, uint32_t *metadata, void *data, size_t capacity)
+{
+	return rt ? static_cast<reshade::runtime *>(rt)->bridge_capture(action, mode, metadata, data, capacity) : 0;
 }
 #endif
 
