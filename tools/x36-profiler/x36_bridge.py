@@ -57,6 +57,9 @@ REPORT_SETTINGS = [
 class BridgeError(Exception):
     pass
 
+class RestorationError(BridgeError):
+    pass
+
 class StopRequested(Exception):
     pass
 
@@ -673,6 +676,42 @@ def benchmark_decode_features(bits, render, output):
             "rendered_frame":bool(bits&16),"fg_multiplier":(bits>>8)&15,
             "render_resolution":dimensions(render),"output_resolution":dimensions(output)}
 
+def live_value(key,value):
+    return BENCH_LIVE_ENUMS[key].index(value) if key in BENCH_LIVE_ENUMS and isinstance(value,str) else int(value)
+
+def live_state_matches(state,requested):
+    return all(k in state and live_value(k,state[k])==live_value(k,v) for k,v in requested.items())
+
+def apply_live_transaction(send,read,wait,check,requested):
+    before=read()
+    original={key:before[key] for key in requested}
+    attempted=[]
+    def await_state(expected,cleanup=False):
+        deadline=time.monotonic()+15
+        while True:
+            if not cleanup:check()
+            if live_state_matches(read(),expected):return
+            if time.monotonic()>=deadline:raise BridgeError("Benchmark runtime state did not match request")
+            wait(.15)
+    try:
+        # Capture all originals first, then verify the combined result.
+        for key,value in requested.items():
+            check()
+            attempted.append(key)
+            if send(key,live_value(key,value))!=1:
+                raise BridgeError("Benchmark setting rejected")
+        await_state(requested)
+    except BaseException:
+        rollback_ok=True
+        for key in reversed(attempted):
+            try:
+                if send(key,live_value(key,original[key]))!=1:rollback_ok=False
+            except (BridgeError,OSError,ValueError):rollback_ok=False
+        try:await_state({key:original[key] for key in attempted},cleanup=True)
+        except (BridgeError,OSError,ValueError):rollback_ok=False
+        if not rollback_ok:raise RestorationError("Benchmark settings rollback not verified; session requires recovery")
+        raise
+
 def benchmark_read_state(hwnd):
     state=benchmark_decode(benchmark_message(hwnd,0))
     features=benchmark_message(hwnd,16)
@@ -853,7 +892,8 @@ def comparison_report(windows):
         drift=[x[key]["baseline_drift_ms"] for x in pairs]
         result[key]={"median_saving_ms":statistics.median(vals),"min_saving_ms":min(vals),
                      "max_saving_ms":max(vals),"max_baseline_drift_ms":max(drift),
-                     "all_pairs_improved":all(v>0 for v in vals)}
+                     "all_pairs_improved":all(v>0 for v in vals),
+                     "saving_exceeds_max_baseline_drift":abs(statistics.median(vals))>max(drift)}
     return {"pairs":pairs,"aggregate":result}
 
 def percentile(values, p):
@@ -909,10 +949,38 @@ def profile_report(folder, root):
         fps_stats["from_median_interval"]=1000.0/statistics.median(intervals)
         fps_stats["p01_low"]=1000.0/percentile(intervals,.99)
         fps_stats["p05_low"]=1000.0/percentile(intervals,.95)
-    report={"submitted":len(frames),"valid_without_overlay":len(valid),"statuses":dict(Counter(r["status"] for r in frames)),
+    meta=files["session.txt"].decode("utf-8-sig")
+    missing=re.search(r"^Present callbacks without target submission: (\d+)$",meta,re.M)
+    stop_reason=re.search(r"^Stop reason: (.+)$",meta,re.M)
+    settings_changed=bool(valid and any(any(r.get(k,"")!=valid[0].get(k,"") for k in REPORT_SETTINGS) for r in valid))
+    elapsed=[float(r["elapsed_ms"]) for r in valid if r.get("elapsed_ms")]
+    report={"capture_quality":{"missing_technique_submissions":int(missing.group(1)) if missing else None,
+                               "stop_reason":stop_reason.group(1) if stop_reason else None,
+                               "recorded_settings_changed":settings_changed,
+                               "last_sample_elapsed_ms":max(elapsed) if elapsed else None},
+            "submitted":len(frames),"valid_without_overlay":len(valid),"statuses":dict(Counter(r["status"] for r in frames)),
             "metrics_ms":metrics,"fps":fps_stats,"first_settings":{k:valid[0].get(k,"") for k in REPORT_SETTINGS} if valid else {},
             "last_settings":{k:valid[-1].get(k,"") for k in REPORT_SETTINGS} if valid else {}}
     return report,out.getvalue().encode(),files
+
+def validate_capture_quality(report,seconds,workload=None,fps_only=False):
+    q=report["capture_quality"]
+    if q["stop_reason"] not in (None,"capture ended"):
+        raise BridgeError("Capture ended prematurely; inspect profiler diagnostics")
+    if report["valid_without_overlay"]<2:
+        raise BridgeError("Insufficient valid timing samples")
+    if q["last_sample_elapsed_ms"] is not None and q["last_sample_elapsed_ms"]<seconds*800:
+        raise BridgeError("Capture shorter than requested measurement window")
+    if not fps_only and q["recorded_settings_changed"]:
+        raise BridgeError("Settings changed during capture")
+    # FG can legitimately produce presents without a shader submission,
+    # depending on interposer order. Report, rather than misclassify, those.
+    missing=q["missing_technique_submissions"]
+    if not fps_only and workload is not None and workload.get("fg_active") is False and missing is not None and missing>1:
+        raise BridgeError("Capture has missing target technique submissions")
+    q["fg_active_at_boundaries"]=workload.get("fg_active") if workload is not None else None
+    q["missing_submissions_warning"]=bool(missing and missing>1)
+    q["validated"]=True
 
 # Locally selected log only: no arbitrary remote filesystem read.
 LOG_HEADER=re.compile(r"^(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d:\d{3}\s+\[\s*\d+\]\s+\|\s*(ERROR|WARN(?:ING)?|INFO|DEBUG|FATAL)\s*\|\s*(.*)$")
@@ -1257,27 +1325,15 @@ class Session:
                 self.reset_benchmark_scene(hwnd)
             else:
                 if state["fixed_scene"]:raise BridgeError("Fixed scene; use benchmark_restart with new config")
-                for key,value in config.items():
-                    n=BENCH_LIVE_ENUMS[key].index(value) if key in BENCH_LIVE_ENUMS and type(value) is str else int(value)
-                    if benchmark_message(hwnd,BENCH_LIVE[key],n)!=1:
-                        raise BridgeError("Benchmark setting rejected")
-                    if key!="fullscreen" and "argv" not in self.benchmark_config:
-                        if key in BENCH_LIVE_ENUMS and type(value) is int and value<len(BENCH_LIVE_ENUMS[key]):
-                            self.benchmark_config[key]=BENCH_LIVE_ENUMS[key][value]
-                        elif key not in BENCH_LIVE_ENUMS:
-                            self.benchmark_config[key]=bool(value)
-                        else:self.benchmark_config[key]=value
-                # F11/Streamline resize is deferred to the render loop.
-                # Wait for the acknowledged state rather than failing before
-                # the resize command can take effect.
-                deadline=time.monotonic()+15
-                while True:
-                    self.check_stop()
-                    after=benchmark_read_state(hwnd)
-                    if all((BENCH_LIVE_ENUMS[k].index(after[k]) if k in BENCH_LIVE_ENUMS and type(v) is not str and after.get(k) in BENCH_LIVE_ENUMS[k] else after.get(k))==v for k,v in config.items()):break
-                    if time.monotonic()>=deadline:
-                        raise BridgeError("Benchmark runtime state did not match request")
-                    self.stop_event.wait(.15)
+                apply_live_transaction(lambda key,value:benchmark_message(hwnd,BENCH_LIVE[key],value),
+                    lambda:benchmark_read_state(hwnd),time.sleep,self.check_stop,config)
+                # Commit launch preferences only after all runtime values match.
+                if "argv" not in self.benchmark_config:
+                    for key,value in config.items():
+                        if key=="fullscreen":continue
+                        if key in BENCH_LIVE_ENUMS:
+                            self.benchmark_config[key]=BENCH_LIVE_ENUMS[key][live_value(key,value)]
+                        else:self.benchmark_config[key]=bool(value)
         return {"status":"ok","benchmark":self.benchmark_state()}
 
     def lease(self,cleanup=False):
@@ -1458,7 +1514,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":13,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":14,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1477,7 +1533,7 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -1643,7 +1699,7 @@ class Session:
                 if any(current.get(k) for k in ("hdr_stats","gpu_profile","inspection_zoom")):
                     raise BridgeError("Disable H/G diagnostics and reset zoom before comparisons")
                 return {k:v for k,v in current.items() if k not in
-                        ("reset_pending","rendered_frame","fg_active")}
+                        ("reset_pending","rendered_frame")}
             scene_workload=workload()
         staged_before_launch=prepared is not None
         original,candidate,isolated,resources=prepared if staged_before_launch else self.stage_pair(job)
@@ -1691,8 +1747,7 @@ class Session:
                     raise BridgeError("Captured the wrong effect")
                 if not report["valid_without_overlay"] or report["valid_without_overlay"]!=report["submitted"]:
                     raise BridgeError("Comparison window contains invalid or overlay samples; repeat with a stationary scene and closed overlay")
-                if report["first_settings"]!=report["last_settings"]:
-                    raise BridgeError("Settings changed during capture")
+                validate_capture_quality(report,seconds,scene_workload)
                 if windows and report["first_settings"]!=windows[0]["first_settings"]:
                     raise BridgeError("Comparison windows have different recorded settings")
                 report.update({"variant":label,"window":i+1,"shader_sha256":sha(original if label=="A" else candidate),
@@ -1706,7 +1761,7 @@ class Session:
         cases=[]
         try:
             if matrix is None and settings:
-                command="set_job" if scene_hwnd else "set"
+                command="set_job"
                 self.local(command+" "+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items()),timeout=10)
             self.local("pair_load_preloaded" if preloaded else "pair_load",timeout=125)
             if matrix is None:
@@ -1724,7 +1779,7 @@ class Session:
                     cases.append((name,case_job,windows,pending))
         finally:
             self.local("pair_end",timeout=15,cleanup=True)
-            if matrix is None and scene_hwnd and settings:self.local("restore_job",timeout=10,cleanup=True)
+            if matrix is None and settings:self.local("restore_job",timeout=10,cleanup=True)
             self.remove_candidate()
         # Restore A first, then optionally release GPU/display before any
         # timing uploads. Keep the process alive by default.
@@ -2157,6 +2212,7 @@ class Session:
                 return {"status":"ok","addon_connected":True,"technique_status":status,
                         "compare_supported":"precompiled_pair_v1" in tokens,
                         "pair_matrix_supported":"pair_matrix_v1" in tokens,
+                        "scoped_controls_supported":"scoped_controls_v1" in tokens,
                         "effects_set_supported":"effects_set_v1" in tokens,
                         "fps_profile_supported":"fps_profile_v1" in tokens,
                         "runtime_config_supported":"runtime_config_v1" in tokens,
@@ -2205,16 +2261,22 @@ class Session:
         if benchmark_test is not None and not fps_mode and "job_settings_v1" not in caps:
             raise BridgeError("Install matching persistent bridge profiler add-on")
         seconds=job.get("seconds",10);warm=job.get("warmup_ms",2000)
-        inline_applied=False
-        job_settings_applied=False
+        scoped=bool(settings or "effects_enabled" in job or job.get("techniques") or job.get("uniforms"))
+        if scoped and "scoped_controls_v1" not in caps:
+            raise BridgeError("Install matching profiler add-on for transactional test settings")
+        scope_started=False
         scene_workload=None
         succeeded=False
         try:
-            inline_applied=self.apply_inline_controls(job)
+            if scoped:
+                # Mark before the request so a lost acknowledgement still
+                # triggers idempotent cleanup. Session overrides stay intact.
+                scope_started=True
+                self.local("scope_begin",timeout=10)
+            self.apply_inline_controls(job)
             if settings:
-                command=("set_job " if benchmark_test is not None else "set ")+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items())
+                command="set "+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items())
                 self.local(command,timeout=10)
-                job_settings_applied=True
             if benchmark_test is not None:
                 hwnd=benchmark_window(self.child.pid)
                 if not hwnd:raise BridgeError("Benchmark main window not ready")
@@ -2224,7 +2286,7 @@ class Session:
                         raise BridgeError("Benchmark scene not ready")
                     if any(current.get(k) for k in ("hdr_stats","gpu_profile","inspection_zoom")):
                         raise BridgeError("Disable H/G diagnostics and reset zoom before tests")
-                    return {k:v for k,v in current.items() if k not in ("reset_pending","rendered_frame","fg_active")}
+                    return {k:v for k,v in current.items() if k not in ("reset_pending","rendered_frame")}
                 scene_workload=workload()
                 self.reset_benchmark_scene(hwnd)
                 print(f"Scene reset confirmed: {op}; warmup {warm} ms",flush=True)
@@ -2234,6 +2296,7 @@ class Session:
             report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
             if report["valid_without_overlay"]==0:
                 raise BridgeError("No valid gameplay timing samples")
+            validate_capture_quality(report,seconds,scene_workload,fps_only=fps_mode)
             if benchmark_test is not None:
                 if workload()!=scene_workload:raise BridgeError("Benchmark workload changed during test")
                 expected_effect="Effect: FPS_ONLY" if fps_mode else ("Effect: "+SHADER)
@@ -2247,20 +2310,15 @@ class Session:
                     raise BridgeError("Shader source changed during test")
             succeeded=True
         finally:
-            if self.benchmark is None or self.benchmark_running():
-                if job_settings_applied and benchmark_test is not None:
-                    try:self.local("restore_job",timeout=10,cleanup=not succeeded)
-                    except BridgeError:
-                        if succeeded:raise
-                if inline_applied:
-                    try:self.local("restore",timeout=10,cleanup=not succeeded)
-                    except BridgeError:
-                        if succeeded:raise
+            if scope_started and (self.benchmark is None or self.benchmark_running()):
+                try:self.local("scope_end",timeout=15,cleanup=True)
+                except (BridgeError,OSError) as exc:
+                    raise RestorationError("Test settings restoration not verified; session requires recovery") from exc
         base="results/"+self.session+"/"+str(job["id"])+"/"
         # Write summary first, so it remains accessible even if optional raw transfer fails.
         report.update({"status":"ok","shader_commit":commit,"shader_sha256":self.current_hash,
                        "requested_settings":settings,"technique_status":tech_status,
-                       "seconds":seconds,"warmup_ms":warm})
+                       "seconds":seconds,"warmup_ms":warm,"settings_scope_restored":scoped})
         if "effects_enabled" in job:report["requested_effects_enabled"]=job["effects_enabled"]
         if "techniques" in job:report["requested_techniques"]=job["techniques"]
         if "uniforms" in job:report["requested_uniforms"]=job["uniforms"]
@@ -2285,11 +2343,20 @@ class Session:
         last=0
         while not self.stop_event.is_set() and time.monotonic()<self.end:
             self.lease()
+            obj=None
             try:
                 obj=self.box.request()
                 job=validate_job(obj,self.session,last)
             except (BridgeError,ValueError,TypeError) as e:
                 print("Mailbox read/validation:",str(e),flush=True)
+                # Reject identifiable invalid requests rather than leaving
+                # the agent waiting indefinitely for a result.
+                if isinstance(obj,dict) and obj.get("session")==self.session and type(obj.get("id")) is int and last<obj["id"]<=1000000000:
+                    last=obj["id"];self.last_job=last
+                    path="results/"+self.session+"/"+str(last)+"/result.json"
+                    rejection={"status":"error","error_code":"INVALID_REQUEST","message":str(e) if isinstance(e,BridgeError) else "Invalid request payload","session":self.session,"id":last}
+                    self.box.put(path,json_bytes(rejection))
+                    self.publish("ready",last,result=path)
                 self.stop_event.wait(3);continue
             self.check_stop()
             if job:
@@ -2303,6 +2370,8 @@ class Session:
                 except (BridgeError,OSError,ValueError,KeyError) as e:
                     # Report only controlled error messages; never expose local filesystem paths.
                     result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__,**self.diagnostics()}
+                    result["error_code"]="RESTORATION_FAILED" if isinstance(e,RestorationError) else "OPERATION_FAILED"
+                    if isinstance(e,RestorationError):result["requires_local_inspection"]=True
                     print("Job failed:",result["message"],flush=True)
                 if job["op"] not in ("status","diagnostics","logs","benchmark_capabilities","finish"):
                     try:result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
@@ -2382,6 +2451,24 @@ class Session:
 
 def self_test():
     sid="a"*32
+    live={"taa":True,"ao":True}
+    def send_test(key,value):
+        if key=="taa" and value==0:return 0
+        live[key]=bool(value);return 1
+    try:apply_live_transaction(send_test,lambda:dict(live),lambda _:None,lambda:None,{"ao":False,"taa":False})
+    except BridgeError:pass
+    else:raise AssertionError("Rejected live transaction succeeded")
+    assert live=={"taa":True,"ao":True}
+    apply_live_transaction(send_test,lambda:dict(live),lambda _:None,lambda:None,{"ao":False})
+    assert live["ao"] is False
+    quality={"valid_without_overlay":120,"capture_quality":{"stop_reason":"capture ended","last_sample_elapsed_ms":1000,"recorded_settings_changed":False,"missing_technique_submissions":0}}
+    validate_capture_quality(quality,1,{"fg_active":False})
+    assert quality["capture_quality"]["validated"]
+    for delta in ({"stop_reason":"effect reloaded"},{"last_sample_elapsed_ms":100},{"recorded_settings_changed":True},{"missing_technique_submissions":3}):
+        bad=quality|{"capture_quality":quality["capture_quality"]|delta}
+        try:validate_capture_quality(bad,1,{"fg_active":False})
+        except BridgeError:pass
+        else:raise AssertionError("Invalid capture accepted")
     j={"session":sid,"id":1,"op":"test","shader_commit":"b"*40,"settings":{"EnableNeuralSharpen":True,"HDRSaturationPercent":120},"seconds":3}
     assert validate_job(j,sid,0)==j
     matrix={"session":sid,"id":2,"op":"test_matrix","shader_commit":"b"*40,"settings":{"Gain":1},"cases":[{"name":"off","settings":{"Gain":0}},{"name":"on","settings":{"Other":2}}],"close_after":True}
