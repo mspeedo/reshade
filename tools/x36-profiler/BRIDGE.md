@@ -172,7 +172,7 @@ explicit, narrowly scoped exception described below.
 
 ## Compiler diagnostics and recovery
 
-The mailbox opens even if the add-on is disconnected or no shader compiled. Select the local ReShade log at startup (auto-detected if possible). Compiler error records and warnings, including continuation lines, are uploaded initially and whenever the diagnostics change. The latest pointer is `x36-bridge/diagnostics.json`. A `diagnostics` job requests an immediate scan. A `reload` job optionally accepts `shader_commit` to install a revision and reload without profiling. If the technique is missing, ReShade reloads all effects without modifying any other shader files. Failed reloads remain installed until restore or another revision so their errors can be examined. The original file is backed up as before. Logs are bounded to the last 16 MiB and local path redaction is best effort. Use the private mailbox only.
+The mailbox opens even if the add-on is disconnected or no shader compiled. Select the local ReShade log at startup (auto-detected if possible). ReShade error and warning records (including multiline compiler and runtime messages), and filtered benchmark diagnostics, are uploaded initially and whenever the diagnostics change. The latest pointer is `x36-bridge/diagnostics.json`. A `diagnostics` job requests an immediate scan. A `reload` job optionally accepts `shader_commit` to install a revision and reload without profiling. If the technique is missing, ReShade reloads all effects without modifying any other shader files. Failed reloads remain installed until restore or another revision so their errors can be examined. The original file is backed up as before. Logs are bounded to the last 16 MiB and local path redaction is best effort. Use the private mailbox only.
 
 
 ## Batch / unattended prompts
@@ -625,3 +625,42 @@ Example (replace SESSION and use a monotonically increasing job ID):
   scene workload and closure status. Any failed measurement aborts the
   matrix and closes/restores the owned benchmark; partial captures remain in
   the local profiler output directory. No result upload occurs between captures.
+
+
+## Runtime and benchmark diagnostics (protocol 12)
+
+The bridge advertises `log_diagnostics_v2` and automatically provides diagnostic
+information to the agent without requiring the user to copy log messages.
+
+- ReShade: all recognized ERROR, FATAL, WARN and WARNING records, including
+  compiler continuation lines, resource creation and runtime errors.
+- Benchmark: selected errors/warnings and D3D12, DXGI, PSO, DLSS, FG,
+  Streamline, ray-tracing and device initialization context from the
+  locally captured `benchmark-launch.log`. Process exit information indicates
+  whether it had exited before bridge closure or was terminated by the bridge.
+- Discovery: a locally explicit `--log` remains authoritative. Otherwise the
+  bridge discovers recognized ReShade log filenames near the selected
+  executable (including control-only sessions), with the original shader
+  location as fallback, and rediscovers after recreation or rotation.
+- Incremental tracking: each operational job snapshots log offsets, identity
+  and boundary bytes before execution. Its result includes `job_diagnostics`
+  with new errors/warnings, a short preview, source counts, and per-job
+  diagnostic file links. A replaced or truncated log is read as a new log.
+  Matrix diagnostics are collected after all captures, not between windows.
+- On-demand: submit `{"session":"SESSION","id":26,"op":"logs"}` or the existing
+  `diagnostics` operation to retrieve the latest diagnostic pointer.
+  `x36-bridge/diagnostics.json` retains the legacy ReShade `files` field
+  and adds a `sources` map (ReShade and benchmark), previews and exit status.
+  The result also points to the latest per-job diagnostics report.
+- Privacy and bounds: no remote filenames, arbitrary filesystem reads, or
+  unrestricted stdout retrieval. Known local paths, mailbox tokens and common
+  credential/email patterns are redacted; filtering/redaction is best effort,
+  so use only a private mailbox. Each log scan is limited to 16 MiB and each
+  filtered output to approximately 256 KiB. Historical diagnostics and
+  per-job deltas are distinct. Log attribution is based on file changes,
+  not a proof of causality; delayed log writes or rotated-out records can
+  be missed. Windows process exit status is not a crash dump.
+
+Failed measurements retain the existing safe benchmark cleanup. The agent
+can inspect both the controlled error message and the new diagnostic report
+before choosing a retry or corrective change.
