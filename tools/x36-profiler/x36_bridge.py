@@ -502,13 +502,14 @@ def telemetry_summary(samples):
     # NVML's idle and application clock event bits do not necessarily imply
     # unwanted throttling. Report mask and specific thermal/power causes.
     if mask & 0x60:warnings.append("thermal_clock_event_observed")
-    if mask & 0x8:warnings.append("power_cap_clock_event_observed")
+    if mask & 0x4:warnings.append("power_cap_clock_event_observed")
+    if mask & 0x8:warnings.append("hardware_slowdown_event_observed")
     if mask & 0x80:warnings.append("external_power_brake_observed")
     return {"metrics":metrics,"clock_event_mask_union":mask if masks else None,"warnings":warnings}
 
 class TelemetryWindow:
-    def __init__(self,enabled,warmup_ms=0,reader_factory=NvmlReader):
-        self.enabled=enabled;self.warmup=warmup_ms/1000;self.factory=reader_factory
+    def __init__(self,enabled,warmup_ms=0,reader_factory=NvmlReader,duration=None):
+        self.enabled=enabled;self.warmup=warmup_ms/1000;self.factory=reader_factory;self.duration=duration
         self.stop=threading.Event();self.worker=None;self.samples=[];self.name=None;self.reason=None
         self.origin=None
     def start(self):
@@ -525,6 +526,7 @@ class TelemetryWindow:
             if self.stop.wait(max(0,self.origin+self.warmup-time.monotonic())):return
             while not self.stop.is_set() and len(self.samples)<64:
                 stamp=time.monotonic()
+                if self.duration is not None and stamp>=self.origin+self.warmup+self.duration:break
                 sample=reader.sample()
                 if sample:self.samples.append({"elapsed_ms":round((stamp-self.origin)*1000,1),**sample})
                 if self.stop.wait(max(0,stamp+1-time.monotonic())):break
@@ -542,6 +544,7 @@ class TelemetryWindow:
                 "sample_interval_ms":1000,"scope":"approximate local profile command interval after warmup",
                 "sample_count":len(samples),"samples":samples,**telemetry_summary(samples)}
         if self.worker is not None and self.worker.is_alive():result["warning"]="NVML worker did not finish promptly"
+        if self.reason and samples:result["partial_reason"]=self.reason
         if not samples:result["reason"]=self.reason or "No telemetry samples collected"
         return result
 
@@ -2093,7 +2096,9 @@ class Session:
         return original,candidate,isolated,resources
 
     def profile_local(self,command,seconds,warm,enabled,timeout,on_armed=None):
-        sampler=TelemetryWindow(enabled,warm)
+        if not enabled:
+            return Path(self.local(command,timeout=timeout,on_armed=on_armed)),{"requested":False}
+        sampler=TelemetryWindow(True,warm,duration=seconds)
         def armed():
             on_armed()
             sampler.start()
@@ -3128,12 +3133,18 @@ def self_test():
     try:validate_job(tjob|{"telemetry":1},sid,0)
     except BridgeError:pass
     else:raise AssertionError("Invalid telemetry flag accepted")
-    ts=telemetry_summary([{"graphics_clock_mhz":v,"clock_event_mask":m} for v,m in [(2500,0),(2500,8),(2200,32)]])
-    assert ts["metrics"]["graphics_clock_mhz"]["median"]==2500 and ts["clock_event_mask_union"]==40 and len(ts["warnings"])==3
+    ts=telemetry_summary([{"graphics_clock_mhz":v,"clock_event_mask":m} for v,m in [(2500,0),(2500,4),(2200,32)]])
+    assert ts["metrics"]["graphics_clock_mhz"]["median"]==2500 and ts["clock_event_mask_union"]==36 and len(ts["warnings"])==3
     assert TelemetryWindow(False).finish()=={"requested":False}
     absent=TelemetryWindow(True,reader_factory=lambda:SimpleNamespace(name=None,reason="unavailable",close=lambda:None))
     absent.start();absent.worker.join(2)
     assert absent.finish()["reason"]=="unavailable"
+    sampled=TelemetryWindow(True,reader_factory=lambda:SimpleNamespace(name="Mock GPU",reason=None,sample=lambda:{"graphics_clock_mhz":2500,"temperature_c":60},close=lambda:None))
+    sampled.start()
+    deadline=time.monotonic()+2
+    while not sampled.samples and time.monotonic()<deadline:time.sleep(.01)
+    observed=sampled.finish()
+    assert observed["available"] and observed["sample_count"]>=1 and observed["metrics"]["graphics_clock_mhz"]["median"]==2500 and not observed["adapter_match_verified"]
     plan={"session":sid,"id":1,"op":"test_plan","steps":[
         {"name":"DLAA","config":{"dlss":"dlaa"},"job":{"op":"fps","seconds":5}},
         {"name":"night","config":{"lighting":"night"},"job":{"op":"test_matrix","cases":[{},{}]}},
