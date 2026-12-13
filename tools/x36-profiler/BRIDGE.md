@@ -714,3 +714,45 @@ state, not merely the requested arguments. The equivalent raw argv mode is
 
 Authoritative source and fallback documentation:
 https://github.com/mspeedo/QD-OLED-APL-FIXER/tree/tools/shader-benchmark/tools/benchmark
+
+
+## Transactional testing and capture quality (protocol 14)
+
+The updated profiler advertises `scoped_controls_v1`. Every standalone
+`test` or `fps` job (including each matrix case) with inline controls
+or scalar settings opens a local undo scope before changing anything.
+Session-wide technique, uniform and global-effects overrides are preserved
+separately. All requested values are read back and checked again before and
+after the capture, including detection of an unexpected effect reload.
+The scope is restored on success, failed application, timeout or cancellation
+and can supersede an in-flight capture for cleanup. If restoration cannot be
+verified, the session reports RESTORATION_FAILED and ends for recovery.
+Temporary changes are not persisted to a preset. This is rollback-based
+transactional control, not a simultaneous atomic GPU update. No measurement
+starts while a batch is partly applied. Existing A/B pair cleanup is retained.
+
+`benchmark_set` snapshots all requested live settings, applies and verifies
+the entire update, and rolls back on rejection or readback mismatch. Stored
+launch preferences are updated only after successful combined readback.
+Explicit benchmark restarts still use the host's own parameter semantics.
+
+Each measurement now includes `capture_quality`: profiler stop reason,
+missing target submissions, last sample time, recorded-setting consistency,
+FG state at the measurement boundaries and validation outcome. Premature
+captures, fewer than two valid samples, captures ending before 80% of the
+requested window, or changes in recorded settings are rejected. More than
+one missing target submission without active FG is rejected in benchmark
+GPU timing; with FG it is reported as a warning because interposer behavior
+can differ. Benchmark workload comparisons include FG activity at the
+boundaries. This is not continuous FG or GPU clock monitoring. Scope
+verification covers requested overrides at the boundaries; legacy CSV
+columns still cover the known X36 settings throughout the capture.
+A/B results report whether the median saving exceeds the maximum observed
+adjacent baseline drift, a heuristic rather than a confidence interval.
+
+An identifiable invalid request for the active session now returns an
+INVALID_REQUEST result with its job ID instead of only logging locally.
+Operational errors use OPERATION_FAILED or RESTORATION_FAILED. This does
+not yet implement a durable queue or retryable result outbox. The runtime
+configuration API still reports native stored INI values; full config/preset
+transactions and generic continuous runtime telemetry are future work.
