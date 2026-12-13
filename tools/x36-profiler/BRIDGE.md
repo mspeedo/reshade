@@ -811,3 +811,51 @@ agents can submit consecutive captures with different scoped settings, each
 with reset and warmup. Same-frame before/after capture is distinct from
 matching two separate shader revisions. Live validation is required for
 specific DLSS/FG/native ReShade configurations.
+
+
+## Universal technique profiling and runtime discovery (protocol 16)
+
+Use `reshade_capabilities` to discover the connected runtime/add-on's actual
+versioned operation capabilities. Use paginated `techniques` and `uniforms`
+to discover installed compiled effects, then `uniform_metadata` to read a
+specific editable uniform's current values, shape, type and available standard
+UI annotations (label, category, tooltip, type, items, min/max/step). Optional
+`index` selects an array element. UI ranges are advisory, not bridge policy.
+Source-driven special uniforms are not editable and remain excluded.
+
+```json
+{"session":"SESSION","id":31,"op":"uniform_metadata","effect":"Example.fx","uniform":"Gain"}
+```
+
+Profile an arbitrary loaded technique, without depending on the X36 name,
+uniform schema or source repository:
+
+```json
+{"session":"SESSION","id":32,"op":"profile","target":{"effect":"Example.fx","technique":"ExampleTechnique"},"seconds":5,"warmup_ms":2000,"techniques":[{"effect":"Example.fx","technique":"ExampleTechnique","enabled":true}],"uniforms":[{"effect":"Example.fx","uniform":"Gain","values":[0.5]}]}
+```
+
+Requires `generic_profile_v1` from the connected instrumented runtime/add-on.
+The requested technique must be loaded, enabled, and render on the default
+runtime permutation. Other enabled techniques are not automatically disabled;
+their work can influence the selected technique's measured time. The existing
+timestamp callback selects the requested target and reports actual technique
+and pass timings, using no new GPU timing implementation. Duplicate pass names
+are distinguished by their pass index. Results verify the requested target,
+editable target-uniform values, all technique enabled states and reload
+generation at the measurement boundaries. A CSV snapshot of editable target
+uniform elements is included even without raw timing files. Source-driven
+uniforms and transient changes between boundaries are not tracked. Catalog
+snapshots are bounded to 4096 uniform elements and 4096 techniques.
+
+Benchmark-mode profiling can launch the owned benchmark or reuse it. Scene
+reset, warmup, scoped overrides, restoration, close_after and timing quality
+checks are shared with test/fps. `test_matrix` also accepts `mode:"profile"`
+with a common `target` and per-case inline technique/uniform controls. Generic
+profiling does not accept the legacy X36-specific `settings` or
+`shader_commit` fields. Existing X36 test and compare paths remain unchanged.
+
+This is single-technique GPU profiling, not simultaneous whole-chain timing.
+For multiple techniques, measure separate targets with matched workload; do
+not assume separately measured times sum to the full-chain wall time.
+Generic package deployment, preset/preprocessor controls and whole-chain
+instrumentation are separate future work.
