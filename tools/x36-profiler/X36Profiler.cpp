@@ -84,6 +84,10 @@ struct LocalControl {
     UniformChanges sessionOriginal;
     std::map<TechniqueKey,bool> sessionTechniques;
     bool sessionEffectsCaptured=false,sessionEffectsState=true;
+    UniformChanges scopeExpected;
+    std::map<TechniqueKey,bool> scopeTechniques;
+    bool scopeEffectsSet=false,scopeEffectsState=true;
+    uint64_t scopeGeneration=0;
     bool pair=false,pairInvalid=false,pairPreparing=false;
     char variant='A';
     PairUniforms pairSettings,pairMatrixOriginal;
@@ -572,6 +576,7 @@ static bool universalControl(effect_runtime* rt,LocalControl& c,const std::strin
         rt->set_effects_state(enabled!=0);
         const bool ok=rt->get_effects_state()==(enabled!=0);
         if(!ok)rt->set_effects_state(previous);
+        else if(c.scoped){c.scopeEffectsSet=true;c.scopeEffectsState=enabled!=0;}
         respond(c,ok,ok?"ReShade control applied":"ReShade control readback mismatch");return true;
     }
     if(op!="techniques"&&(!(in>>encoded)||!unhexName(encoded,effect))){
@@ -617,6 +622,7 @@ static bool universalControl(effect_runtime* rt,LocalControl& c,const std::strin
         rt->set_technique_state(h,enabled!=0);
         const bool ok=rt->get_technique_state(h)==(enabled!=0);
         if(!ok)rt->set_technique_state(h,previous);
+        else if(c.scoped)c.scopeTechniques[TechniqueKey{effect,name}]=enabled!=0;
         respond(c,ok,ok?"ReShade control applied":"ReShade control readback mismatch");return true;
     }
     uint32_t index=0;
@@ -638,6 +644,7 @@ static bool universalControl(effect_runtime* rt,LocalControl& c,const std::strin
     c.original.emplace(key,old);
     const bool ok=writeUniform(rt,key,next);
     if(!ok)writeUniform(rt,key,old);
+    else if(c.scoped)c.scopeExpected[key]=next;
     respond(c,ok,ok?"ReShade control applied":"ReShade control readback mismatch");return true;
 }
 static bool allMeasurementTechniquesDisabled(effect_runtime* rt) {
@@ -671,6 +678,18 @@ static bool endMeasurement(effect_runtime* rt,LocalControl& c) {
 }
 // A test scope owns its own undo journal. The surrounding session's
 // original values remain intact, even if a test overrides the same uniform.
+static bool verifyScope(effect_runtime* rt,const LocalControl& c) {
+    if(!c.scoped||c.reloadGeneration!=c.scopeGeneration)return false;
+    for(const auto& item:c.scopeExpected){
+        UniformValue current;
+        if(!readUniform(rt,item.first,current)||!sameUniformShape(current,item.second)||current.values!=item.second.values)return false;
+    }
+    for(const auto& item:c.scopeTechniques){
+        const auto h=rt->find_technique(item.first.first.c_str(),item.first.second.c_str());
+        if(!h.handle||rt->get_technique_state(h)!=item.second)return false;
+    }
+    return !c.scopeEffectsSet||rt->get_effects_state()==c.scopeEffectsState;
+}
 static bool endScope(effect_runtime* rt,LocalControl& c) {
     if(!c.scoped)return true;
     bool ok=restoreJobSettings(rt,c);
@@ -687,6 +706,7 @@ static bool endScope(effect_runtime* rt,LocalControl& c) {
     c.originalEffectsCaptured=c.sessionEffectsCaptured;
     c.originalEffectsState=c.sessionEffectsState;
     c.sessionEffectsCaptured=false;c.scoped=false;
+    c.scopeExpected.clear();c.scopeTechniques.clear();c.scopeEffectsSet=false;
     return true;
 }
 static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
@@ -1150,7 +1170,13 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         c.sessionOriginal.swap(c.original);c.sessionTechniques.swap(c.originalTechniques);
         c.sessionEffectsCaptured=c.originalEffectsCaptured;c.sessionEffectsState=c.originalEffectsState;
         c.originalEffectsCaptured=false;c.scoped=true;
+        c.scopeExpected.clear();c.scopeTechniques.clear();c.scopeEffectsSet=false;c.scopeGeneration=c.reloadGeneration;
         respond(c,true,"Job scope opened");return;
+    }
+    if(op=="scope_verify"){
+        std::string extra;
+        const bool ok=!(in>>extra)&&verifyScope(rt,c);
+        respond(c,ok,ok?"Job settings verified":"Job scope changed unexpectedly");return;
     }
     if(op=="scope_end"){
         std::string extra;
@@ -1383,6 +1409,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 respond(c,false,"Setting readback mismatch");return;
             }
         }
+        if(c.scoped)for(const auto& item:changes)c.scopeExpected[item.first]=item.second;
         respond(c,true,"Settings applied and verified");return;
     }
     if(op=="profile_phase"){
