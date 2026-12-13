@@ -383,13 +383,13 @@ Ordinary game compares remain time-based without scene reset.
 The bridge reports the failing local operation and allowlisted profiler error
 reason, without forwarding arbitrary local responses.
 
-Start/restart config fields (omitted fields retain the previous configuration):
+Start/restart config examples (omitted fields retain the previous configuration). **For authoritative options, query the installed executable as described under Benchmark capability discovery below.** These examples are not a validation schema:
 
 - mode: pq, scrgb, sdr; width: 640–7680 or 0; height: 480–4320 or 0 (0 automatic monitor-relative size); fps: 0–1000 (0 uncapped);
   peak_nits: 100–10000; camera: pan, static; lighting: sunset, daylight, night.
 - dlss: off, dlaa, quality, balanced, performance, ultraperformance; framegen: 1–6
   (1 off; hardware and runtime support determine which modes actually work);
-  rt: off, medium, high, pathtraced (DXR 1.1 ray tracing / path tracing tier).
+  rt: off, high, pathtraced (aliases pt/ultra, DXR 1.1 ray tracing / path tracing tier).
 - Boolean: taa, ao, bloom, balloons, artifact_stress, patterns, hdr_stats,
   gpu_profile, paused, flush_l2, fullscreen, fixed_scene_step, legacy_cloud_shader,
   legacy_cloud_motion. The last three are restart-only diagnostic options;
@@ -664,3 +664,53 @@ information to the agent without requiring the user to copy log messages.
 Failed measurements retain the existing safe benchmark cleanup. The agent
 can inspect both the controlled error message and the new diagnostic report
 before choosing a retry or corrective change.
+
+
+## Benchmark capability discovery (protocol 13)
+
+**AI agents: read the actual installed benchmark capability manifest before
+selecting launch options.** Do not infer the available options from an older
+bridge manual or from a newer source checkout than the installed executable.
+
+The bridge publishes `x36-bridge/benchmark-capabilities.json` when a benchmark
+session starts. Check its `session` matches the current status. Refresh/query:
+
+```json
+{"session":"SESSION","id":27,"op":"benchmark_capabilities"}
+```
+
+This works whether the owned benchmark is running or stopped. The bridge
+uses the selected local executable's side-effect-free `--capabilities` command.
+It checks for the embedded protocol marker before launching so older binaries
+that ignore unknown flags are never accidentally started. The result is cached
+against the executable's file identity, size and modification time. The query
+is not a render launch, does not alter settings, and does not reset or stop
+the running benchmark. Older builds report `available:false`; consult the
+README for their specific build or ask for an updated executable.
+
+The manifest includes each CLI flag, value type, accepted values, default,
+backend, scope, description and `available_in_build`, plus live IPC metadata.
+It is produced by the benchmark's shared CLI catalog. It is **not** a bridge
+allowlist, and does not confirm GPU/driver/SDK support or actual runtime
+activation. Use `benchmark_status` telemetry and diagnostics after launch.
+Options marked offline/local-only/diagnostic are not ordinary interactive
+performance settings. Remote path and execution safety restrictions still
+apply. Live commands must be supported by the host and bridge IPC version;
+new launch options need no bridge code update.
+
+Example, DLAA with 4x frame generation:
+
+```json
+{"session":"SESSION","id":28,"op":"benchmark_start","config":{"mode":"pq","dlss":"dlaa","framegen":4}}
+```
+
+On hardware without official MFG support, if the installed host advertises
+`--mfg-unlocker` and the user has explicitly authorized and independently
+installed the required third-party module, include `"mfg_unlocker":true`.
+Do not silently enable or install it. Verify actual FG multiplier and active
+state, not merely the requested arguments. The equivalent raw argv mode is
+`{"argv":["--mode","pq","--dlss","dlaa","--framegen","4"]}`; add
+`"--mfg-unlocker"` only under the same conditions.
+
+Authoritative source and fallback documentation:
+https://github.com/mspeedo/QD-OLED-APL-FIXER/tree/tools/shader-benchmark/tools/benchmark
