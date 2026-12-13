@@ -562,6 +562,9 @@ static bool universalControl(effect_runtime* rt,LocalControl& c,const std::strin
     }
     std::string effect,name,encoded,extra;
     if(configOp){
+        if(op!="config_get"&&op!="config_read"&&bridgeCompilePreset&&bridgeCompilePreset(rt,8,nullptr,nullptr,0,nullptr,nullptr)!=1){
+            respond(c,false,"Clear temporary preprocessor definitions before configuration changes");return true;
+        }
         if(!bridgeConfig){respond(c,false,"Matching runtime configuration ABI required");return true;}
         if(op!="config_get"&&op!="config_read"&&(c.scoped||!c.original.empty()||!c.originalTechniques.empty()||c.originalEffectsCaptured)){
             respond(c,false,"Restore temporary ReShade overrides before configuration changes");return true;
@@ -1236,7 +1239,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             if(c.action=="compile_recovery_wait"){
                 respond(c,false,result==1?"Compilation failed; previous saved state restored":"Compilation failed; restoration not verified");return;
             }
-            if(result==1){
+            if(result==1&&(c.action!="compile_wait"||bridgeCompilePreset(rt,9,nullptr,nullptr,0,nullptr,nullptr)==1)){
                 respond(c,true,c.action=="preset_wait"?"Preset loaded and effects reloaded":c.action=="compile_clear_wait"?"Temporary definitions cleared and effects reloaded":"Temporary definitions compiled");return;
             }
             if(c.action=="compile_clear_wait"){
