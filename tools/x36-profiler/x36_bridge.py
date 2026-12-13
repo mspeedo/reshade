@@ -2372,6 +2372,16 @@ class Session:
                 raise
         return self.execute_job(job)
 
+    def plan_diagnostics(self,checkpoint,buffer,path):
+        try:
+            sources,payloads,exit_info=self.diagnostic_snapshot(checkpoint)
+            report={"sources":sources,"benchmark_exit":exit_info,"scope":"new_since_step_start"}
+            for source,payload in payloads.items():
+                if payload:sources[source]["files"]=buffer.upload(path+source+"-diagnostics.txt",payload)
+            return report
+        except (BridgeError,OSError,ValueError):
+            return {"available":False,"message":"Step diagnostic collection unavailable"}
+
     def test_plan(self,job):
         if self.benchmark is None or self.colourspace is not None or self.control_only:
             raise BridgeError("Test plan requires locally authorized benchmark mode")
@@ -2388,7 +2398,7 @@ class Session:
         root=Session.result_root(self,job)
         original_box=self.box
         buffer=PlanBuffer(original_box,root+"steps/")
-        results=[];failure=None;active_index=0
+        results=[];failure=None;active_index=0;checkpoint=None
         generation=self.benchmark_launch_generation
         self.box=buffer
         try:
@@ -2396,6 +2406,7 @@ class Session:
                 active_index=i
                 self.check_stop()
                 self.plan_step_root=root+f"steps/{i}/"
+                checkpoint=self.diagnostic_checkpoint()
                 running=self.benchmark_running()
                 current=dict(self.benchmark_config)
                 desired=merge_benchmark_config(current,config)
@@ -2427,6 +2438,7 @@ class Session:
                         try:self.execute_job({"op":"preprocessor_clear"})
                         except (BridgeError,OSError) as exc:
                             raise RestorationError("Plan compile override restoration not verified") from exc
+                report["step_diagnostics"]=Session.plan_diagnostics(self,checkpoint,buffer,self.plan_step_root)
                 report.update({"name":name,"index":i,"transition":transition,
                                "requested_config":config,"effective_launch_config":dict(self.benchmark_config),
                                "temporary_preprocessor":preprocessor})
@@ -2443,6 +2455,8 @@ class Session:
             try:self.close_benchmark_and_restore()
             except (BridgeError,OSError):
                 failure["error_code"]="RESTORATION_FAILED"
+            if checkpoint is not None and self.plan_step_root is not None:
+                failure["step_diagnostics"]=Session.plan_diagnostics(self,checkpoint,buffer,self.plan_step_root)
         except BaseException:
             self.close_benchmark_and_restore()
             raise
@@ -2919,6 +2933,7 @@ class Session:
         print("Session closed. No more remote operations.",flush=True)
 
 def self_test():
+    from types import SimpleNamespace
     sid="a"*32
     plan={"session":sid,"id":1,"op":"test_plan","steps":[
         {"name":"DLAA","config":{"dlss":"dlaa"},"job":{"op":"fps","seconds":5}},
@@ -2947,6 +2962,52 @@ def self_test():
     assert not writes
     deferred.flush()
     assert writes==[("steps/1/timings.csv",b"sample\n")]
+    # Exercise the actual orchestration method without a GPU or mailbox.
+    events=[]
+    fake=SimpleNamespace(benchmark=object(),colourspace=None,control_only=False,session=sid,
+        benchmark_config=dict(BENCH_DEFAULTS),benchmark_launch_generation=0,child=None,
+        plan_step_root=None,check_stop=lambda:None,diagnostic_checkpoint=lambda:{},
+        diagnostic_snapshot=lambda checkpoint:({}, {}, None))
+    fake.box=SimpleNamespace(put=lambda name,data:events.append(("upload",name)))
+    fake.benchmark_running=lambda:fake.child is not None
+    fake.local=lambda *a,**k:"compile_preset_v1"
+    fake.benchmark_state=lambda:{"runtime":{"fixed_scene":False}}
+    def plan_launch(job):
+        fake.benchmark_config=merge_benchmark_config(fake.benchmark_config,job.get("config",{}))
+        if job["op"]=="benchmark_start":
+            fake.benchmark_launch_generation+=1
+            fake.child=SimpleNamespace(pid=fake.benchmark_launch_generation)
+        events.append((job["op"],fake.child.pid))
+        return {"benchmark":{"addon_connected":True}}
+    fake.benchmark_execute=plan_launch
+    fake.wait_addon_ready=lambda:None
+    fake.execute_job=lambda job:events.append((job["op"],fake.child.pid)) or {"status":"ok"}
+    def plan_close():
+        events.append(("close",fake.child.pid if fake.child else None))
+        fake.child=None
+    fake.close_benchmark_and_restore=plan_close
+    def plan_run(job):
+        if not fake.benchmark_running():plan_launch({"op":"benchmark_start","config":job.get("config",{})})
+        events.append(("capture",fake.child.pid))
+        fake.box.put(Session.result_root(fake,job)+"timings.csv",b"sample")
+        return {"status":"ok","benchmark_pid":fake.child.pid}
+    fake.execute=plan_run
+    full_plan=plan|{"steps":plan["steps"]+[{"name":"new FG","config":{"framegen":4},"job":{"op":"fps"}}]}
+    report=Session.test_plan(fake,full_plan)
+    assert report["status"]=="ok" and report["benchmark_launches"]==2 and report["benchmark_closed"]
+    assert [s["transition"] for s in report["steps"]]==["start","live","reuse","restart"]
+    assert [e[1] for e in events if e[0]=="capture"]==[1,1,1,2]
+    assert ("preprocessor_set",1) in events and ("preprocessor_clear",1) in events
+    assert max(i for i,e in enumerate(events) if e[0]=="capture")<min(i for i,e in enumerate(events) if e[0]=="upload")
+    events.clear();fake.benchmark_config=dict(BENCH_DEFAULTS)
+    def failing_plan(job):
+        if job["op"]=="test_matrix":raise BridgeError("mock failed capture")
+        return plan_run(job)
+    fake.execute=failing_plan
+    failed=Session.test_plan(fake,plan)
+    assert failed["status"]=="error" and failed["step"]==2 and failed["completed_steps"]==1 and failed["benchmark_closed"]
+    assert not any(e[0]=="preprocessor_set" for e in events)
+    assert any(e[0]=="upload" and e[1].endswith("steps/1/result.json") for e in events)
     compile_job={"session":sid,"id":1,"op":"preprocessor_set","effect":"Example.fx","definitions":{"FEATURE":"1","SCALE":"(2.0 + 1.0)"}}
     assert validate_job(compile_job,sid,0)==compile_job
     assert control_command(compile_job).startswith("preprocessor_set 4578616d706c652e6678 2 ")
