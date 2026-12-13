@@ -137,7 +137,7 @@ class AgentClient:
         return {"available":True,"encoding":"base64","data":base64.b64encode(data[offset:end]).decode("ascii"),
                 "offset":offset,"next_offset":end if end<len(data) else None,"size":len(data)}
 
-def mcp_server(client):
+def build_mcp_server(client):
     # Optional official SDK; the bridge and ordinary CLI are stdlib-only.
     try:from mcp.server.fastmcp import FastMCP
     except ImportError:raise BridgeError("Install the optional MCP Python SDK in the agent environment") from None
@@ -170,9 +170,12 @@ def mcp_server(client):
     def artifact(job_id: int,path: str,offset: int=0,length: int=32768) -> dict:
         """Read a bounded base64 byte range of a result artifact from the selected job."""
         return client.artifact(job_id,path,offset,length)
-    server.run(transport="stdio")
+    return server
 
-def self_test():
+def mcp_server(client):
+    build_mcp_server(client).run(transport="stdio")
+
+def self_test(check_mcp=False):
     from types import SimpleNamespace
     sid="a"*32
     status={"session":sid,"state":"ready","last_job":0,"bridge_protocol":BRIDGE_PROTOCOL}
@@ -211,6 +214,15 @@ def self_test():
     try:c.submit(4,{"op":"status"})
     except BridgeError:pass
     else:raise AssertionError("Stale session accepted")
+    if check_mcp:
+        import asyncio
+        server=build_mcp_server(c)
+        async def verify_tools():
+            tools=await server.list_tools()
+            assert {tool.name for tool in tools}=={"discover","submit","status","progress","result","cancel","artifact"}
+            submit=next(tool for tool in tools if tool.name=="submit")
+            assert set(submit.inputSchema["properties"])=={"job_id","job"}
+        asyncio.run(verify_tools())
     print("Agent client tests passed")
 
 def main():
@@ -218,6 +230,7 @@ def main():
     parser.add_argument("--repo",default=os.environ.get("X36_BRIDGE_REPO"))
     parser.add_argument("--session",default=os.environ.get("X36_BRIDGE_SESSION"))
     parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--check-mcp",action="store_true",help="Include optional MCP SDK tool registration in self-test")
     parser.add_argument("command",nargs="?",choices=("discover","status","submit","progress","result","cancel","artifact","mcp"))
     parser.add_argument("--id",type=int)
     parser.add_argument("--job",help="JSON operation object without session/id; '-' reads stdin")
@@ -225,7 +238,7 @@ def main():
     parser.add_argument("--offset",type=int,default=0)
     parser.add_argument("--length",type=int,default=32768)
     args=parser.parse_args()
-    if args.self_test:self_test();return
+    if args.self_test:self_test(args.check_mcp);return
     token=os.environ.get("X36_BRIDGE_TOKEN")
     if not args.repo or not valid_session(args.session) or not token or not args.command:
         raise BridgeError("Set repo, explicit session and X36_BRIDGE_TOKEN in the agent environment")
