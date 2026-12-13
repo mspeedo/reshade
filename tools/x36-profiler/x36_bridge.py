@@ -398,7 +398,7 @@ def validate_job(obj, session, last):
             validate_benchmark_config(obj.get("config",{}),live=op=="benchmark_set")
         if set(obj)-allowed:raise BridgeError("Unknown benchmark job fields")
         return obj
-    if op not in ("status", "test", "fps", "restore", "finish", "diagnostics", "reload", "compare", "colourspace_restart"):
+    if op not in ("status", "test", "fps", "restore", "finish", "diagnostics", "logs", "reload", "compare", "colourspace_restart"):
         raise BridgeError("Unsupported operation")
     if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config", "close_after", "effects_enabled", "techniques", "uniforms"}:
         raise BridgeError("Unknown job fields")
@@ -849,42 +849,158 @@ def profile_report(folder, root):
     return report,out.getvalue().encode(),files
 
 # Locally selected log only: no arbitrary remote filesystem read.
-LOG_HEADER=re.compile(r"^(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d:\d{3}\s+\[\s*\d+\]\s+\|\s*(ERROR|WARN|INFO|DEBUG)\s*\|\s*(.*)$")
-def compiler_diagnostics(data):
-    """Keep complete error records, including multiline compiler output, and compiler warnings."""
+LOG_HEADER=re.compile(r"^(?:\d{4}-\d\d-\d\dT)?\d\d:\d\d:\d\d:\d{3}\s+\[\s*\d+\]\s+\|\s*(ERROR|WARN(?:ING)?|INFO|DEBUG|FATAL)\s*\|\s*(.*)$")
+LOG_NAMES=("ReShade.log","ReShade.log[0-9]*","dxgi.log","d3d11.log","d3d12.log","d3d9.log","opengl32.log","vulkan.log")
+LOG_SCAN_LIMIT=16*1024*1024
+LOG_OUTPUT_LIMIT=256*1024
+BENCH_ERROR=re.compile(r"\b(?:error|fatal|exception|crash(?:ed)?|fail(?:ed|ure|ing)?|device.removed|device.hung|out.of.memory|not supported|could not|cannot|invalid argument|assertion|0x8[0-9a-f]{7})\b",re.I)
+BENCH_WARN=re.compile(r"\b(?:warn(?:ing)?|fallback|disabled|unavailable|unsupported)\b",re.I)
+BENCH_CONTEXT=re.compile(r"\b(?:D3D12|DXGI|PSO|DLSS|Streamline|frame generation|framegen|ray tracing|DXR|swapchain|GPU|adapter|ReShade)\b",re.I)
+
+def log_records(data,source,include_context=True):
+    """Filter relevant records only, retaining multiline ReShade diagnostics."""
+    if source=="reshade":
+        records=[];current=None
+        for line in data.splitlines():
+            m=LOG_HEADER.match(line)
+            if m:
+                if current is not None:records.append(current)
+                level=m.group(1)
+                current=["warning" if level.startswith("WARN") else "error" if level in ("ERROR","FATAL") else "info",line]
+            elif current is not None:
+                current[1]+="\n"+line
+        if current is not None:records.append(current)
+        return [(level,text) for level,text in records if level in ("warning","error")]
     records=[]
-    current=None
     for line in data.splitlines():
-        m=LOG_HEADER.match(line)
-        if m:
-            if current is not None:records.append(current)
-            current=[m.group(1),m.group(2),line]
-        elif current is not None:
-            current[2]+="\n"+line
-        elif line.strip():
-            # A bounded tail may begin inside an error block; retain it explicitly.
-            current=["ERROR","leading continuation",line]
-    if current is not None:records.append(current)
-    selected=[r[2] for r in records if r[0]=="ERROR" or
-              (r[0]=="WARN" and re.search(r"compil|shader|effect|preprocess|error",r[1],re.I))]
-    return ("\n\n".join(selected)+"\n") if selected else "No compiler errors or compiler warnings found in selected log.\n"
+        if BENCH_ERROR.search(line):level="error"
+        elif BENCH_WARN.search(line):level="warning"
+        elif include_context and BENCH_CONTEXT.search(line):level="info"
+        else:continue
+        records.append((level,line))
+    return records
+
+def compiler_diagnostics(data):
+    records=log_records(data,"reshade")
+    return ("\n\n".join(text for _,text in records)+"\n") if records else "No ReShade errors or warnings found in selected log.\n"
+
+def log_candidates(directories):
+    paths=[]
+    for directory in directories:
+        if directory is None:continue
+        for pattern in LOG_NAMES:
+            try:
+                for path in directory.glob(pattern):
+                    try:
+                        check_local(path)
+                        st=path.stat()
+                        if stat.S_ISREG(st.st_mode):paths.append((st.st_mtime_ns,path))
+                    except (OSError,BridgeError):pass
+            except OSError:pass
+    return list(dict.fromkeys(path for _,path in sorted(paths,key=lambda v:v[0],reverse=True)))[:32]
 
 def discover_log(shader):
-    candidates=[]
-    for parent in list(shader.parents)[:5]:
-        for pattern in ("ReShade.log","ReShade.log[0-9]*","dxgi.log","d3d11.log","d3d12.log"):
-            for p in parent.glob(pattern):
-                try:
-                    if p.is_file():candidates.append((p.stat().st_mtime,p))
-                except OSError:pass
-    return max(candidates,key=lambda x:x[0])[1] if candidates else None
+    candidates=log_candidates(list(shader.parents)[:5])
+    return candidates[0] if candidates else None
+
+def process_image_path(pid):
+    # Query only the locally selected process; no shell or process memory read.
+    if not pid or os.name!="nt":return None
+    import ctypes as c
+    from ctypes import wintypes as w
+    kernel=c.WinDLL("kernel32",use_last_error=True)
+    kernel.OpenProcess.argtypes=[w.DWORD,w.BOOL,w.DWORD];kernel.OpenProcess.restype=w.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes=[w.HANDLE,w.DWORD,w.LPWSTR,c.POINTER(w.DWORD)]
+    kernel.QueryFullProcessImageNameW.restype=w.BOOL
+    kernel.CloseHandle.argtypes=[w.HANDLE]
+    handle=kernel.OpenProcess(0x1000,False,pid)
+    if not handle:return None
+    try:
+        buf=c.create_unicode_buffer(32768);size=w.DWORD(len(buf))
+        if kernel.QueryFullProcessImageNameW(handle,0,buf,c.byref(size)):return Path(buf.value)
+    finally:kernel.CloseHandle(handle)
+    return None
+
+def log_cursor(path):
+    try:
+        with check_local(path).open("rb") as f:
+            st=os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):return None
+            size=st.st_size
+            head=f.read(min(size,256))
+            f.seek(max(0,size-256));tail=f.read(min(size,256))
+            return (st.st_dev,st.st_ino,size,head,tail,st.st_mtime_ns)
+    except (OSError,BridgeError):return None
+
+def read_log_slice(path,previous=None,force_new=False):
+    """Read appended bytes, or a bounded tail after truncation/replacement."""
+    with check_local(path).open("rb") as f:
+        st=os.fstat(f.fileno());size=st.st_size
+        if not stat.S_ISREG(st.st_mode):raise BridgeError("Diagnostic source is not a regular file")
+        offset=0
+        if previous is not None and not force_new:
+            dev,ino,oldsize,head,tail,_=previous
+            if (dev,ino)==(st.st_dev,st.st_ino) and size>=oldsize:
+                same_head=f.read(len(head))==head
+                f.seek(max(0,oldsize-len(tail)))
+                if same_head and f.read(len(tail))==tail:offset=oldsize
+        start=max(offset,size-LOG_SCAN_LIMIT)
+        f.seek(start)
+        data=f.read(min(LOG_SCAN_LIMIT,size-start))
+    # If the bounded tail starts mid-record, do not mislabel it as a new error.
+    if start>offset and b"\n" in data:data=data.split(b"\n",1)[1]
+    return data.decode("utf-8-sig",errors="replace"),start>offset
+
+def redact_diagnostic(text,local_paths=(),secrets_to_hide=()):
+    for value in sorted((str(v) for v in (*local_paths,*secrets_to_hide) if v),key=len,reverse=True):
+        text=re.sub(re.escape(value),"<redacted>",text,flags=re.I)
+        # Shader compilers may use forward slashes on Windows.
+        alt=value.replace("\\","/")
+        if alt!=value:text=re.sub(re.escape(alt),"<redacted>",text,flags=re.I)
+    # Redact common absolute paths, credentials and contact identifiers; preserve
+    # compiler filename/line information where it appears outside an absolute path.
+    text=re.sub(r'(?i)(?:[A-Z]:[\\/]|\\\\)[^\r\n"\'<>|]*?(?=(?:\s+(?:at|with|error|warning|failed)\b)|["\'<>|]|\r|\n|$)',"<local-path>",text)
+    text=re.sub(r'(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]+|Bearer\s+[A-Za-z0-9._~+/-]+=*)',"<credential>",text)
+    text=re.sub(r'(?i)\b(?:password|passwd|token|api[_-]?key|secret|authorization)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;]+)',"<credential>",text)
+    text=re.sub(r'(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',"<email>",text)
+    return text
+
+def diagnostic_payload(records,local_paths=(),secrets_to_hide=()):
+    counts={level:sum(1 for kind,_ in records if kind==level) for level in ("error","warning","info")}
+    lines=[];used=0;truncated=False
+    for level,text in reversed(records):
+        safe=redact_diagnostic(text,local_paths,secrets_to_hide)
+        raw=(f"[{level.upper()}] "+safe+"\n").encode("utf-8")
+        if len(raw)>16384:raw=raw[:16384]+b"\n[Record truncated.]\n";truncated=True
+        if used+len(raw)>LOG_OUTPUT_LIMIT:truncated=True;break
+        lines.append(raw);used+=len(raw)
+    payload=b"\n".join(reversed(lines))
+    if truncated:payload=b"[Older or oversized diagnostic records omitted.]\n"+payload
+    # A short error/warning preview is useful even before fetching full log files.
+    preview=[]
+    for level,text in reversed(records):
+        if level=="info":continue
+        safe=redact_diagnostic(text,local_paths,secrets_to_hide)
+        preview.append({"level":level,"message":safe[:1000]})
+        if len(preview)>=5:break
+    return payload,counts,list(reversed(preview)),truncated
 
 class Session:
-    def __init__(self,box,shader,pid,minutes,log_path,recover_original=False,benchmark=None):
+    def __init__(self,box,shader,pid,minutes,log_path,recover_original=False,benchmark=None,log_explicit=False):
         self.box,self.shader,self.pid=box,shader,pid
         self.control_only=shader is None
         self.log_path=log_path
+        self.log_explicit=log_explicit
+        image=benchmark if benchmark is not None else process_image_path(pid)
+        self.log_directories=([image.parent] if image is not None else [])
+        if shader is not None and not self.log_directories:self.log_directories.extend(list(shader.parents)[:5])
+        if log_path is not None and log_path.parent not in self.log_directories:self.log_directories.append(log_path.parent)
         self.benchmark=benchmark
+        self.benchmark_launch_generation=0
+        self.benchmark_last_exit=None
+        self.last_job_diagnostics=None
+        self.last_log_signature=None
+        self.last_log_result=None
         self.colourspace=None
         self.colourspace_client=None
         self.child=None
@@ -937,6 +1053,8 @@ class Session:
 
     def benchmark_stop(self,cleanup=False):
         if self.child is None:return
+        already_exited=not self.benchmark_running()
+        forced=False
         if self.benchmark_running():
             # Restore settings before closing when the profiler is connected.
             if not cleanup and (self.dir/"ready.txt").exists():
@@ -948,8 +1066,10 @@ class Session:
                 except BridgeError:pass
             try:self.child.wait(timeout=8)
             except subprocess.TimeoutExpired:
+                forced=True
                 self.child.terminate()
                 self.child.wait(timeout=8)
+        self.benchmark_last_exit={"pid":self.child.pid,"exit_code":self.child.poll(),"exited_before_bridge_close":already_exited,"terminated_by_bridge":forced}
         self.child=None
         self.pid=0
         self.benchmark_clear_ipc()
@@ -997,8 +1117,10 @@ class Session:
             # No shell, no remote paths, and no mailbox credentials in child env.
             env={k:v for k,v in os.environ.items() if k.upper()!="X36_BRIDGE_TOKEN"}
             exe=check_local(self.benchmark)
-            # Keep startup diagnostics local; the mailbox never receives arbitrary stdout.
+            # Capture locally; only filtered and redacted diagnostic records leave the machine.
             launch_log=check_local(self.dir/"benchmark-launch.log")
+            self.benchmark_launch_generation+=1
+            self.benchmark_last_exit=None
             with launch_log.open("wb") as output:
                 # A frozen PyInstaller parent changes Windows DLL lookup.
                 # Reset it only while spawning the independent benchmark.
@@ -1157,38 +1279,95 @@ class Session:
         if self.benchmark is not None:print("Benchmark control enabled; the benchmark may be stopped.",flush=True)
         else:print("Keep the game running.",flush=True)
         print("Press Q or Ctrl+C to stop cleanly (including during a test).",flush=True)
+    def diagnostic_sources(self,all_candidates=False):
+        if self.log_explicit:
+            reshade=[self.log_path] if self.log_path is not None else []
+        else:
+            reshade=log_candidates(self.log_directories)
+            if self.log_path is not None and self.log_path not in reshade and log_cursor(self.log_path) is not None:
+                reshade.append(self.log_path)
+        sources=[("reshade",path) for path in (reshade if all_candidates else reshade[:1])]
+        if self.benchmark is not None:sources.append(("benchmark",self.dir/"benchmark-launch.log"))
+        return sources
+
+    def diagnostic_checkpoint(self):
+        return {"files":{path:log_cursor(path) for _,path in self.diagnostic_sources(True)},
+                "generation":self.benchmark_launch_generation,"time":time.time_ns(),
+                "last_exit":self.benchmark_last_exit}
+
+    def diagnostic_snapshot(self,checkpoint=None):
+        sources={};payloads={}
+        local_paths=[Path.home(),self.dir,*self.log_directories]
+        token=getattr(self.box,"token",None)
+        for source,path in self.diagnostic_sources():
+            try:
+                cursor=log_cursor(path)
+                if cursor is None:continue
+                previous=checkpoint["files"].get(path) if checkpoint else None
+                if checkpoint and previous is None and cursor[-1]<checkpoint["time"]:continue
+                force_new=bool(checkpoint and source=="benchmark" and checkpoint["generation"]!=self.benchmark_launch_generation)
+                data,tail_limited=read_log_slice(path,previous,force_new)
+                records=log_records(data,source)
+                payload,counts,preview,output_limited=diagnostic_payload(records,local_paths+[path.parent],(token,))
+                sources[source]={"available":True,"counts":counts,"preview":preview,
+                                 "truncated":tail_limited or output_limited}
+                payloads[source]=payload
+            except (OSError,BridgeError):
+                sources[source]={"available":False,"message":"Diagnostic log could not be read"}
+        exit_info=self.benchmark_last_exit
+        if self.child is not None and self.child.poll() is not None:
+            exit_info={"pid":self.child.pid,"exit_code":self.child.poll(),"exited_before_bridge_close":True,"terminated_by_bridge":False}
+        if checkpoint and exit_info==checkpoint["last_exit"]:exit_info=None
+        return sources,payloads,exit_info
+
     def diagnostics(self):
-        if self.log_path is None:
-            return {"log_available":False,"message":"No ReShade log selected"}
+        # Cheap unchanged check for periodic polls; an explicit request also
+        # gets the most recent pointer even when no new records were produced.
+        signature=tuple((source,path,log_cursor(path)) for source,path in self.diagnostic_sources())
+        if signature==self.last_log_signature and self.last_log_result is not None:
+            return dict(self.last_log_result,last_job_diagnostics=self.last_job_diagnostics)
+        sources,payloads,exit_info=self.diagnostic_snapshot()
+        result={"log_available":sources.get("reshade",{}).get("available",False),
+                "benchmark_log_available":sources.get("benchmark",{}).get("available",False)}
         try:
-            path=check_local(self.log_path)
-            with path.open("rb") as f:
-                f.seek(0,2);size=f.tell();limit=16*1024*1024
-                f.seek(max(0,size-limit))
-                data=f.read(limit)
-            log=compiler_diagnostics(data.decode("utf-8-sig",errors="replace"))
-            # Preserve compiler text and source positions; redact the locally known
-            # home path and game directory, which are irrelevant to compilation.
-            for path in (str(Path.home()),str(self.log_path.parent)):
-                if path:log=re.sub(re.escape(path),"<local-path>",log,flags=re.I)
-            if size>limit:log="[Earlier log bytes omitted; last 16 MiB scanned.]\n"+log
-            raw=log.encode("utf-8")
-            if len(raw)>MAX_REPLY:
-                raw=b"[Earlier diagnostics omitted due to size limit.]\n"+raw[-MAX_REPLY+128:]
-            digest=sha(raw)
+            digest=sha(json_bytes(sources)+b"".join(payloads.values()))
             if digest!=self.last_diagnostics:
-                paths=self.box.upload("diagnostics/"+self.session+"/"+digest[:16]+"/compiler-errors.txt",raw)
-                self.box.put("diagnostics.json",json_bytes({"session":self.session,"files":paths,
-                    "log_available":True,"truncated":size>limit,"sha256":digest}))
+                root="diagnostics/"+self.session+"/"+digest[:16]+"/"
+                for source,payload in payloads.items():
+                    filename="compiler-errors.txt" if source=="reshade" else "benchmark-diagnostics.txt"
+                    sources[source]["files"]=self.box.upload(root+filename,payload)
+                self.box.put("diagnostics.json",json_bytes({"session":self.session,
+                    "files":sources.get("reshade",{}).get("files",[]),"log_available":result["log_available"],
+                    "truncated":any(v.get("truncated",False) for v in sources.values()),"sha256":digest,
+                    "sources":sources,"benchmark_exit":exit_info}))
                 self.last_diagnostics=digest
-            return {"log_available":True,"diagnostics":"x36-bridge/diagnostics.json"}
-        except (BridgeError,OSError) as e:
-            return {"log_available":False,"message":"ReShade log unavailable or upload failed"}
+            result.update({"diagnostics":"x36-bridge/diagnostics.json","diagnostic_sources":list(sources)})
+            self.last_log_signature=signature;self.last_log_result=result
+            return dict(result,last_job_diagnostics=self.last_job_diagnostics)
+        except (BridgeError,OSError):
+            return dict(result,message="Diagnostic upload failed",last_job_diagnostics=self.last_job_diagnostics)
+
+    def job_diagnostics(self,job,checkpoint):
+        sources,payloads,exit_info=self.diagnostic_snapshot(checkpoint)
+        result={"scope":"new_since_job_start","sources":sources,"benchmark_exit":exit_info}
+        root="results/"+self.session+"/"+str(job["id"])+"/"
+        # Include the preview in the actual job result even if the optional log
+        # upload fails. The entire report is bounded; no arbitrary stdout.
+        try:
+            for source,payload in payloads.items():
+                if payload:sources[source]["files"]=self.box.upload(root+source+"-diagnostics.txt",payload)
+            self.box.put(root+"diagnostics.json",json_bytes(result))
+            result["summary"]=PREFIX+"/"+root+"diagnostics.json"
+            self.last_job_diagnostics=result["summary"]
+        except (BridgeError,OSError):
+            result["upload_failed"]=True
+        return result
+
     def publish(self,state,jid,**extra):
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":11,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":12,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1735,13 +1914,13 @@ class Session:
         self.check_stop()
         if job["op"]=="test_matrix":return self.test_matrix(job)
         if getattr(self,"control_only",False):
-            if job["op"] not in CONTROL_OPS | {"status","diagnostics","restore","finish","fps"}:
+            if job["op"] not in CONTROL_OPS | {"status","diagnostics","logs","restore","finish","fps"}:
                 raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
             if job["op"]=="fps" and (job.get("shader_commit") or job.get("settings")):
                 raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
         if job["op"]=="measure":return self.execute_measurement(job)
         if job["op"]=="colourspace_restart":return self.restart_colourspace()
-        if self.colourspace is not None and job["op"] not in ("status","diagnostics","restore","finish"):
+        if self.colourspace is not None and job["op"] not in ("status","diagnostics","logs","restore","finish"):
             raise BridgeError("Use measurement jobs in ColourSpace mode; use a separate profiling session for timing operations")
         if "config" in job and job["op"] in ("test","compare","fps") and self.benchmark is None:
             raise BridgeError("Benchmark config requires locally authorized benchmark mode")
@@ -1877,7 +2056,7 @@ class Session:
         if self.recovery_reload and op=="test":
             self.local("reload")
             self.recovery_reload=False
-        if op=="diagnostics":
+        if op in ("diagnostics","logs"):
             return {"status":"ok",**self.diagnostics()}
         if op=="status":
             try:
@@ -2026,12 +2205,15 @@ class Session:
                 self.last_job=last
                 print("Running job",last,job["op"],flush=True)
                 self.publish("running",last)
+                checkpoint=self.diagnostic_checkpoint()
                 try:
                     result=self.execute(job)
                 except (BridgeError,OSError,ValueError,KeyError) as e:
                     # Report only controlled error messages; never expose local filesystem paths.
                     result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__,**self.diagnostics()}
                     print("Job failed:",result["message"],flush=True)
+                if job["op"] not in ("status","diagnostics","logs","finish"):
+                    result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
                 result.update({"session":self.session,"id":last})
                 self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
                 if job["op"]=="finish" or result.get("requires_local_inspection"):break
@@ -2201,6 +2383,20 @@ def self_test():
     sample="12:00:00:001 [ 1234] | INFO  | unrelated\n12:00:00:002 [ 1234] | ERROR | Failed to compile 'X.fx':\nX.fx(10, 4): error X3000\n12:00:00:003 [ 1234] | WARN  | Successfully compiled 'Y.fx' with warnings:\nwarning X4000\n12:00:00:004 [ 1234] | INFO  | unrelated secret"
     diag=compiler_diagnostics(sample)
     assert "X3000" in diag and "X4000" in diag and "unrelated" not in diag
+    runtime_warn="12:00:00:005 [ 1234] | WARN  | Device warning: resources unavailable\n"
+    assert log_records(runtime_warn,"reshade")[0][0]=="warning"
+    bench=log_records("[D3D12] PSO failure 0x80070057\n[DLSS] initialization failed\n[FG] running\nunrelated text","benchmark")
+    assert len(bench)==2 and all(level=="error" for level,_ in bench)
+    assert "private-token" not in redact_diagnostic("token=private-token",(),("private-token",))
+    with tempfile.TemporaryDirectory() as td:
+        log=Path(td)/"ReShade.log";log.write_bytes(b"old log\n")
+        cursor=log_cursor(log)
+        with log.open("ab") as out:out.write(b"new issue\n")
+        assert read_log_slice(log,cursor)==("new issue\n",False)
+        log.write_bytes(b"new file after restart\n")
+        assert read_log_slice(log,cursor)==("new file after restart\n",False)
+        assert log_candidates([Path(td)])[0]==log
+    assert validate_job({"session":sid,"id":2,"op":"logs"},sid,1)
     assert validate_job({"session":sid,"id":2,"op":"reload","shader_commit":"b"*40},sid,1)
     assert validate_job({"session":sid,"id":2,"op":"diagnostics"},sid,1)
     sample='"Game.exe","42","Console","1","1 K"\n"game.EXE","43","Console","1","1 K"\n"OtherGame.exe","99","Console","1","1 K"\n"Game.exe","invalid"'
@@ -2554,17 +2750,21 @@ def main():
     minutes=args.minutes if args.minutes is not None else (20 if args.yes else int(input("Session minutes (0 = unlimited, 1-60, default 20): ").strip() or "20"))
     if not 0<=minutes<=60 or not (pid==0 if benchmark is not None else 1<=pid<=0xffffffff):
         raise BridgeError("Invalid session settings")
-    log=check_local(args.log.expanduser().absolute()) if args.log else (check_local(benchmark.parent/"ReShade.log") if benchmark else (discover_log(shader) if shader is not None else None))
+    log_explicit=args.log is not None
+    image=benchmark if benchmark else process_image_path(pid)
+    detected=log_candidates([image.parent]) if image is not None else []
+    log=check_local(args.log.expanduser().absolute()) if args.log else (detected[0] if detected else (check_local(benchmark.parent/"ReShade.log") if benchmark else (discover_log(shader) if shader is not None else None)))
     if not args.yes and args.log is None:
         chosen=input("ReShade log path (Enter = "+(str(log) if log else "no log") + "): ").strip().strip('"')
-        if chosen:log=check_local(Path(chosen).expanduser().absolute())
-    print("Compiler errors and warnings from the selected log will be sent to the private mailbox.")
+        if chosen:
+            log=check_local(Path(chosen).expanduser().absolute());log_explicit=True
+    print("ReShade errors/warnings and selected benchmark diagnostic records will be sent to the private mailbox, with best-effort redaction.")
     if minutes==0:
         print("Unlimited session authorized locally: no overall expiry. Press Q or Ctrl+C to stop; short add-on lease and operation timeouts remain active.",flush=True)
     if not args.yes and input("Type START to authorize this manually controlled session: ").strip().casefold()!="start":
         return
     box=Mailbox(repo,token)
-    session=Session(box,shader,pid,minutes,log,args.recover_original,benchmark)
+    session=Session(box,shader,pid,minutes,log,args.recover_original,benchmark,log_explicit)
     if args.colourspace:
         session.colourspace={"port":args.colourspace_port,"max_patch_nits":args.colourspace_max_patch_nits,
                              "max_bg_nits":args.colourspace_max_bg_nits,"max_area":args.colourspace_max_area,
