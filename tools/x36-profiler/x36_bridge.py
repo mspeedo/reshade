@@ -1557,7 +1557,8 @@ def profile_report(folder, root):
         fps_stats["from_median_interval"]=1000.0/statistics.median(intervals)
         fps_stats["p01_low"]=1000.0/percentile(intervals,.99)
         fps_stats["p05_low"]=1000.0/percentile(intervals,.95)
-    meta=files["session.txt"].decode("utf-8-sig")
+    # Native Windows text streams write CRLF. Normalize before matching line anchors.
+    meta="\n".join(files["session.txt"].decode("utf-8-sig").splitlines())
     missing=re.search(r"^Present callbacks without target submission: (\d+)$",meta,re.M)
     stop_reason=re.search(r"^Stop reason: (.+)$",meta,re.M)
     settings_changed=bool(valid and any(any(r.get(k,"")!=valid[0].get(k,"") for k in REPORT_SETTINGS) for r in valid))
@@ -1584,7 +1585,9 @@ def profile_report(folder, root):
 def validate_capture_quality(report,seconds,workload=None,fps_only=False):
     q=report["capture_quality"]
     if q["stop_reason"] not in (None,"capture ended"):
-        raise BridgeError("Capture ended prematurely; inspect profiler diagnostics")
+        reason=q["stop_reason"]
+        known={"bridge shutdown","pair cleanup","scope cleanup","runtime destroyed","effect reloaded"}
+        raise BridgeError("Capture ended prematurely ("+(reason if reason in known else "unknown stop reason")+"); inspect profiler diagnostics")
     if report["valid_without_overlay"]<2:
         raise BridgeError("Insufficient valid timing samples")
     if q["last_sample_elapsed_ms"] is not None and q["last_sample_elapsed_ms"]<seconds*800:
@@ -3934,10 +3937,18 @@ def self_test():
             "1,1,10,100,10.0,3440,1440,0,0,ok,10000000,0,0,0,,\n"
             "2,2,30,200,20.0,3440,1440,0,0,ok,10000000,0,0,0,,\n",encoding="utf-8")
         (prof/"passes.csv").write_text("frame,pass_index,pass_name,start_ticks,end_ticks,start_relative_ms,end_relative_ms,pass_ms,gap_before_ms\n",encoding="utf-8")
-        (prof/"session.txt").write_text("Effect: FPS_ONLY\n",encoding="utf-8")
+        (prof/"session.txt").write_bytes(b"Effect: FPS_ONLY\r\nStop reason: capture ended\r\nPresent callbacks without target submission: 7\r\n")
         rep,_,_=profile_report(prof,Path(td))
         assert abs(rep["fps"]["from_mean_interval"]-(1000.0/15.0))<1e-6
         assert abs(rep["fps"]["p01_low"]-50.0)<1.0
+        assert rep["capture_quality"]["stop_reason"]=="capture ended"
+        assert rep["capture_quality"]["missing_technique_submissions"]==7
+        validate_capture_quality(rep,.03,{"fg_active":True},fps_only=True)
+        (prof/"session.txt").write_bytes(b"Stop reason: effect reloaded\r\nPresent callbacks without target submission: 0\r\n")
+        failed,_,_=profile_report(prof,Path(td))
+        try:validate_capture_quality(failed,.03,{"fg_active":True},fps_only=True)
+        except BridgeError as exc:assert "effect reloaded" in str(exc)
+        else:raise AssertionError("Premature capture accepted")
     print("Bridge self-test passed")
 
 def parse_processes(text, name):
