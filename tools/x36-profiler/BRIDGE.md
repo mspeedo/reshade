@@ -540,3 +540,47 @@ Reports record candidate_staged_before_launch and pair_reload_skipped. The compa
 cancellation closes the owned process and restores the original source. Local scene-reset polling is also 50 ms; warmup/capture add-on disk
 polling remains 250 ms and per-present state transitions are unchanged.
 
+
+
+## Universal runtime configuration (protocol 8)
+
+Requires the matching ReShade DLL and profiler add-on; status reports `runtime_config_v1` / `runtime_config_supported`. Works in control-only and running benchmark sessions. Example jobs (use the current session and increasing IDs):
+
+```json
+{"session":"SESSION","id":20,"op":"config_get","section":"GENERAL","key":"PerformanceMode"}
+{"session":"SESSION","id":21,"op":"performance_mode_set","enabled":true}
+{"session":"SESSION","id":22,"op":"config_set","section":"GENERAL","key":"SkipLoadingDisabledEffects","value":false}
+{"session":"SESSION","id":23,"op":"config_reload"}
+```
+
+`config_get` returns the **active runtime value**, not merely the stored INI entry. `config_set` accepts booleans or bounded integers and persists the setting like the ReShade UI; these explicit settings are **not** automatically rolled back on finish/restore. `performance_mode_set` is an alias for setting PerformanceMode. `config_reload` rereads the existing local configuration (including its configured startup preset, if any) and queues a full effects reload. Commands needing a recompile wait for the runtime to become idle and report compilation errors/timeouts separately; the setting may already have been saved even on failure. No X36 technique or render is required to acknowledge reload. No-op writes do not recompile. Save/discard unsaved preset changes locally and restore temporary bridge technique/uniform/global overrides before configuration writes. Performance Mode compiles saved preset values into constants; return to normal mode before editing uniforms or running existing X36 A/B comparisons. Generic FPS profiling works in either mode.
+
+Supported setting keys (maximum integer value, minimum 0; boolean keys accept true/false):
+
+| Section | Key | Max | Recompile on change |
+|---|---|---:|---|
+| GENERAL | PerformanceMode | 1 | Yes |
+| GENERAL | SkipLoadingDisabledEffects | 1 | Yes |
+| GENERAL | NoDebugInfo | 1 | Yes |
+| GENERAL | NoEffectCache | 1 | Yes |
+| GENERAL | NoReloadOnInit | 1 | No |
+| GENERAL | PresetTransitionDuration | 10000 | No |
+| INPUT | ForceShortcutModifiers | 1 | No |
+| SCREENSHOT | ClearAlpha | 1 | No |
+| SCREENSHOT | FileFormat | 3 | No |
+| SCREENSHOT | JPEGQuality | 100 | No |
+| SCREENSHOT | SaveBeforeShot | 1 | No |
+| SCREENSHOT | SavePresetFile | 1 | No |
+| SCREENSHOT | SaveOverlayShot | 1 | No |
+| INPUT | InputProcessing | 2 | No |
+| OVERLAY | ShowFPS | 2 | No |
+| OVERLAY | ShowClock | 2 | No |
+| OVERLAY | ShowFrameTime | 2 | No |
+| OVERLAY | ShowPresetName | 2 | No |
+| OVERLAY | ShowScreenshotMessage | 1 | No |
+| OVERLAY | ShowPresetTransitionMessage | 1 | No |
+| OVERLAY | ShowForceLoadEffectsButton | 1 | No |
+| OVERLAY | VariableListUseTabs | 1 | No |
+| OVERLAY | AutoSavePreset | 1 | No |
+
+Overlay settings require a GUI build. ShowFPS, ShowClock, ShowFrameTime and ShowPresetName use 0=off, 1=always, 2=only with overlay. For safety, arbitrary INI sections, filesystem paths, executable/screenshot post-save commands, add-on loading and other unbounded settings are not exposed to the mailbox. Runtime configuration writes cannot run during comparison or measurement. X36 profiling and existing controls remain unchanged.

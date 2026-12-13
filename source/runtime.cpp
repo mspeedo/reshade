@@ -1002,6 +1002,99 @@ void reshade::runtime::on_present()
 #endif
 }
 
+// Bridge ABI: 0 invalid, 1 complete, 2 reload queued, 3 busy, 4 pending,
+// 5 reload failed, 6 unsaved preset. No remote paths or executable settings.
+int reshade::runtime::bridge_config(unsigned action, const char *section, const char *key, unsigned *value)
+{
+	const bool busy = is_loading() || !_reload_required_effects.empty();
+	if (action == 3)
+		return busy ? 4 : (_last_reload_successful.load() ? 1 : 5);
+	if (action > 3 || (action != 2 && (!section || !key || !value)))
+		return 0;
+	if (action != 0 && (busy || _is_in_preset_transition))
+		return 3;
+	const auto unsaved = [this]() {
+#if RESHADE_GUI
+		return _preset_is_modified;
+#else
+		return false;
+#endif
+	};
+	if (action == 2)
+	{
+		if (unsaved()) return 6;
+		// Reload the locally configured settings, not remote paths or commands.
+		load_config();
+		reload_effect_next_frame(nullptr);
+		return 2;
+	}
+	const auto access = [&](auto &field, unsigned maximum, bool recompile) -> int {
+		if (action == 0) { *value = static_cast<unsigned>(field); return 1; }
+		if (*value > maximum) return 0;
+		if (static_cast<unsigned>(field) == *value) return 1;
+		if (recompile && unsaved()) return 6;
+		field = static_cast<decltype(+field)>(*value);
+		save_config();
+		if (recompile) { reload_effect_next_frame(nullptr); return 2; }
+		return 1;
+	};
+	if (std::strcmp(section, "GENERAL") == 0 && std::strcmp(key, "PerformanceMode") == 0)
+		return access(_performance_mode, 1, true);
+	if (std::strcmp(section, "GENERAL") == 0 && std::strcmp(key, "SkipLoadingDisabledEffects") == 0)
+		return access(_effect_load_skipping, 1, true);
+	if (std::strcmp(section, "GENERAL") == 0 && std::strcmp(key, "NoDebugInfo") == 0)
+		return access(_no_debug_info, 1, true);
+	if (std::strcmp(section, "GENERAL") == 0 && std::strcmp(key, "NoEffectCache") == 0)
+		return access(_no_effect_cache, 1, true);
+	if (std::strcmp(section, "GENERAL") == 0 && std::strcmp(key, "NoReloadOnInit") == 0)
+		return access(_no_reload_on_init, 1, false);
+	if (std::strcmp(section, "GENERAL") == 0 && std::strcmp(key, "PresetTransitionDuration") == 0)
+		return access(_preset_transition_duration, 10000, false);
+	if (std::strcmp(section, "INPUT") == 0 && std::strcmp(key, "ForceShortcutModifiers") == 0)
+		return access(_force_shortcut_modifiers, 1, false);
+	if (std::strcmp(section, "SCREENSHOT") == 0 && std::strcmp(key, "ClearAlpha") == 0)
+		return access(_screenshot_clear_alpha, 1, false);
+	if (std::strcmp(section, "SCREENSHOT") == 0 && std::strcmp(key, "FileFormat") == 0)
+		return access(_screenshot_format, 3, false);
+	if (std::strcmp(section, "SCREENSHOT") == 0 && std::strcmp(key, "JPEGQuality") == 0)
+		return access(_screenshot_jpeg_quality, 100, false);
+	if (std::strcmp(section, "SCREENSHOT") == 0 && std::strcmp(key, "SaveBeforeShot") == 0)
+		return access(_screenshot_save_before, 1, false);
+	if (std::strcmp(section, "SCREENSHOT") == 0 && std::strcmp(key, "SavePresetFile") == 0)
+		return access(_screenshot_include_preset, 1, false);
+#if RESHADE_GUI
+	if (std::strcmp(section, "SCREENSHOT") == 0 && std::strcmp(key, "SaveOverlayShot") == 0)
+		return access(_screenshot_save_gui, 1, false);
+	if (std::strcmp(section, "INPUT") == 0 && std::strcmp(key, "InputProcessing") == 0)
+		return access(_input_processing_mode, 2, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "ShowFPS") == 0)
+		return access(_show_fps, 2, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "ShowClock") == 0)
+		return access(_show_clock, 2, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "ShowFrameTime") == 0)
+		return access(_show_frametime, 2, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "ShowPresetName") == 0)
+		return access(_show_preset_name, 2, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "ShowScreenshotMessage") == 0)
+		return access(_show_screenshot_message, 1, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "ShowPresetTransitionMessage") == 0)
+		return access(_show_preset_transition_message, 1, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "ShowForceLoadEffectsButton") == 0)
+		return access(_show_force_load_effects_button, 1, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "VariableListUseTabs") == 0)
+		return access(_variable_editor_tabs, 1, false);
+	if (std::strcmp(section, "OVERLAY") == 0 && std::strcmp(key, "AutoSavePreset") == 0)
+		return access(_auto_save_preset, 1, false);
+#endif
+	return 0;
+}
+#if RESHADE_ADDON
+extern "C" __declspec(dllexport) int ReShadeBridgeConfig(reshade::api::effect_runtime *rt, unsigned action, const char *section, const char *key, unsigned *value)
+{
+	return rt ? static_cast<reshade::runtime *>(rt)->bridge_config(action, section, key, value) : 0;
+}
+#endif
+
 void reshade::runtime::load_config()
 {
 	const ini_file &config = ini_file::load_cache(_config_path);
