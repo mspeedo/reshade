@@ -1,0 +1,60 @@
+name: Build instrumented ReShade runtime
+on:
+  push:
+    branches: [test/reshade-universal-bridge]
+    paths:
+      - 'source/**'
+      - 'include/**'
+      - 'deps/**'
+      - 'res/**'
+      - 'resources/**'
+      - 'setup/**'
+      - '**/*.sln'
+      - '**/*.vcxproj'
+      - '**/*.vcxproj.filters'
+      - '**/*.props'
+      - '**/*.targets'
+      - '.gitmodules'
+      - '.github/workflows/x36-native-runtime.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: microsoft/setup-msbuild@v2
+      - name: Compile matching instrumented ReShade runtime
+        shell: pwsh
+        run: |
+          git fetch --no-recurse-submodules --tags https://github.com/crosire/reshade.git
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          msbuild ReShade.sln /m /p:Configuration=Release /p:Platform=64-bit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item bin/x64/Release/ReShade64.dll dist/
+          $exports = dumpbin /exports dist/ReShade64.dll | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($symbol in @("ReShadeProfilerSetCallback","ReShadeProfilerVersion","ReShadeBridgeConfig","ReShadeBridgeConfigValues","ReShadeBridgeCapture","ReShadeBridgeCompilePreset")) {
+            if ($exports -notmatch [regex]::Escape($symbol)) { throw "Missing runtime export: $symbol" }
+          }
+      - name: Record native source revision
+        shell: pwsh
+        run: |
+          git rev-parse HEAD | Set-Content -Encoding ascii dist/native-commit.txt
+          Get-FileHash dist/ReShade64.dll -Algorithm SHA256 | Select-Object -ExpandProperty Hash | Set-Content -Encoding ascii dist/native-sha256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: X36-Instrumented-ReShade-win64
+          path: dist/
+          retention-days: 30
