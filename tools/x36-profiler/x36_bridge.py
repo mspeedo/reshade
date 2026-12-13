@@ -161,7 +161,7 @@ def bounded_read(path, limit):
     return data
 
 CONFIG_OPS = {"config_get", "config_set", "config_reload", "performance_mode_set"}
-CONTROL_OPS = {"techniques", "uniforms", "technique_set", "uniform_get", "uniform_set", "effects_set"} | CONFIG_OPS
+CONTROL_OPS = {"techniques", "uniforms", "uniform_metadata", "technique_set", "uniform_get", "uniform_set", "effects_set"} | CONFIG_OPS
 
 def valid_control_name(value):
     return isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 512 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
@@ -199,6 +199,7 @@ def validate_controls(obj):
         "uniforms": {"effect", "offset"},
         "technique_set": {"effect", "technique", "enabled"},
         "uniform_get": {"effect", "uniform", "index"},
+        "uniform_metadata": {"effect", "uniform", "index"},
         "uniform_set": {"effect", "uniform", "index", "values"},
         "effects_set": {"enabled"},
         "config_get": {"section", "key"},
@@ -330,6 +331,27 @@ def parse_control_result(op, raw):
             else:
                 raise BridgeError("Invalid ReShade catalog entry")
         return {"total": total, "next_offset": next_offset if next_offset < total else None, "entries": entries}
+    if op == "uniform_metadata":
+        if len(parts)<7 or parts[0]!="metadata":
+            raise BridgeError("Invalid uniform metadata response")
+        rows,cols,arrays,count=map(int,parts[2:6])
+        if not 1<=rows<=4 or not 1<=cols<=4 or count!=rows*cols or len(parts)<6+count:
+            raise BridgeError("Invalid uniform metadata shape")
+        values=[float(v) for v in parts[6:6+count]]
+        if not all(math.isfinite(v) for v in values):raise BridgeError("Nonfinite uniform metadata")
+        annotations={}
+        for field in parts[6+count:]:
+            key,sep,value=field.partition("=")
+            if not sep or key in annotations:raise BridgeError("Invalid uniform annotation")
+            if key in ("ui_label","ui_type","ui_category","ui_tooltip","ui_items"):
+                annotations[key]=decode_control_name(value)
+                if key=="ui_items":annotations[key]=annotations[key].split("\0")
+            elif key in ("ui_min","ui_max","ui_step"):
+                number=float(value)
+                if not math.isfinite(number):raise BridgeError("Nonfinite uniform annotation")
+                annotations[key]=number
+            else:raise BridgeError("Unknown uniform annotation")
+        return {"type":parts[1],"rows":rows,"columns":cols,"array_length":arrays,"values":values,"annotations":annotations}
     if op == "uniform_get":
         if len(parts) < 2 or parts[0] != "values":
             raise BridgeError("Invalid ReShade uniform response")
@@ -343,9 +365,9 @@ def parse_control_result(op, raw):
 
 def matrix_jobs(job):
     mode=job.get("mode","test")
-    if mode not in ("test","fps","compare"):
+    if mode not in ("test","fps","compare","profile"):
         raise BridgeError("Invalid test matrix mode")
-    common={k:v for k,v in job.items() if k in ("session","id","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms")}
+    common={k:v for k,v in job.items() if k in ("session","id","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms","target")}
     cases=job.get("cases")
     if not isinstance(cases,list) or not 1<=len(cases)<=16:
         raise BridgeError("Test matrix requires 1 to 16 cases")
@@ -378,6 +400,18 @@ def validate_job(obj, session, last):
     op = obj.get("op")
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
+    if op=="profile":
+        if set(obj)-{"session","id","op","target","seconds","warmup_ms","raw","config","close_after","effects_enabled","techniques","uniforms"}:
+            raise BridgeError("Unknown generic profile fields")
+        target=obj.get("target")
+        if not isinstance(target,dict) or set(target)!={"effect","technique"} or not all(valid_control_name(v) for v in target.values()):
+            raise BridgeError("Invalid profiling target")
+        proxy={k:v for k,v in obj.items() if k!="target"};proxy["op"]="test"
+        validate_job(proxy,session,last)
+        return obj
+    if op=="reshade_capabilities":
+        if set(obj)!={"session","id","op"}:raise BridgeError("Unexpected capability fields")
+        return obj
     if op=="capture":
         if set(obj)-{"session","id","op","stage","warmup_ms","reset","transfer","settings","effects_enabled","techniques","uniforms"}:
             raise BridgeError("Unknown capture fields")
@@ -391,7 +425,7 @@ def validate_job(obj, session, last):
         validate_job(proxy,session,last)
         return obj
     if op=="test_matrix":
-        if set(obj)-{"session","id","op","mode","cases","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","close_after","effects_enabled","techniques","uniforms"}:
+        if set(obj)-{"session","id","op","mode","cases","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","close_after","effects_enabled","techniques","uniforms","target"}:
             raise BridgeError("Unknown test matrix fields")
         if type(obj.get("close_after",False)) is not bool:
             raise BridgeError("Invalid close_after flag")
@@ -1017,8 +1051,12 @@ def profile_report(folder, root):
     passes=list(csv.DictReader(io.StringIO(files["passes.csv"].decode("utf-8-sig"))))
     from collections import Counter, defaultdict
     by_frame=defaultdict(dict)
+    indices=defaultdict(set)
+    for p in passes:indices[p["pass_name"]].add(p["pass_index"])
     for p in passes:
-        by_frame[p["frame"]][p["pass_name"]]=p
+        name=p["pass_name"]
+        if len(indices[name])>1:name=f"{name} [pass {p['pass_index']}]"
+        by_frame[p["frame"]][name]=p
     valid=[r for r in frames if r["status"]=="ok" and r.get("overlay_open","0")=="0"]
     names=sorted({n for r in valid for n in by_frame[r["frame"]]})
     metrics={}
@@ -1614,7 +1652,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":15,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":16,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1633,7 +1671,7 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("Profile state snapshot unavailable","Invalid generic profile request","Requested technique must be loaded and enabled","Profile target changed during capture","Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -2162,7 +2200,7 @@ class Session:
         if job["op"]=="capture":return self.capture_frame(job)
         if job["op"]=="test_matrix":return self.test_matrix(job)
         if getattr(self,"control_only",False):
-            if job["op"] not in CONTROL_OPS | {"status","diagnostics","logs","restore","finish","fps"}:
+            if job["op"] not in CONTROL_OPS | {"status","diagnostics","logs","restore","finish","fps","profile","reshade_capabilities"}:
                 raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
             if job["op"]=="fps" and (job.get("shader_commit") or job.get("settings")):
                 raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
@@ -2170,11 +2208,11 @@ class Session:
         if job["op"]=="colourspace_restart":return self.restart_colourspace()
         if self.colourspace is not None and job["op"] not in ("status","diagnostics","logs","restore","finish"):
             raise BridgeError("Use measurement jobs in ColourSpace mode; use a separate profiling session for timing operations")
-        if "config" in job and job["op"] in ("test","compare","fps") and self.benchmark is None:
+        if "config" in job and job["op"] in ("test","compare","fps","profile") and self.benchmark is None:
             raise BridgeError("Benchmark config requires locally authorized benchmark mode")
         if job.get("close_after",False) and self.benchmark is None:
             raise BridgeError("close_after requires locally authorized benchmark mode")
-        if self.benchmark is not None and job["op"] in ("test","compare","fps"):
+        if self.benchmark is not None and job["op"] in ("test","compare","fps","profile"):
             running=self.benchmark_running()
             config=job.get("config",{})
             validate_benchmark_config(config)
@@ -2197,7 +2235,7 @@ class Session:
                     state=self.benchmark_execute({"op":"benchmark_start","config":config},staged=True)
                     if not state["benchmark"]["addon_connected"]:
                         raise BridgeError("Benchmark profiler did not connect")
-                if job["op"]=="fps":
+                if job["op"] in ("fps","profile"):
                     self.wait_addon_ready()
                 else:
                     self.wait_baseline_ready()
@@ -2311,7 +2349,7 @@ class Session:
                 state=self.benchmark_execute({"op":"benchmark_start","config":config},staged=True)
                 if not state["benchmark"]["addon_connected"]:
                     raise BridgeError("Benchmark profiler did not connect")
-            if mode=="fps":self.wait_addon_ready()
+            if mode in ("fps","profile"):self.wait_addon_ready()
             else:self.wait_baseline_ready()
             self.recovery_reload=False
             if mode=="compare":return self.compare(job,prepared,matrix=cases)
@@ -2358,10 +2396,17 @@ class Session:
         self.check_stop()
         op=job["op"]
         if op in BENCH_OPS:return self.benchmark_execute(job)
+        if op=="reshade_capabilities":
+            tokens=self.local("status",timeout=10).split()
+            return {"status":"ok","capabilities":sorted(t for t in tokens if re.fullmatch(r"[a-z0-9_]+_v[0-9]+",t)),
+                    "effects_enabled":"effects_enabled" in tokens,"generic_profile":"generic_profile_v1" in tokens,
+                    "uniform_metadata":"uniform_metadata_v1" in tokens,"catalog_operations":["techniques","uniforms","uniform_metadata","uniform_get"]}
         if op in CONTROL_OPS:
             caps=self.local("status",timeout=10).split()
             if "universal_controls_v1" not in caps:
                 raise BridgeError("Install matching universal ReShade profiler add-on")
+            if op=="uniform_metadata" and "uniform_metadata_v1" not in caps:
+                raise BridgeError("Install matching profiler add-on for uniform metadata")
             if op=="effects_set" and "effects_set_v1" not in caps:
                 raise BridgeError("Install matching ReShade profiler add-on with effects_set support")
             if op in CONFIG_OPS and "runtime_config_v1" not in caps:
@@ -2388,6 +2433,8 @@ class Session:
                         "compare_supported":"precompiled_pair_v1" in tokens,
                         "pair_matrix_supported":"pair_matrix_v1" in tokens,
                         "scoped_controls_supported":"scoped_controls_v1" in tokens,
+                        "generic_profile_supported":"generic_profile_v1" in tokens,
+                        "uniform_metadata_supported":"uniform_metadata_v1" in tokens,
                         "frame_capture_supported":"frame_capture_v1" in tokens and self.benchmark is not None,
                         "effects_set_supported":"effects_set_v1" in tokens,
                         "fps_profile_supported":"fps_profile_v1" in tokens,
@@ -2416,6 +2463,7 @@ class Session:
         if op=="finish":
             return {"status":"ok","finish":True}
         fps_mode=(op=="fps")
+        generic_profile=(op=="profile")
         commit=job.get("shader_commit")
         if commit and benchmark_test is None:
             data=fetch_shader(commit)
@@ -2430,6 +2478,8 @@ class Session:
         settings=job.get("settings",{})
         self.check_stop()
         caps=self.local("status",timeout=10).split()
+        if generic_profile and "generic_profile_v1" not in caps:
+            raise BridgeError("Install matching profiler add-on for generic profiling")
         if fps_mode and "fps_profile_v1" not in caps:
             raise BridgeError("Install matching FPS-profiling ReShade profiler add-on")
         if benchmark_test is not None and settings and "job_settings_v1" not in caps:
@@ -2467,15 +2517,31 @@ class Session:
                 self.reset_benchmark_scene(hwnd)
                 print(f"Scene reset confirmed: {op}; warmup {warm} ms",flush=True)
             profile_cmd=f"profile_fps {seconds} {warm}" if fps_mode else f"profile {seconds} {warm}"
+            if generic_profile:
+                target=job["target"]
+                profile_cmd=f"profile_target {encode_control_name(target['effect'])} {encode_control_name(target['technique'])} {seconds} {warm}"
             folder=Path(self.local(profile_cmd,timeout=seconds+35))
             tech_status=self.local("status",timeout=10)
             report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
             if report["valid_without_overlay"]==0:
                 raise BridgeError("No valid gameplay timing samples")
             validate_capture_quality(report,seconds,scene_workload,fps_only=fps_mode)
+            if generic_profile:
+                lines=raw["session.txt"].decode("utf-8-sig").splitlines()
+                if "Effect: "+target["effect"] not in lines or "Technique: "+target["technique"] not in lines:
+                    raise BridgeError("Captured the wrong effect or technique")
+                if report["valid_without_overlay"]!=report["submitted"]:raise BridgeError("Test contains invalid samples")
+                report["target"]=target
+                snapshot=bounded_read(folder/"profile_uniforms.csv",MAX_REPLY)
+                raw["profile_uniforms.csv"]=snapshot
+                entries=list(csv.DictReader(io.StringIO(snapshot.decode("utf-8-sig"))))
+                report["verified_uniform_elements"]=len(entries)
+                report["uniform_snapshot_sha256"]=sha(snapshot)
+                report["profile_state_verified_at_boundaries"]=True
+                report["first_settings"]={};report["last_settings"]={}
             if benchmark_test is not None:
                 if workload()!=scene_workload:raise BridgeError("Benchmark workload changed during test")
-                expected_effect="Effect: FPS_ONLY" if fps_mode else ("Effect: "+SHADER)
+                expected_effect="Effect: FPS_ONLY" if fps_mode else ("Effect: "+(target["effect"] if generic_profile else SHADER))
                 if expected_effect not in raw["session.txt"].decode("utf-8-sig").splitlines():
                     raise BridgeError("Captured the wrong effect")
                 if report["valid_without_overlay"]!=report["submitted"]:
@@ -2508,14 +2574,15 @@ class Session:
                            "shader_reload_performed":reloaded,"scene_reset":True,
                            "scene_workload":scene_workload,
                            "restored_baseline":self.standalone_base is None,
-                           "measurement_mode":"fps" if fps_mode else "standalone"})
+                           "measurement_mode":"fps" if fps_mode else "profile" if generic_profile else "standalone"})
 
         if defer_upload:
-            return report,compact,raw if job.get("raw",False) else {}
+            return report,compact,raw if job.get("raw",False) else ({"profile_uniforms.csv":raw["profile_uniforms.csv"]} if generic_profile else {})
         self.box.put(base+"summary.json",json_bytes(report))
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
         if job.get("raw",False):
             report["raw_files"]={n:self.box.upload(base+n,data) for n,data in raw.items()}
+        elif generic_profile:report["uniform_snapshot_files"]=self.box.upload(base+"profile_uniforms.csv",raw["profile_uniforms.csv"])
         return report
     def loop(self):
         last=0
@@ -2629,6 +2696,16 @@ class Session:
 
 def self_test():
     sid="a"*32
+    generic={"session":sid,"id":1,"op":"profile","target":{"effect":"Example.fx","technique":"ExampleTechnique"},"seconds":5}
+    assert validate_job(generic,sid,0)==generic
+    assert len(matrix_jobs(generic|{"op":"test_matrix","mode":"profile","cases":[{},{}]}))==2
+    for bad in (generic|{"settings":{"Gain":1}},generic|{"target":{"effect":"Example.fx"}},generic|{"target":{"effect":"Bad\nname","technique":"T"}}):
+        try:validate_job(bad,sid,0)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid generic profile accepted")
+    metadata=parse_control_result("uniform_metadata","metadata float 1 1 0 1 0.5 ui_min=0 ui_max=2 ui_label=4761696e")
+    assert metadata["values"]==[0.5] and metadata["annotations"]=={"ui_min":0,"ui_max":2,"ui_label":"Gain"}
+    assert control_command({"op":"uniform_metadata","effect":"A.fx","uniform":"Gain"}).startswith("uniform_metadata ")
     cap={"session":sid,"id":1,"op":"capture","stage":"both","transfer":"preview"}
     assert validate_job(cap,sid,0)==cap
     for bad in (cap|{"path":"C:/test"},cap|{"stage":"bad"},cap|{"reset":1}):
