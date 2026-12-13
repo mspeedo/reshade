@@ -18,8 +18,7 @@ installed BenchmarkHost executable; normal game sessions cannot launch or close 
    paste the token into chat. Enter it only into the local bridge prompt.
 3. Back up the existing ReShade DLL and profiler add-on. Install the supplied
    ReShade64.dll (rename to existing proxy DLL name, usually dxgi.dll) and
-   X36Profiler.addon64 in the game folder. This DLL is the previously built
-   6.8.0 profiler DLL. The add-on contains new local IPC support.
+   X36Profiler.addon64 in the game folder. Use the matching protocol 23 DLL, add-on and bridge executable.
 4. Put X36Bridge.exe beside EOTF_Boost_X36.fx in the actual shader directory.
    Launch the game, ensure the X36 technique is enabled. Run the bridge manually;
    supply mailbox name, token, game PID (Task Manager > Details), session
@@ -34,6 +33,52 @@ the original file may require manual recovery from
 %LOCALAPPDATA%\X36Bridge\active.lock can be removed only after confirming
 the previous bridge is not running. The add-on stops accepting commands
 after the local lease expires. Do not edit the shader concurrently.
+
+## Reproducible benchmarks (protocol 23)
+
+Install the matching ReShade64.dll, X36Profiler.addon64 and X36Bridge.exe.
+The benchmark host does not need an update. Check connected capabilities
+for `pair_inherit_v1` and `benchmark_reload_v2` before relying on recovery.
+
+Test plans now start from benchmark defaults. Each step inherits the previous
+step's configuration. To continue from the last session configuration, set
+`inherit_config` to true. An isolated plan restores the previous launch
+preferences when it closes the host. With `close_after:false` the running
+host keeps its final workload. Standalone jobs still inherit launch settings.
+
+```json
+{
+  "session":"SESSION","id":1,"op":"test_plan","inherit_config":false,
+  "require":{"fg_active":true,"fg_multiplier":2,"dlss_enabled":true,
+             "output_resolution":[3440,1440],"patterns":false,"paused":false},
+  "steps":[
+    {"name":"Day","config":{"mode":"pq","lighting":"daylight","dlss":"quality","framegen":2},
+     "job":{"op":"test","seconds":3}},
+    {"name":"Night","config":{"lighting":"night"},"require":{"lighting":"night"},
+     "job":{"op":"test","seconds":3}}
+  ]
+}
+```
+
+Optional `require` checks observed runtime fields at measurement boundaries.
+A missing or mismatched field fails the step. Use it on test, fps, profile,
+compare, test_matrix or capture jobs. Within plans the nested job takes
+precedence over the step, then the plan. Consult protocol.json for keys.
+These are host state checks, not continuous monitoring or proof of display FPS.
+For a paused capture explicitly require FG inactive if appropriate.
+
+The reserved X36 candidate compiles under the canonical effect's preset
+definitions in memory. Its resources stay separate. Before timing, the
+profiler compares the discovered macro lists and reports the first differing
+identifier without values. Older DLLs retain the stored-definition check.
+
+For an active, unmodified X36 baseline in a bridge-owned benchmark, the
+profiler can re-enable a lost technique, wait for a fresh render, then try
+one native clean reload. This may clear the ReShade effect cache. A remaining
+reload-stage failure permits one restart with the same staged shader and
+launch configuration. The bridge verifies readiness again before profiling.
+Game sessions never restart. Inspect `reload_result` on standalone tests.
+Do not retry failed restoration, cancellation or unsaved preset errors.
 
 ## Mailbox protocol (for ChatGPT)
 
@@ -230,7 +275,7 @@ The packaged DLL is now the corrected 6.8.0 version from run 47335766491.
 
 Use the new **compare** operation for shader-code optimization rather than three
 separate test jobs that replace/recompile the canonical shader. Both the new
-EXE and add-on are required; the instrumented 6.8.0 DLL is unchanged.
+EXE and add-on are required; use the matching instrumented DLL for automatic definition inheritance.
 The canonical shader currently installed is A (baseline); B is the exact
 public commit specified as shader_commit. If a different baseline is needed,
 install it with a separate reload job first and verify its hash. Never assume

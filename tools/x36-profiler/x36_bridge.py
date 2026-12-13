@@ -555,7 +555,7 @@ def matrix_jobs(job):
     mode=job.get("mode","test")
     if mode not in ("test","fps","compare","profile"):
         raise BridgeError("Invalid test matrix mode")
-    common={k:v for k,v in job.items() if k in ("session","id","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms","target","telemetry")}
+    common={k:v for k,v in job.items() if k in ("session","id","require","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms","target","telemetry")}
     cases=job.get("cases")
     if not isinstance(cases,list) or not 1<=len(cases)<=16:
         raise BridgeError("Test matrix requires 1 to 16 cases")
@@ -583,13 +583,34 @@ PLAN_ACTIONS={"test","fps","profile","compare","test_matrix","capture"}
 PLAN_WINDOW_LIMIT=96
 PLAN_BUFFER_LIMIT=128*1024*1024
 
+WORKLOAD_FLAGS={"fg_active","dlss_enabled","streamline","paused","patterns","taa","ao","bloom","balloons",
+                "artifact_stress","gpu_profile","hdr_stats","fullscreen","inspection_zoom","fixed_scene"}
+WORKLOAD_SIZES={"render_resolution","output_resolution"}
+
+def validate_requirements(req):
+    if not isinstance(req,dict):raise BridgeError("Expected a workload requirement object")
+    for key,v in req.items():
+        if key in WORKLOAD_FLAGS:ok=type(v) is bool
+        elif key in WORKLOAD_SIZES:ok=isinstance(v,list) and len(v)==2 and all(type(n) is int and 0<n<=65535 for n in v)
+        elif key=="fg_multiplier":ok=type(v) is int and 1<=v<=6
+        elif key in BENCH_LIVE_ENUMS:ok=v in BENCH_LIVE_ENUMS[key]
+        else:raise BridgeError("Unsupported workload requirement")
+        if not ok:raise BridgeError("Invalid workload requirement: "+key)
+
+def verify_workload(job,state):
+    for key,expected in job.get("require",{}).items():
+        actual=state.get(key)
+        if type(actual)!=type(expected) or actual!=expected:
+            raise BridgeError(f"Workload mismatch: {key} expected {expected}, observed {actual}")
+
 def plan_steps(job):
+    validate_requirements(job.get("require",{}))
     steps=job.get("steps")
     if not isinstance(steps,list) or not 1<=len(steps)<=24:
         raise BridgeError("Test plan requires 1 to 24 steps")
     result=[];windows=0;names=set()
     for i,step in enumerate(steps,1):
-        if not isinstance(step,dict) or set(step)-{"name","config","preprocessor","job"}:
+        if not isinstance(step,dict) or set(step)-{"name","config","preprocessor","job","require"}:
             raise BridgeError("Invalid test plan step")
         name=step.get("name",f"step-{i}")
         if not valid_control_name(name) or len(name.encode("utf-8"))>128 or name in names:
@@ -601,6 +622,10 @@ def plan_steps(job):
         if not isinstance(action,dict) or action.get("op") not in PLAN_ACTIONS or set(action)&{"session","id","config","close_after"}:
             raise BridgeError("Invalid test plan action")
         sub=action|{"session":job["session"],"id":job["id"]}
+        validate_requirements(step.get("require",{}))
+        validate_requirements(action.get("require",{}))
+        required=job.get("require",{})|step.get("require",{})|action.get("require",{})
+        if required:sub["require"]=required
         validate_job(sub,job["session"],job["id"]-1)
         preprocessor=step.get("preprocessor")
         if preprocessor is not None:
@@ -617,7 +642,7 @@ def plan_steps(job):
         result.append((name,config,preprocessor,sub))
     return result
 
-BRIDGE_PROTOCOL=22
+BRIDGE_PROTOCOL=23
 
 def operation_manifest():
     """JSON Schema describes job shape; the native validators remain authoritative."""
@@ -702,13 +727,17 @@ def operation_manifest():
     case=obj({"name":name,**timing,**inline,"settings":settings,"rounds":compare["rounds"]})
     matrix=common|{"target":target,"rounds":compare["rounds"],"mode":enum(("test","fps","profile","compare"),"test"),"cases":array(case,16,1)}
     add("test_matrix","Run cases with shared launch config and revision/target.",matrix,("cases",),scope="benchmark")
+    requirements=obj({**{k:boolean for k in sorted(WORKLOAD_FLAGS)},
+        **{k:array(integer(1,65535),2,2) for k in sorted(WORKLOAD_SIZES)},
+        **{k:enum(v) for k,v in BENCH_LIVE_ENUMS.items()},"fg_multiplier":integer(1,6)})
     actions=[]
     for op in sorted(PLAN_ACTIONS):
+        operations[op]["inputSchema"]["properties"]["require"]=requirements
         schema=operations[op]["inputSchema"]
         fields={k:v for k,v in schema["properties"].items() if k not in ("config","close_after")}
         actions.append(obj({"op":{"const":op},**fields},("op",*schema["required"])))
-    step=obj({"name":name,"config":config,"preprocessor":obj({"effect":name,"definitions":definitions},("effect","definitions")),"job":{"oneOf":actions}},("job",))
-    add("test_plan","Execute ordered workload transitions, captures and matrices.",{"steps":array(step,24,1),"close_after":boolean},("steps",),scope="benchmark")
+    step=obj({"name":name,"require":requirements,"config":config,"preprocessor":obj({"effect":name,"definitions":definitions},("effect","definitions")),"job":{"oneOf":actions}},("job",))
+    add("test_plan","Execute ordered workload transitions, captures and matrices.",{"steps":array(step,24,1),"close_after":boolean,"inherit_config":{"type":"boolean","default":False},"require":requirements},("steps",),scope="benchmark")
     rgb=array({"type":"number","minimum":0},3,3)
     patch=obj({"rgb":rgb,"background":rgb,"area":{"type":"number"},"pos_x":{"type":"number"},"pos_y":{"type":"number"},"label":{"type":"string","maxLength":64}},("rgb",))
     add("measure","Measure locally authorized ColourSpace patches.",{"variant":enum(("raw","shader")),"shader_commit":commit,"settings":settings,"warmup_ms":timing["warmup_ms"],"patches":array(patch,64,1)},("variant","patches"),scope="colourspace")
@@ -733,9 +762,14 @@ def validate_job(obj, session, last):
         return None
     op = obj.get("op")
     if op=="test_plan":
-        if set(obj)-{"session","id","op","steps","close_after"} or type(obj.get("close_after",True)) is not bool:
+        if type(obj.get("inherit_config",False)) is not bool:raise BridgeError("Invalid inherit_config flag")
+        if set(obj)-{"session","id","op","steps","close_after","require","inherit_config"} or type(obj.get("close_after",True)) is not bool:
             raise BridgeError("Invalid test plan fields")
         plan_steps(obj)
+        return obj
+    if isinstance(op,str) and op in PLAN_ACTIONS and "require" in obj:
+        validate_requirements(obj["require"])
+        validate_job({k:v for k,v in obj.items() if k!="require"},session,last)
         return obj
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
@@ -2243,10 +2277,14 @@ class Session:
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
     LOCAL_ERRORS = ("Clear temporary preprocessor definitions before configuration changes","Matching runtime compile/preset ABI required","Restore temporary ReShade overrides before compile or preset operations","Invalid compile/preset request","Invalid compile/preset response","Current preset unavailable","Compile/preset catalog too large","Clear temporary preprocessor definitions before preset changes","Clear temporary preprocessor definitions before comparison","Compilation failed; previous saved state restored","Compilation failed; restoration not verified","Saved definitions restored but compilation failed","Compile/preset reload or restoration timed out","Profile state snapshot unavailable","Invalid generic profile request","Requested technique must be loaded and enabled","Profile target changed during capture","Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
-    PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
+    RELOAD_FAILURES=("Reload compilation failed","Reload technique missing","Reload technique disabled",
+                     "Reload render unconfirmed","Reload completion timeout")
+    PAIR_ERRORS = ("Pair compiled definitions unavailable","Reload global effects disabled","Benchmark reload requires an active unmodified baseline","Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
     def safe_local_reason(cls,raw):
+        if raw in cls.RELOAD_FAILURES:return raw
+        if re.fullmatch(r"Pair definition mismatch:[A-Za-z_][A-Za-z0-9_]{0,127}",raw):return raw
         if raw in cls.LOCAL_ERRORS or raw in cls.PAIR_ERRORS or raw in ("Measurement idle requires all techniques disabled and overlay closed","Measurement requires verified raw idle or freshly rendered X36","Measurement restoration failed","Measurement state changed","Measurement requires only X36 active, overlay closed and a rendered baseline","Measurement settings snapshot unavailable","Finish measurement before another operation"):return raw
         m=re.fullmatch(r"(Pair (?:baseline|candidate) (?:schema|readback)) (missing|extra|type|value):([A-Za-z_]\w*)",raw)
         if m:
@@ -2348,6 +2386,24 @@ class Session:
             result.update({"benchmark_closed":True,"restored_original":True})
         return result
 
+    def reload_benchmark(self):
+        # Only the owned host may be restarted. Keep staged bytes and the
+        # exact launch arguments, and never retry cancellation or scope errors.
+        if "benchmark_reload_v2" not in self.local("status",timeout=10).split():
+            return self.local("reload")
+        try:
+            return self.local("reload_benchmark",timeout=70)
+        except BridgeError as exc:
+            if str(exc) not in {"reload_benchmark: "+r for r in self.RELOAD_FAILURES}:raise
+            reason=str(exc)
+        self.check_stop()
+        if sha(bounded_read(self.shader,MAX_SHADER))!=self.current_hash:raise BridgeError("Shader changed outside bridge")
+        state=self.benchmark_execute({"op":"benchmark_start" if not self.benchmark_running() else "benchmark_restart"},staged=True)
+        if not state["benchmark"]["addon_connected"]:raise BridgeError(reason+"; restart failed to connect")
+        try:self.wait_baseline_ready()
+        except BridgeError as exc:raise BridgeError(reason+"; restart failed: "+str(exc)) from exc
+        return reason+"; recovered by benchmark restart"
+
     def prepare_standalone(self,job,running):
         commit=job.get("shader_commit")
         if not commit:return False
@@ -2358,14 +2414,14 @@ class Session:
         if data==current:return False
         if self.standalone_base is None:self.standalone_base=current
         self.replace(data)
-        if running:self.local("reload")
+        if running:self.reload_result=self.reload_benchmark()
         return running
 
     def restore_comparison_base(self,running):
         if self.standalone_base is None:return
         if self.current_hash!=sha(self.standalone_base):
             self.replace(self.standalone_base)
-            if running:self.local("reload")
+            if running:self.reload_result=self.reload_benchmark()
         self.standalone_base=None
 
     def stage_pair(self,job):
@@ -2417,6 +2473,7 @@ class Session:
                 raise BridgeError("Benchmark main window not ready")
             def workload():
                 current=benchmark_read_state(scene_hwnd)
+                verify_workload(job,current)
                 if current.get("reset_pending") or not current.get("rendered_frame",True):
                     raise BridgeError("Benchmark scene not ready")
                 if any(current.get(k) for k in ("hdr_stats","gpu_profile","inspection_zoom")):
@@ -2796,6 +2853,7 @@ class Session:
                 self.check_stop()
             finally:report=sampler.finish()
             return {"status":"ok","gpu_telemetry":report}
+        if job.get("require") and self.benchmark is None:raise BridgeError("Workload requirements need a benchmark")
         if job["op"]=="test_plan":return self.test_plan(job)
         if job["op"]=="capture":return self.capture_frame(job)
         if job["op"]=="test_matrix":return self.test_matrix(job)
@@ -2813,6 +2871,7 @@ class Session:
         if job.get("close_after",False) and self.benchmark is None:
             raise BridgeError("close_after requires locally authorized benchmark mode")
         if self.benchmark is not None and job["op"] in ("test","compare","fps","profile"):
+            self.reload_result=None
             running=self.benchmark_running()
             config=job.get("config",{})
             validate_benchmark_config(config)
@@ -2869,7 +2928,9 @@ class Session:
             if "temporary_defines_active" in caps:
                 raise BridgeError("Clear existing temporary preprocessor definitions before test plan")
         # Validate all launch transitions before the first measurement.
-        desired=dict(self.benchmark_config)
+        prior=dict(self.benchmark_config)
+        isolated=not job.get("inherit_config",False)
+        desired=dict(BENCH_DEFAULTS if isolated else prior)
         for _,config,_,_ in steps:
             desired=merge_benchmark_config(desired,config)
             benchmark_argv(desired)
@@ -2887,7 +2948,8 @@ class Session:
                 checkpoint=self.diagnostic_checkpoint()
                 running=self.benchmark_running()
                 current=dict(self.benchmark_config)
-                desired=merge_benchmark_config(current,config)
+                fresh=isolated and i==1
+                desired=merge_benchmark_config(BENCH_DEFAULTS if fresh else current,config)
                 state=self.benchmark_state() if running and current!=desired else {}
                 transition,live=plan_transition(current,desired,running,state.get("runtime"))
                 if hasattr(self,"progress_lock"):self.set_progress("plan_step",step=i,total=len(steps),transition=transition)
@@ -2898,6 +2960,8 @@ class Session:
                     self.benchmark_execute({"op":"benchmark_set","config":live})
                     if self.benchmark_config!=desired:
                         raise BridgeError("Live plan configuration not committed")
+                if fresh and not self.benchmark_running():
+                    self.benchmark_config=dict(BENCH_DEFAULTS)
                 # A cold measurement can stage the requested shader before
                 # launch. Capture/compile operations require a running host.
                 if (preprocessor is not None or sub["op"]=="capture") and not self.benchmark_running():
@@ -2917,6 +2981,7 @@ class Session:
                         try:self.execute_job({"op":"preprocessor_clear"})
                         except (BridgeError,OSError) as exc:
                             raise RestorationError("Plan compile override restoration not verified") from exc
+                report["required_workload"]=sub.get("require",{})
                 report["step_diagnostics"]=Session.plan_diagnostics(self,checkpoint,buffer,self.plan_step_root)
                 report.update({"name":name,"index":i,"transition":transition,
                                "requested_config":config,"effective_launch_config":dict(self.benchmark_config),
@@ -2946,9 +3011,10 @@ class Session:
         finally:
             self.box=original_box
             self.plan_step_root=None
+            if isolated and not self.benchmark_running():self.benchmark_config=prior
         # The timed windows are finished and cleanup has run. Publish files
         # only now, keeping normal per-case and per-window paths intact.
-        report={"status":"error" if failure else "ok","steps":results,"completed_steps":len(results),
+        report={"status":"error" if failure else "ok","inherit_config":not isolated,"steps":results,"completed_steps":len(results),
                 "total_steps":len(steps),"benchmark_launches":self.benchmark_launch_generation-generation,
                 "benchmark_closed":not self.benchmark_running(),"close_after":job.get("close_after",True)}
         if failure:
@@ -2995,6 +3061,7 @@ class Session:
                 if not self.benchmark_running():raise BridgeError("Benchmark exited during capture warmup")
                 self.stop_event.wait(min(.05,max(0,deadline-time.monotonic())))
             if scoped:self.local("scope_verify",timeout=10)
+            verify_workload(job,benchmark_read_state(hwnd))
             self.benchmark_capture_seq+=1
             if self.benchmark_capture_seq>0x1fffffff:raise BridgeError("Capture sequence exhausted")
             folder=check_local(self.benchmark_capture_root/("capture-"+str(self.benchmark_capture_seq)))
@@ -3010,6 +3077,7 @@ class Session:
                 self.stop_event.wait(.05)
             if scoped:self.local("scope_verify",timeout=10)
             after=benchmark_read_state(hwnd)
+            verify_workload(job,after)
             for key in ("output_resolution","render_resolution","camera","lighting","fullscreen","fg_multiplier","dlss_enabled"):
                 if after.get(key)!=state.get(key):
                     raise BridgeError("Benchmark workload changed during frame capture")
@@ -3029,7 +3097,7 @@ class Session:
         marker=folder/"bypass.txt"
         bypass=marker.is_file()
         if bypass and bounded_read(check_local(marker),16)!=b"1":raise BridgeError("Invalid bypass capture marker")
-        result={"status":"ok","metadata":meta,"scene_reset":job.get("reset",True),"warmup_ms":warm,
+        result={"status":"ok","metadata":meta,"scene_workload":after,"scene_reset":job.get("reset",True),"warmup_ms":warm,
                 "same_frame":stage==3,"benchmark_pid":self.child.pid,"capture_provider":"benchmark_addon_v1","bypass":bypass,"captures":{}}
         base=Session.result_root(self,job)
         for bit,name in ((1,"before"),(2,"after")):
@@ -3061,6 +3129,7 @@ class Session:
         # One source revision and one benchmark launch configuration per matrix.
         if self.benchmark is None or self.colourspace is not None or self.control_only:
             raise BridgeError("Test matrix requires benchmark mode")
+        self.reload_result=None
         cases=matrix_jobs(job)
         mode=job.get("mode","test")
         running=self.benchmark_running()
@@ -3197,7 +3266,7 @@ class Session:
                 self.check_stop()
                 if sha(data)!=self.current_hash:self.replace(data)
             try:
-                status=self.local("reload")
+                status=self.reload_benchmark() if self.benchmark is not None and self.benchmark_running() else self.local("reload")
                 self.recovery_reload=False
                 if commit and self.benchmark is not None:self.standalone_base=None
                 return {"status":"ok","reload":status,"shader_commit":commit,**self.diagnostics()}
@@ -3259,6 +3328,7 @@ class Session:
                 if not hwnd:raise BridgeError("Benchmark main window not ready")
                 def workload():
                     current=benchmark_read_state(hwnd)
+                    verify_workload(job,current)
                     if current.get("reset_pending") or not current.get("rendered_frame",True):
                         raise BridgeError("Benchmark scene not ready")
                     if any(current.get(k) for k in ("hdr_stats","gpu_profile","inspection_zoom")):
@@ -3322,7 +3392,7 @@ class Session:
             benchmark_result=({"benchmark_pid":self.child.pid,"benchmark_reused":not cold,"benchmark_closed":False,"close_after":False}
                               if defer_upload else self.benchmark_measurement_end(job,not cold))
             report.update({**benchmark_result,"candidate_staged_before_launch":bool(cold and commit),
-                           "shader_reload_performed":reloaded,"scene_reset":True,
+                           "shader_reload_performed":reloaded,"reload_result":getattr(self,"reload_result",None),"scene_reset":True,
                            "scene_workload":scene_workload,
                            "restored_baseline":self.standalone_base is None,
                            "measurement_mode":"fps" if fps_mode else "profile" if generic_profile else "standalone"})
@@ -3618,6 +3688,54 @@ def self_test():
     assert [e[1] for e in events if e[0]=="capture"]==[1,1,1,2]
     assert ("preprocessor_set",1) in events and ("preprocessor_clear",1) in events
     assert max(i for i,e in enumerate(events) if e[0]=="capture")<min(i for i,e in enumerate(events) if e[0]=="upload")
+    # A previous paused chart must not contaminate the next measurement.
+    prior=dict(BENCH_DEFAULTS,patterns=True,paused=True,extra_args=["--custom"])
+    fake.benchmark_config=prior.copy()
+    observed=[]
+    def record(job):
+        result=plan_run(job)
+        observed.append((dict(fake.benchmark_config),job["require"]))
+        return result
+    fake.execute=record
+    required={"fg_active":True,"fg_multiplier":2,"output_resolution":[3440,1440]}
+    isolated=plan|{"require":required,"steps":[{"job":{"op":"test"},"require":{"patterns":False}}]}
+    assert validate_job(isolated,sid,0)
+    assert Session.test_plan(fake,isolated)["status"]=="ok"
+    assert observed[-1]==(BENCH_DEFAULTS,required|{"patterns":False}) and fake.benchmark_config==prior
+    assert Session.test_plan(fake,isolated|{"inherit_config":True})["status"]=="ok"
+    assert observed[-1][0]==prior
+    verify_workload(isolated,required)
+    for wrong in ({},required|{"fg_active":False},required|{"fg_multiplier":1},required|{"output_resolution":[1920,1080]}):
+        try:verify_workload(isolated,wrong)
+        except BridgeError:pass
+        else:raise AssertionError("Wrong workload accepted")
+    for bad in ({"fg_active":1},{"fg_multiplier":True},{"unknown":False},{"output_resolution":[0,1]}):
+        try:validate_job(isolated|{"require":bad},sid,0)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid requirement accepted")
+    assert matrix_jobs(tjob|{"mode":"test","require":required,"cases":[{}]})[0][1]["require"]==required
+    assert Session.safe_local_reason("Pair definition mismatch:ADVANCED_CONTRAST_RECOVERY").endswith("RECOVERY")
+    assert "private" not in Session.safe_local_reason("Pair definition mismatch:private=123")
+    with tempfile.TemporaryDirectory() as td:
+        staged=Path(td)/"test.fx";staged.write_bytes(b"test")
+        restarted=[]
+        host=SimpleNamespace(check_stop=lambda:None,benchmark_running=lambda:True,shader=staged,
+            current_hash=sha(b"test"),RELOAD_FAILURES=Session.RELOAD_FAILURES,
+            benchmark_execute=lambda job,staged:restarted.append((job,staged)) or {"benchmark":{"addon_connected":True}},
+            wait_baseline_ready=lambda:restarted.append("verified"))
+        def reload_stub(cmd,timeout):
+            if cmd=="status":return "benchmark_reload_v2"
+            assert cmd=="reload_benchmark"
+            raise BridgeError("reload_benchmark: "+failure)
+        host.local=reload_stub
+        failure="Reload technique missing"
+        assert "recovered" in Session.reload_benchmark(host)
+        assert restarted==[({"op":"benchmark_restart"},True),"verified"]
+        failure="Reload global effects disabled"
+        try:Session.reload_benchmark(host)
+        except BridgeError:pass
+        else:raise AssertionError("Unsafe automatic retry")
+        assert len(restarted)==2
     events.clear();fake.benchmark_config=dict(BENCH_DEFAULTS)
     def failing_plan(job):
         if job["op"]=="test_matrix":raise BridgeError("mock failed capture")

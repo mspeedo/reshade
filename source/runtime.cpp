@@ -1214,6 +1214,8 @@ extern "C" __declspec(dllexport) int ReShadeBridgeConfigValues(reshade::api::eff
 int reshade::runtime::bridge_compile_preset(unsigned action, const char *target, const char *const *items, size_t count, char *output, size_t *output_size)
 {
 #if RESHADE_ADDON
+	// Action 10 advertises the reserved comparison filename's shared preset scope.
+	if (action == 10) return 1;
 	if (action == 0) return 1;
 	if (action == 8) return _bridge_compile_definitions.empty() && !_bridge_compile_clear_pending ? 1 : 2;
 	const bool busy = is_loading() || !_reload_required_effects.empty() || _is_in_preset_transition;
@@ -1255,6 +1257,26 @@ int reshade::runtime::bridge_compile_preset(unsigned action, const char *target,
 	const auto effect_it = std::find_if(_effects.begin(), _effects.end(), [&](const effect &e) {
 		return e.source_file.filename().u8string() == name;
 	});
+	if (action == 11)
+	{
+		// Check the definitions actually discovered during preprocessing, including
+		// source defaults. Never export arbitrary macro values or paths.
+		const auto baseline = std::find_if(_effects.begin(), _effects.end(), [](const effect &e) {
+			return e.source_file.filename() == L"EOTF_Boost_X36.fx";
+		});
+		if (name != "EOTF_Boost_X36_BridgeCandidate.fx" || baseline == _effects.end() || effect_it == _effects.end() ||
+			!baseline->compiled || !effect_it->compiled || baseline->skipped || effect_it->skipped)
+			return 8;
+		const auto &left = baseline->definitions;
+		const auto &right = effect_it->definitions;
+		if (left == right) return 1;
+		const auto mismatch = std::mismatch(left.begin(), left.end(), right.begin(), right.end());
+		const auto &key = mismatch.second == right.end() ||
+			(mismatch.first != left.end() && mismatch.first->first < mismatch.second->first) ?
+			mismatch.first->first : mismatch.second->first;
+		if (is_identifier(key)) emit({ key });
+		return 11;
+	}
 	if (action == 1)
 	{
 		// Explicit scopes: global/preset are stored definitions; an effect
@@ -1907,7 +1929,14 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 	if (const auto preset_it = _preset_preprocessor_definitions.find({});
 		preset_it != _preset_preprocessor_definitions.end())
 		preprocessor_definitions.insert(preprocessor_definitions.begin(), preset_it->second.cbegin(), preset_it->second.cend());
-	if (const auto preset_it = _preset_preprocessor_definitions.find(effect_name);
+	// The private comparison copy keeps its own resources and cache identity.
+	// Resolve only its compiler inputs through the original preset section.
+	const std::string &definition_scope =
+#if RESHADE_ADDON
+		effect_name == "EOTF_Boost_X36_BridgeCandidate.fx" ? std::string("EOTF_Boost_X36.fx") :
+#endif
+		effect_name;
+	if (const auto preset_it = _preset_preprocessor_definitions.find(definition_scope);
 		preset_it != _preset_preprocessor_definitions.end())
 		preprocessor_definitions.insert(preprocessor_definitions.begin(), preset_it->second.cbegin(), preset_it->second.cend());
 

@@ -77,6 +77,7 @@ struct LocalControl {
     uint64_t last=0,pending=0;
     std::string action;
     bool reloadSeen=false,renderSeen=false;
+    bool benchmarkReload=false,wasEnabled=false,attemptedEnable=false,cleanRetry=false;
     int profileSeconds=0,originalSeconds=20,pairWarmupMs=2000;
     bool pairReset=false;
     std::string compilePreviousPreset;
@@ -896,6 +897,9 @@ static std::map<std::string,std::string> pairDefinitions(effect_runtime* rt,cons
     }
     return result;
 }
+static bool inheritedPairDefinitions(effect_runtime* rt) {
+    return bridgeCompilePreset && bridgeCompilePreset(rt,10,nullptr,nullptr,0,nullptr,nullptr)==1;
+}
 static bool onlyMeasurementTarget(effect_runtime* rt,bool raw) {
     auto h=rt->find_technique(TargetEffect,TargetTechnique);
     if(raw)return allMeasurementTechniquesDisabled(rt);
@@ -1072,8 +1076,16 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             if(!c.renderSeen)return;
             if(c.action=="pair_load"){
                 if(!c.reloadSeen)return;
-                if(pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)){
+                if(!inheritedPairDefinitions(rt)&&pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)){
                     respond(c,false,"Pair compile definitions differ after reload");return;
+                }
+                if(inheritedPairDefinitions(rt)){
+                    char key[130]={};size_t len=sizeof(key);
+                    const int check=bridgeCompilePreset(rt,11,CandidateEffect,nullptr,0,key,&len);
+                    if(check==3)return;
+                    if(check!=1){
+                        respond(c,false,check==11?std::string("Pair definition mismatch:")+key:"Pair compiled definitions unavailable");return;
+                    }
                 }
                 auto problem=pairUniformProblem(rt,TargetEffect,c.pairSettings,false);
                 if(!problem.empty()){
@@ -1227,7 +1239,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         }
         if(now>=c.deadline) {
             if((c.action=="profile"||c.action=="profile_phase")&&s.recording)stop(s);
-            respond(c,false,"Local operation timed out");return;
+            respond(c,false,c.action=="reload"?(c.reloadSeen?"Reload render unconfirmed":"Reload completion timeout"):"Local operation timed out");return;
         }
         if(c.action=="measurement_reload_idle") {
             if(c.reloadSeen&&restoreMeasurementIdle(rt,c)){
@@ -1236,13 +1248,33 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             return;
         }
         if(c.action=="reload") {
-            if(c.reloadSeen&&c.renderSeen){respond(c,true,"Target reloaded and rendered");return;}
-            if(c.reloadSeen&&now>=c.warmup) {
-                auto tech=rt->find_technique(TargetEffect,TargetTechnique);
-                if(!tech.handle||!rt->get_technique_state(tech)||!rt->get_effects_state()){
-                    respond(c,false,"Reload finished but target missing or disabled; inspect compiler diagnostics");return;
+            if(c.reloadSeen&&c.renderSeen){
+                respond(c,true,c.cleanRetry?"Target rendered after clean retry":
+                    c.attemptedEnable?"Target rendered after reactivation":"Target reloaded and rendered");return;
+            }
+            if(!c.reloadSeen)return;
+            const int state=bridgeConfig?bridgeConfig(rt,3,nullptr,nullptr,nullptr):1;
+            if(state==4)return;
+            const auto tech=rt->find_technique(TargetEffect,TargetTechnique);
+            if(!rt->get_effects_state()){respond(c,false,"Reload global effects disabled");return;}
+            if(c.benchmarkReload&&tech.handle&&state==1&&!rt->get_technique_state(tech)&&!c.attemptedEnable){
+                c.attemptedEnable=true;
+                rt->set_technique_state(tech,true);
+                c.warmup=now+std::chrono::seconds(3);
+                return;
+            }
+            if(now<c.warmup)return;
+            if(c.benchmarkReload&&!c.cleanRetry&&bridgeConfig&&bridgeConfig(rt,5,nullptr,nullptr,nullptr)==1){
+                const int retry=bridgeConfig(rt,4,nullptr,nullptr,nullptr);
+                if(retry==3)return;
+                if(retry==6){respond(c,false,"Save or discard unsaved preset changes first");return;}
+                if(retry==2||retry==7){
+                    c.cleanRetry=true;c.reloadSeen=false;c.renderSeen=false;c.attemptedEnable=false;
+                    return;
                 }
             }
+            respond(c,false,state==5?"Reload compilation failed":!tech.handle?"Reload technique missing":
+                !rt->get_technique_state(tech)?"Reload technique disabled":"Reload render unconfirmed");
             return;
         }
         if(c.action=="warmup_fps") {
@@ -1332,7 +1364,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(preloaded&&!rt->find_technique(CandidateEffect,CandidateTechnique).handle){
             respond(c,false,"Preloaded candidate not found; inspect compiler diagnostics");return;
         }
-        if(pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)){
+        if(!inheritedPairDefinitions(rt)&&pairDefinitions(rt,TargetEffect)!=pairDefinitions(rt,CandidateEffect)){
             respond(c,false,"Pair compile definitions differ before reload");return;
         }
         if(!readPairUniforms(rt,TargetEffect,c.pairSettings)){
@@ -1540,7 +1572,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" scoped_controls_v1 pair_matrix_v1 precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
+        if(inheritedPairDefinitions(rt))status+=" pair_inherit_v1";
+        status+=" benchmark_reload_v2 scoped_controls_v1 pair_matrix_v1 precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         if(registerBridge)status+=" generic_profile_v1";
         status+=" uniform_metadata_v1";
@@ -1553,7 +1586,17 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         respond(c,true,status);return;
     }
     if(universalControl(rt,c,op,in))return;
-    if(op=="reload") {
+    if(op=="reload"||op=="reload_benchmark") {
+        c.benchmarkReload=op=="reload_benchmark";
+        c.action="reload";c.variant='A';
+        c.attemptedEnable=false;c.cleanRetry=false;
+        const auto previous=rt->find_technique(TargetEffect,TargetTechnique);
+        c.wasEnabled=previous.handle&&rt->get_technique_state(previous)&&rt->get_effects_state();
+        if(c.benchmarkReload&&(!c.wasEnabled||c.scoped||!c.original.empty()||!c.originalTechniques.empty()||
+           c.originalEffectsCaptured||c.pair||c.pairPreparing||c.measurementActive||
+           (bridgeCompilePreset&&bridgeCompilePreset(rt,8,nullptr,nullptr,0,nullptr,nullptr)!=1))){
+            respond(c,false,"Benchmark reload requires an active unmodified baseline");return;
+        }
         // A missing technique can indicate a parser failure; full effect reload
         // lets ReShade rediscover it. No other effect files are changed.
         const bool found=rt->find_technique(TargetEffect,TargetTechnique).handle!=0;
