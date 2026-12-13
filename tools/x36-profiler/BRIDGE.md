@@ -563,3 +563,65 @@ Set the optional boolean `clear_cache` to true on `config_reload` to reload loca
 The native endpoint permits generic keys in GENERAL, INPUT, OVERLAY, STYLE and SCREENSHOT, subject only to transport size/format and the local security boundary (path, command, credential, executable, add-on loading and other filesystem-sensitive options are excluded; see runtime.cpp). It accepts safe scalar/array values without bridge-specific limits or enum validation. The native runtime is responsible for interpretation; invalid values can be ignored, clamped or cause errors. Full reload may reselect a locally configured startup preset, consistent with the normal ReShade Reload action. Runtime configuration writes cannot run during comparison or measurement.
 
 Benchmark launch/restart also forwards existing and future parameter values without validating numerical ranges, enums or DLSS/FG combinations. The host decides whether the requested combination is supported. Named boolean aliases and existing default settings remain for compatibility; `extra_args` carries literal safe command-line tokens. For completely unmodified launch arguments use `config: {"argv": ["--dlss", "quality", "--framegen", "2", "--future-option", "value"]}`. This replaces the entire launch configuration, sends tokens in order, and injects no defaults. An empty `argv` launches with the host's own defaults. A subsequent empty restart reuses the raw arguments; supplying named options returns to named mode. Live overrides are not written back into raw argv. Live settings still use the host's current numeric IPC command IDs and enum encoding; future options not exposed by live IPC require restart. No remote executable selection, arbitrary path or shell execution is permitted.
+
+
+## Local test matrix (protocol 11)
+
+Use `test_matrix` for repeated configurations of one shader or one compatible
+A/B shader pair. The session must be in benchmark mode. The launch configuration
+is shared across all cases, and the benchmark is started only if not running.
+Changing an existing process's launch configuration requires an explicit restart.
+Runtime shader settings are scoped to each case; the scene is reset and
+acknowledged, then warmed up before each capture. All captures finish before
+result uploads start. Use `close_after: true` to release the benchmark and
+restore the session original shader before uploading.
+
+Example (replace SESSION and use a monotonically increasing job ID):
+
+```json
+{
+  "session": "SESSION",
+  "id": 25,
+  "op": "test_matrix",
+  "mode": "test",
+  "config": {"mode": "pq", "width": 3440, "height": 1440, "dlss": "quality", "framegen": 2},
+  "seconds": 5,
+  "warmup_ms": 2000,
+  "settings": {"EnableEOTFBoost": true, "MaxAPLBoostStrength": 0.9},
+  "cases": [
+    {"name": "no-sharpen", "settings": {"EnableNeuralSharpen": false}},
+    {"name": "sharpen", "settings": {"EnableNeuralSharpen": true}}
+  ],
+  "close_after": true
+}
+```
+
+- Mode `test` measures X36 GPU timing and FPS. Optional top-level
+  `shader_commit` selects one revision once, staging it before a cold launch
+  or hot-reloading it once in the existing process. Omit it for the current
+  shader. Mode `fps` measures present intervals and supports the existing
+  inline global-effect, technique and uniform controls.
+- Mode `compare` requires a top-level candidate `shader_commit` and uses
+  the installed canonical baseline (or an explicitly selected comparison
+  baseline). The pair is staged and primed once. The new add-on capability
+  `pair_matrix_v1` synchronizes each case's settings to both compiled variants,
+  without effect reloads between cases. Each case runs its own odd A-B-...-A
+  sequence (default five windows; `rounds` may be 3, 5, 7 or 9).
+  Each case starts from the original pair snapshot; after the last case
+  baseline settings and technique are restored. Compatible uniform schemas,
+  equal compile definitions, Performance Mode off and SkipLoadingDisabledEffects
+  off are required, as with ordinary comparisons.
+- Common `settings` are merged with each case's `settings`; case values win.
+  Other per-case timing and inline-control fields replace the common field.
+  Omitted settings return to the original snapshot, not the preceding case.
+  Per-case launch configurations or source revisions are not accepted.
+- Cases are measured in the submitted order; repeat named cases to alternate
+  settings when testing small performance differences. The matrix allows up
+  to 16 cases, 48 total measurement windows, and 128 MiB of buffered capture
+  payload. The existing per-window timing and mailbox request limits apply.
+- Results are under `results/<session>/<id>/cases/<index>/`, with separate
+  timing files and summaries (and per-window directories for comparisons).
+  The top-level result includes case metrics and summary paths, measured PID,
+  scene workload and closure status. Any failed measurement aborts the
+  matrix and closes/restores the owned benchmark; partial captures remain in
+  the local profiler output directory. No result upload occurs between captures.
