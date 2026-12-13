@@ -155,7 +155,33 @@ def bounded_read(path, limit):
         raise BridgeError("File exceeds bridge limit")
     return data
 
-CONTROL_OPS = {"techniques", "uniforms", "technique_set", "uniform_get", "uniform_set", "effects_set"}
+CONFIG_OPS = {"config_get", "config_set", "config_reload", "performance_mode_set"}
+CONFIG_LIMITS = {
+    ("GENERAL", "PerformanceMode"): 1,
+    ("GENERAL", "SkipLoadingDisabledEffects"): 1,
+    ("GENERAL", "NoDebugInfo"): 1,
+    ("GENERAL", "NoEffectCache"): 1,
+    ("GENERAL", "NoReloadOnInit"): 1,
+    ("GENERAL", "PresetTransitionDuration"): 10000,
+    ("INPUT", "ForceShortcutModifiers"): 1,
+    ("SCREENSHOT", "ClearAlpha"): 1,
+    ("SCREENSHOT", "FileFormat"): 3,
+    ("SCREENSHOT", "JPEGQuality"): 100,
+    ("SCREENSHOT", "SaveBeforeShot"): 1,
+    ("SCREENSHOT", "SavePresetFile"): 1,
+    ("SCREENSHOT", "SaveOverlayShot"): 1,
+    ("INPUT", "InputProcessing"): 2,
+    ("OVERLAY", "ShowFPS"): 2,
+    ("OVERLAY", "ShowClock"): 2,
+    ("OVERLAY", "ShowFrameTime"): 2,
+    ("OVERLAY", "ShowPresetName"): 2,
+    ("OVERLAY", "ShowScreenshotMessage"): 1,
+    ("OVERLAY", "ShowPresetTransitionMessage"): 1,
+    ("OVERLAY", "ShowForceLoadEffectsButton"): 1,
+    ("OVERLAY", "VariableListUseTabs"): 1,
+    ("OVERLAY", "AutoSavePreset"): 1,
+}
+CONTROL_OPS = {"techniques", "uniforms", "technique_set", "uniform_get", "uniform_set", "effects_set"} | CONFIG_OPS
 
 def valid_control_name(value):
     return isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 512 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
@@ -172,9 +198,23 @@ def validate_controls(obj):
         "uniform_get": {"effect", "uniform", "index"},
         "uniform_set": {"effect", "uniform", "index", "values"},
         "effects_set": {"enabled"},
+        "config_get": {"section", "key"},
+        "config_set": {"section", "key", "value"},
+        "config_reload": set(),
+        "performance_mode_set": {"enabled"},
     }[op]
     if set(obj) - (fields | {"session", "id", "op"}):
         raise BridgeError("Unknown ReShade control fields")
+    if op in ("config_get", "config_set"):
+        section, key = obj.get("section"), obj.get("key")
+        if not isinstance(section, str) or not isinstance(key, str) or (section, key) not in CONFIG_LIMITS:
+            raise BridgeError("Unsupported ReShade configuration setting or value")
+        if op == "config_set":
+            value = obj.get("value")
+            if type(value) not in (int, bool) or not 0 <= value <= CONFIG_LIMITS[section, key]:
+                raise BridgeError("Unsupported ReShade configuration setting or value")
+    if op == "performance_mode_set" and type(obj.get("enabled")) is not bool:
+        raise BridgeError("Invalid performance mode state")
     for field in ("effect", "technique", "uniform"):
         if field in fields and not valid_control_name(obj.get(field)):
             raise BridgeError("Invalid ReShade identifier")
@@ -227,6 +267,13 @@ def decode_control_name(name):
 
 def control_command(job):
     op = job["op"]
+    if op == "performance_mode_set":
+        return control_command({"op":"config_set","section":"GENERAL","key":"PerformanceMode","value":job["enabled"]})
+    if op == "config_reload":
+        return op
+    if op in ("config_get", "config_set"):
+        cmd = f"{op} {encode_control_name(job['section'])} {encode_control_name(job['key'])}"
+        return cmd + f" {int(job['value'])}" if op == "config_set" else cmd
     if op == "effects_set":
         return f"effects_set {int(job['enabled'])}"
     if op == "techniques":
@@ -243,6 +290,14 @@ def control_command(job):
 
 def parse_control_result(op, raw):
     parts = raw.split()
+    if op == "config_get":
+        if len(parts) != 2 or parts[0] != "config_value" or not parts[1].isdigit():
+            raise BridgeError("Invalid ReShade configuration response")
+        return {"value": int(parts[1])}
+    if op in CONFIG_OPS:
+        if raw not in ("ReShade config applied", "ReShade config applied and effects reloaded"):
+            raise BridgeError("Invalid ReShade configuration response")
+        return {"applied": True, "effects_reloaded": raw.endswith("effects reloaded"), "persistent": True}
     if op in ("techniques", "uniforms"):
         if len(parts) < 3 or parts[0] != "catalog":
             raise BridgeError("Invalid ReShade catalog response")
@@ -1080,7 +1135,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":7,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":8,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1098,7 +1153,7 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -1648,7 +1703,9 @@ class Session:
                 raise BridgeError("Install matching universal ReShade profiler add-on")
             if op=="effects_set" and "effects_set_v1" not in caps:
                 raise BridgeError("Install matching ReShade profiler add-on with effects_set support")
-            return {"status":"ok",**parse_control_result(op,self.local(control_command(job),timeout=10))}
+            if op in CONFIG_OPS and "runtime_config_v1" not in caps:
+                raise BridgeError("Install matching ReShade DLL and profiler add-on for configuration control")
+            return {"status":"ok",**parse_control_result(op,self.local(control_command(job),timeout=130 if op in CONFIG_OPS else 10))}
         if op=="compare":return self.compare(job)
         if self.recovery_reload and op=="test":
             self.local("reload")
@@ -1662,7 +1719,8 @@ class Session:
                 return {"status":"ok","addon_connected":True,"technique_status":status,
                         "compare_supported":"precompiled_pair_v1" in tokens,
                         "effects_set_supported":"effects_set_v1" in tokens,
-                        "fps_profile_supported":"fps_profile_v1" in tokens,**self.diagnostics()}
+                        "fps_profile_supported":"fps_profile_v1" in tokens,
+                        "runtime_config_supported":"runtime_config_v1" in tokens,**self.diagnostics()}
             except BridgeError:
                 return {"status":"ok","addon_connected":False,**self.diagnostics()}
         if op=="reload":
@@ -2079,6 +2137,20 @@ def self_test():
     try:validate_job(pair|{"config":{"path":"C:/"}},sid,1)
     except BridgeError:pass
     else:raise AssertionError("Unsafe measurement config accepted")
+    # Configuration commands use a bounded, typed allowlist and never transport paths or scripts.
+    cfg={"session":sid,"id":2,"op":"config_set","section":"GENERAL","key":"PerformanceMode","value":True}
+    assert validate_job(cfg,sid,1)==cfg
+    assert control_command(cfg)=="config_set 47454e4552414c 506572666f726d616e63654d6f6465 1"
+    pm={"session":sid,"id":2,"op":"performance_mode_set","enabled":True}
+    assert validate_job(pm,sid,1)==pm and control_command(pm)==control_command(cfg)
+    assert parse_control_result("config_get","config_value 1")=={"value":1}
+    assert parse_control_result("config_set","ReShade config applied and effects reloaded")["effects_reloaded"]
+    assert validate_job({"session":sid,"id":2,"op":"config_reload"},sid,1)
+    for bad in (cfg|{"value":2},cfg|{"value":"1"},cfg|{"key":"EffectSearchPaths"},
+                cfg|{"section":"SCREENSHOT","key":"PostSaveCommand"},cfg|{"section":[]},pm|{"enabled":1}):
+        try:validate_job(bad,sid,1)
+        except BridgeError:pass
+        else:raise AssertionError("Unsafe configuration accepted")
     # Global effects toggle, inline controls, fps op, flexible benchmark parameters and FPS stats.
     ef={"session":sid,"id":2,"op":"effects_set","enabled":False}
     assert validate_job(ef,sid,1)==ef
@@ -2207,7 +2279,7 @@ def main():
         benchmark=check_local(args.benchmark.expanduser().absolute())
         if benchmark.name.casefold() not in ("benchmarkhost12.exe","benchmarkhost.exe") or not benchmark.is_file():
             raise BridgeError("Select the installed BenchmarkHost12.exe or BenchmarkHost.exe locally")
-    print("ReShade Bridge: mailbox can discover, toggle and configure loaded techniques and editable uniforms in the selected runtime.")
+    print("ReShade Bridge: mailbox can discover, toggle and configure loaded techniques, editable uniforms and supported persistent runtime settings.")
     if not args.control_only:print("X36 profiling mode also permits controlled replacement of the canonical X36 shader.")
     if benchmark:print("Benchmark mode: mailbox can launch, configure and close only the locally selected benchmark.")
     print("Private mailbox receives requested ReShade control metadata, profile timing data and compiler diagnostics. No screen captures, arbitrary files or shell access.")
