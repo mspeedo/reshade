@@ -1557,6 +1557,13 @@ def profile_report(folder, root):
         fps_stats["from_median_interval"]=1000.0/statistics.median(intervals)
         fps_stats["p01_low"]=1000.0/percentile(intervals,.99)
         fps_stats["p05_low"]=1000.0/percentile(intervals,.95)
+    # Callback intervals can be strongly bimodal under FG/MFG. A reciprocal
+    # of each interval followed by an arithmetic mean overstates throughput.
+    # Preserve the legacy fps object, but expose a clearly named primary rate.
+    total_interval_ms=math.fsum(intervals)
+    callback_metrics={"rate_hz":1000.0*len(intervals)/total_interval_ms if total_interval_ms>0 else None,
+                      "interval_count":len(intervals),"total_interval_ms":total_interval_ms,
+                      "rendered_fps":None,"displayed_fps":None}
     # Native Windows text streams write CRLF. Normalize before matching line anchors.
     meta="\n".join(files["session.txt"].decode("utf-8-sig").splitlines())
     missing=re.search(r"^Present callbacks without target submission: (\d+)$",meta,re.M)
@@ -1572,7 +1579,11 @@ def profile_report(folder, root):
             stability[key]={"median_absolute_deviation_ms":statistics.median(abs(v-m) for v in values),
                             "first_half_median_ms":first,"second_half_median_ms":last,
                             "half_drift_percent":100*(last-first)/m if m>0 else None}
-    report={"measurement_stability":stability,"fps_metric_source":"ReShade present callback intervals; not guaranteed rendered or display FPS",
+    report={"measurement_stability":stability,
+            "present_callback_metrics":callback_metrics,
+            "fps_primary_metric":"present_callback_metrics.rate_hz",
+            "fps_metric_source":"ReShade present callback intervals; not guaranteed rendered or display FPS",
+            "fps_legacy_note":"Legacy fps.mean/median/p95/p99/max/min summarize instantaneous inverse intervals, not throughput; under FG/MFG they may be highly misleading. Use present_callback_metrics.rate_hz for aggregate callback rate.",
             "capture_quality":{"missing_technique_submissions":int(missing.group(1)) if missing else None,
                                "stop_reason":stop_reason.group(1) if stop_reason else None,
                                "recorded_settings_changed":settings_changed,
@@ -4009,10 +4020,29 @@ def self_test():
         (prof/"session.txt").write_bytes(b"Effect: FPS_ONLY\r\nStop reason: capture ended\r\nPresent callbacks without target submission: 7\r\n")
         rep,_,_=profile_report(prof,Path(td))
         assert abs(rep["fps"]["from_mean_interval"]-(1000.0/15.0))<1e-6
+        primary=rep["present_callback_metrics"]
+        assert rep["fps_primary_metric"]=="present_callback_metrics.rate_hz"
+        assert abs(primary["rate_hz"]-2000.0/30.0)<1e-6
+        assert primary["interval_count"]==2 and primary["total_interval_ms"]==30
+        assert primary["rendered_fps"] is None and primary["displayed_fps"] is None
         assert abs(rep["fps"]["p01_low"]-50.0)<1.0
         assert rep["capture_quality"]["stop_reason"]=="capture ended"
         assert rep["capture_quality"]["missing_technique_submissions"]==7
         validate_capture_quality(rep,.03,{"fg_active":True},fps_only=True)
+        # Paired callbacks are common with FG: 0.25/10.75 ms gives about
+        # 182 callbacks/s, not the >2000 average reciprocal interval.
+        frames_path=prof/"frames.csv"
+        original_frames=frames_path.read_text(encoding="utf-8")
+        frames_path.write_text(original_frames.replace(",10.0,3440",",0.25,3440").replace(",20.0,3440",",10.75,3440"),encoding="utf-8")
+        paired,_,_=profile_report(prof,Path(td))
+        assert abs(paired["present_callback_metrics"]["rate_hz"]-2000.0/11.0)<1e-6
+        assert abs(paired["present_callback_metrics"]["rate_hz"]-paired["fps"]["from_mean_interval"])<1e-6
+        assert paired["fps"]["mean"]>2000
+        frames_path.write_text(original_frames.replace(",10.0,3440",",0,3440").replace(",20.0,3440",",0,3440"),encoding="utf-8")
+        empty,_,_=profile_report(prof,Path(td))
+        assert empty["present_callback_metrics"]=={"rate_hz":None,"interval_count":0,"total_interval_ms":0,"rendered_fps":None,"displayed_fps":None}
+        assert empty["fps"] is None
+        frames_path.write_text(original_frames,encoding="utf-8")
         (prof/"session.txt").write_bytes(b"Stop reason: effect reloaded\r\nPresent callbacks without target submission: 0\r\n")
         failed,_,_=profile_report(prof,Path(td))
         try:validate_capture_quality(failed,.03,{"fg_active":True},fps_only=True)

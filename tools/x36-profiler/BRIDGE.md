@@ -1055,11 +1055,21 @@ ReShade callback intervals where sufficient samples exist. Keep telemetry
 mode identical for all variants; use telemetry-disabled confirmation runs
 when evaluating very small performance changes.
 
-The legacy FPS statistics are explicitly labeled as ReShade present callback
-interval statistics. They are not guaranteed to be actual rendered or
-display-presented FPS under DLSS/FG. Native rendered/display FPS counters,
-continuous FG state monitoring, multi-GPU adapter matching and adaptive
-precision-driven comparison rounds are not included in this increment.
+For every profiling report, use `present_callback_metrics.rate_hz` as the
+primary aggregate ReShade present callback rate (1000 × positive interval
+count / total interval milliseconds). The report also includes the count,
+total interval duration, and explicitly null `rendered_fps` and
+`displayed_fps` fields because neither rate is measured here. No intervals
+means a null rate. `fps_primary_metric` identifies this field for agents.
+The legacy `fps` object is retained unchanged for compatibility.
+Its mean, median, upper percentiles, maximum and minimum are statistics of
+individual reciprocal intervals, not aggregate throughput. Alternating very
+short and long FG/MFG callbacks can dramatically inflate these statistics;
+do not interpret them as game FPS. Even interval-derived callback rates
+and lows are not guaranteed rendered or display-presented FPS.
+Native rendered/display FPS counters, continuous FG state monitoring,
+multi-GPU adapter matching and adaptive precision-driven comparison rounds
+are not included in this increment.
 
 
 ## Reliable mailbox, queued jobs and cancellation (protocol 20)
