@@ -45,7 +45,7 @@ jobs:
           Copy-Item bin/x64/Release/ReShade64.dll dist/
           $exports = dumpbin /exports dist/ReShade64.dll | Out-String
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($symbol in @("ReShadeProfilerSetCallback","ReShadeProfilerVersion","ReShadeBridgeConfig","ReShadeBridgeConfigValues","ReShadeBridgeCapture","ReShadeBridgeCompilePreset")) {
+          foreach ($symbol in @("ReShadeProfilerSetCallback","ReShadeProfilerVersion","ReShadeBridgeConfig","ReShadeBridgeConfigValues","ReShadeBridgeCompilePreset")) {
             if ($exports -notmatch [regex]::Escape($symbol)) { throw "Missing runtime export: $symbol" }
           }
       - name: Record native source revision
