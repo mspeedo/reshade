@@ -855,7 +855,7 @@ LOG_SCAN_LIMIT=16*1024*1024
 LOG_OUTPUT_LIMIT=256*1024
 BENCH_ERROR=re.compile(r"\b(?:error|fatal|exception|crash(?:ed)?|fail(?:ed|ure|ing)?|device.removed|device.hung|out.of.memory|not supported|could not|cannot|invalid argument|assertion|0x8[0-9a-f]{7})\b",re.I)
 BENCH_WARN=re.compile(r"\b(?:warn(?:ing)?|fallback|disabled|unavailable|unsupported)\b",re.I)
-BENCH_CONTEXT=re.compile(r"\b(?:D3D12|DXGI|PSO|DLSS|Streamline|frame generation|framegen|ray tracing|DXR|swapchain|GPU|adapter|ReShade)\b",re.I)
+BENCH_CONTEXT=re.compile(r"\b(?:D3D12|DXGI|PSO|DLSS|FG|Streamline|frame generation|framegen|ray tracing|DXR|swapchain|GPU|adapter|ReShade)\b",re.I)
 
 def log_records(data,source,include_context=True):
     """Filter relevant records only, retaining multiline ReShade diagnostics."""
@@ -963,6 +963,7 @@ def redact_diagnostic(text,local_paths=(),secrets_to_hide=()):
     text=re.sub(r'(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]+|Bearer\s+[A-Za-z0-9._~+/-]+=*)',"<credential>",text)
     text=re.sub(r'(?i)\b(?:password|passwd|token|api[_-]?key|secret|authorization)\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;]+)',"<credential>",text)
     text=re.sub(r'(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b',"<email>",text)
+    text=re.sub(r"(?i)(https?://[^\s?]+)\?[^\s\"'<>]+",r"\1?<redacted>",text)
     return text
 
 def diagnostic_payload(records,local_paths=(),secrets_to_hide=()):
@@ -1323,14 +1324,16 @@ class Session:
     def diagnostics(self):
         # Cheap unchanged check for periodic polls; an explicit request also
         # gets the most recent pointer even when no new records were produced.
-        signature=tuple((source,path,log_cursor(path)) for source,path in self.diagnostic_sources())
+        signature=(tuple((source,path,log_cursor(path)) for source,path in self.diagnostic_sources()),
+                   self.benchmark_launch_generation,self.benchmark_last_exit,
+                   self.child.poll() if self.child is not None else None)
         if signature==self.last_log_signature and self.last_log_result is not None:
             return dict(self.last_log_result,last_job_diagnostics=self.last_job_diagnostics)
         sources,payloads,exit_info=self.diagnostic_snapshot()
         result={"log_available":sources.get("reshade",{}).get("available",False),
                 "benchmark_log_available":sources.get("benchmark",{}).get("available",False)}
         try:
-            digest=sha(json_bytes(sources)+b"".join(payloads.values()))
+            digest=sha(json_bytes({"sources":sources,"benchmark_exit":exit_info})+b"".join(payloads.values()))
             if digest!=self.last_diagnostics:
                 root="diagnostics/"+self.session+"/"+digest[:16]+"/"
                 for source,payload in payloads.items():
@@ -2213,7 +2216,9 @@ class Session:
                     result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__,**self.diagnostics()}
                     print("Job failed:",result["message"],flush=True)
                 if job["op"] not in ("status","diagnostics","logs","finish"):
-                    result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
+                    try:result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
+                    except (BridgeError,OSError,ValueError):
+                        result["job_diagnostics"]={"available":False,"message":"Job diagnostics could not be collected"}
                 result.update({"session":self.session,"id":last})
                 self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
                 if job["op"]=="finish" or result.get("requires_local_inspection"):break
@@ -2386,7 +2391,7 @@ def self_test():
     runtime_warn="12:00:00:005 [ 1234] | WARN  | Device warning: resources unavailable\n"
     assert log_records(runtime_warn,"reshade")[0][0]=="warning"
     bench=log_records("[D3D12] PSO failure 0x80070057\n[DLSS] initialization failed\n[FG] running\nunrelated text","benchmark")
-    assert len(bench)==2 and all(level=="error" for level,_ in bench)
+    assert [level for level,_ in bench]==["error","error","info"]
     assert "private-token" not in redact_diagnostic("token=private-token",(),("private-token",))
     with tempfile.TemporaryDirectory() as td:
         log=Path(td)/"ReShade.log";log.write_bytes(b"old log\n")
@@ -2396,6 +2401,15 @@ def self_test():
         log.write_bytes(b"new file after restart\n")
         assert read_log_slice(log,cursor)==("new file after restart\n",False)
         assert log_candidates([Path(td)])[0]==log
+        # New-job diagnostics must exclude historical compiler failures and
+        # include current runtime warnings, even if the log is later rotated.
+        log.write_text("12:00:00:001 [ 1234] | ERROR | old failure\n",encoding="utf-8")
+        previous=log_cursor(log)
+        with log.open("a",encoding="utf-8") as out:out.write(runtime_warn)
+        records=log_records(read_log_slice(log,previous)[0],"reshade")
+        assert len(records)==1 and records[0][0]=="warning" and "old failure" not in records[0][1]
+        payload,counts,preview,truncated=diagnostic_payload(records)
+        assert counts=={"error":0,"warning":1,"info":0} and not truncated and preview[0]["level"]=="warning"
     assert validate_job({"session":sid,"id":2,"op":"logs"},sid,1)
     assert validate_job({"session":sid,"id":2,"op":"reload","shader_commit":"b"*40},sid,1)
     assert validate_job({"session":sid,"id":2,"op":"diagnostics"},sid,1)
