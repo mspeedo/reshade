@@ -172,6 +172,7 @@ namespace reshade
 
 		// Optional bridge ABI: typed, bounded live runtime configuration.
 		int bridge_config(unsigned action, const char *section, const char *key, unsigned *value);
+		int bridge_config_values(bool write, const char *section, const char *key, const char *const *values, size_t count, char *output, size_t *output_size);
 		void load_config();
 		void save_config() const;
 
