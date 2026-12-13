@@ -80,6 +80,10 @@ struct LocalControl {
     UniformChanges original,jobOriginal;
     std::map<TechniqueKey,bool> originalTechniques;
     bool originalEffectsCaptured=false,originalEffectsState=true;
+    bool scoped=false;
+    UniformChanges sessionOriginal;
+    std::map<TechniqueKey,bool> sessionTechniques;
+    bool sessionEffectsCaptured=false,sessionEffectsState=true;
     bool pair=false,pairInvalid=false,pairPreparing=false;
     char variant='A';
     PairUniforms pairSettings,pairMatrixOriginal;
@@ -492,7 +496,7 @@ static bool universalControl(effect_runtime* rt,LocalControl& c,const std::strin
     std::string effect,name,encoded,extra;
     if(configOp){
         if(!bridgeConfig){respond(c,false,"Matching runtime configuration ABI required");return true;}
-        if(op!="config_get"&&op!="config_read"&&(!c.original.empty()||!c.originalTechniques.empty()||c.originalEffectsCaptured)){
+        if(op!="config_get"&&op!="config_read"&&(c.scoped||!c.original.empty()||!c.originalTechniques.empty()||c.originalEffectsCaptured)){
             respond(c,false,"Restore temporary ReShade overrides before configuration changes");return true;
         }
         if(genericConfig){
@@ -665,8 +669,29 @@ static bool endMeasurement(effect_runtime* rt,LocalControl& c) {
     c.measurementActive=false;c.measurementRaw=false;c.measurementPrepared=false;c.measurementSettings.clear();
     return settingsOk&&allMeasurementTechniquesDisabled(rt)&&rt->get_effects_state()==c.measurementOriginalEffects;
 }
+// A test scope owns its own undo journal. The surrounding session's
+// original values remain intact, even if a test overrides the same uniform.
+static bool endScope(effect_runtime* rt,LocalControl& c) {
+    if(!c.scoped)return true;
+    bool ok=restoreJobSettings(rt,c);
+    if(!restoreUniforms(rt,c.original))ok=false;
+    if(!restoreTechniques(rt,c))ok=false;
+    if(c.originalEffectsCaptured){
+        rt->set_effects_state(c.originalEffectsState);
+        if(rt->get_effects_state()==c.originalEffectsState)c.originalEffectsCaptured=false;
+        else ok=false;
+    }
+    if(!ok)return false; // keep the undo journal for a retry
+    c.original.swap(c.sessionOriginal);
+    c.originalTechniques.swap(c.sessionTechniques);
+    c.originalEffectsCaptured=c.sessionEffectsCaptured;
+    c.originalEffectsState=c.sessionEffectsState;
+    c.sessionEffectsCaptured=false;c.scoped=false;
+    return true;
+}
 static bool restoreSettings(effect_runtime* rt,LocalControl& c) {
     bool ok=endMeasurement(rt,c);
+    if(!endScope(rt,c))return false;
     if(!restoreJobSettings(rt,c))ok=false;
     if(!restoreUniforms(rt,c.original))ok=false;
     if(!restoreTechniques(rt,c))ok=false;
@@ -863,6 +888,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         c.jobOriginal.clear();
         c.originalTechniques.clear();
         c.originalEffectsCaptured=false;c.originalEffectsState=true;
+        c.scoped=false;c.sessionOriginal.clear();c.sessionTechniques.clear();c.sessionEffectsCaptured=false;
         c.measurementIdleMode=false;c.measurementPrepared=false;c.measurementActive=false;
         if(!reply(c.dir/L"ready.txt","ready\n")){releaseControl(rt,s);return;}
     }
@@ -909,6 +935,18 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             const bool ok=endPair(rt,c);
             respond(c,ok,ok?"Baseline technique and settings restored":"Baseline restoration not verified");
             return;
+        }
+    }
+    // A scoped job cleanup can supersede an in-flight capture, as pair_end
+    // can. Do not allow arbitrary commands to interrupt a capture.
+    {
+        std::ifstream in(c.dir/L"command.txt");uint64_t seq=0;std::string op,extra;
+        if((in>>seq>>op)&&seq>c.last&&op=="scope_end"&&!(in>>extra)&&c.scoped){
+            if(c.pending)respond(c,false,"Cancelled by scope cleanup");
+            c.last=seq;c.pending=seq;
+            if(s.recording||s.draining)save(rt,s,"scope cleanup");
+            const bool ok=endScope(rt,c);
+            respond(c,ok,ok?"Job scope restored":"Job scope restoration not verified");return;
         }
     }
     } // local IPC polling
@@ -1103,6 +1141,23 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
     if(!(in>>seq>>op)||seq<=c.last)return;
     c.last=seq;c.pending=seq;c.action=op;c.deadline=now+std::chrono::seconds(60);
     if(s.recording||s.draining){respond(c,false,"Profiler is busy");return;}
+    if(op=="scope_begin"){
+        std::string extra;
+        if((in>>extra)||c.scoped||c.pair||c.pairPreparing||c.measurementActive||c.measurementPrepared||
+           c.measurementIdleMode||!c.jobOriginal.empty()){
+            respond(c,false,"Cannot begin job scope");return;
+        }
+        c.sessionOriginal.swap(c.original);c.sessionTechniques.swap(c.originalTechniques);
+        c.sessionEffectsCaptured=c.originalEffectsCaptured;c.sessionEffectsState=c.originalEffectsState;
+        c.originalEffectsCaptured=false;c.scoped=true;
+        respond(c,true,"Job scope opened");return;
+    }
+    if(op=="scope_end"){
+        std::string extra;
+        if(in>>extra){respond(c,false,"Invalid ReShade control request");return;}
+        const bool ok=endScope(rt,c);
+        respond(c,ok,ok?"Job scope restored":"Job scope restoration not verified");return;
+    }
     if(op=="pair_load"||op=="pair_load_preloaded") {
         const bool preloaded=op=="pair_load_preloaded";
         if(!pairTimestampAvailable){
@@ -1279,7 +1334,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" pair_matrix_v1 precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
+        status+=" scoped_controls_v1 pair_matrix_v1 precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         if(bridgeConfig){
             status+=" runtime_config_v1";
