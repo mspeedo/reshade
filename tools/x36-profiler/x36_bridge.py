@@ -617,6 +617,114 @@ def plan_steps(job):
         result.append((name,config,preprocessor,sub))
     return result
 
+BRIDGE_PROTOCOL=21
+
+def operation_manifest():
+    """JSON Schema describes job shape; the native validators remain authoritative."""
+    def obj(props=None,required=()):
+        return {"type":"object","properties":props or {},"required":list(required),"additionalProperties":False}
+    def integer(lo,hi,default=None):
+        s={"type":"integer","minimum":lo,"maximum":hi}
+        if default is not None:s["default"]=default
+        return s
+    def enum(values,default=None):
+        s={"enum":list(values)}
+        if default is not None:s["default"]=default
+        return s
+    def array(items,limit,minimum=0):
+        return {"type":"array","items":items,"minItems":minimum,"maxItems":limit}
+    name={"type":"string","minLength":1,"maxLength":512}
+    boolean={"type":"boolean"}
+    scalar={"type":["number","boolean"]}
+    commit={"type":"string","pattern":"^[a-f0-9]{40}$"}
+    index=integer(0,0xffffffff,0)
+    values=array(scalar,16,1)
+    config={"type":"object","maxProperties":64,"description":"Native benchmark launch options; query benchmark_capabilities. Raw argv replaces complete config.","additionalProperties":{"type":["string","number","boolean","null","array"]}}
+    settings={"type":"object","maxProperties":128,"additionalProperties":scalar,"description":"Legacy X36 scalar uniform settings."}
+    techniques=array(obj({"effect":name,"technique":name,"enabled":boolean},("effect","technique","enabled")),64)
+    uniforms=array(obj({"effect":name,"uniform":name,"index":index,"values":values},("effect","uniform","values")),128)
+    inline={"effects_enabled":boolean,"techniques":techniques,"uniforms":uniforms}
+    timing={"seconds":integer(1,30),"warmup_ms":integer(0,10000,2000),"raw":boolean,"telemetry":boolean}
+    common={**timing,**inline,"settings":settings,"shader_commit":commit,"config":config,"close_after":boolean}
+    target=obj({"effect":name,"technique":name},("effect","technique"))
+    profile={k:v for k,v in common.items() if k not in ("settings","shader_commit")}|{"target":target}
+    compare={k:v for k,v in common.items() if k not in inline}|{"rounds":enum((3,5,7,9),5)}
+    definitions={"type":"object","minProperties":1,"maxProperties":64,"additionalProperties":{"type":"string","minLength":1,"maxLength":512}}
+    operations={}
+    def add(op,description,props=None,required=(),scope="runtime",capability=None,persistent=False):
+        entry={"description":description,"scope":scope,"inputSchema":obj(props,required),
+               "persistent_change":persistent,"cancellable_in_benchmark":op in CANCELLABLE_JOBS}
+        if capability:entry["runtime_capability"]=capability
+        operations[op]=entry
+    for op,desc in {
+        "status":"Read connected runtime status.","diagnostics":"Get current diagnostic manifest.",
+        "logs":"Alias for diagnostics.","restore":"Restore original shader and temporary controls.",
+        "finish":"Close the locally authorized session.","protocol_discover":"Discover bridge operation schemas.",
+        "reshade_capabilities":"Discover connected runtime capabilities."
+    }.items():add(op,desc,scope="session")
+    add("techniques","List loaded techniques (paginated).",{"offset":index})
+    add("uniforms","List editable uniforms for an effect (paginated).",{"effect":name,"offset":index},("effect",))
+    add("technique_set","Temporarily enable or disable a technique.",{"effect":name,"technique":name,"enabled":boolean},("effect","technique","enabled"))
+    for op,desc in (("uniform_get","Read a uniform."),("uniform_metadata","Read a uniform and standard UI annotations."),("uniform_set","Temporarily set a uniform.")):
+        props={"effect":name,"uniform":name,"index":index}
+        if op=="uniform_set":props["values"]=values
+        add(op,desc,props,("effect","uniform","values") if op=="uniform_set" else ("effect","uniform"),capability="uniform_metadata_v1" if op=="uniform_metadata" else None)
+    add("effects_set","Temporarily enable/disable global effects.",{"enabled":boolean},("enabled",),capability="effects_set_v1")
+    add("config_get","Read stored native INI configuration.",{"section":name,"key":name},("section","key"))
+    config_value={"type":["string","number","integer","boolean","array"]}
+    add("config_set","Persist a locally permitted native INI value and reload.",{"section":name,"key":name,"value":config_value},("section","key","value"),persistent=True)
+    add("config_reload","Reload native configuration/effects, optionally clear effect cache.",{"clear_cache":boolean})
+    add("performance_mode_set","Persist native Performance Mode.",{"enabled":boolean},("enabled",),persistent=True)
+    add("preprocessor_list","Discover used effect definitions or GLOBAL/PRESET stored definitions.",{"effect":name},("effect",),capability="compile_preset_v1")
+    add("preprocessor_set","Replace one effect's temporary compiler definitions and verify reload.",{"effect":name,"definitions":definitions},("effect","definitions"),capability="compile_preset_v1")
+    add("preprocessor_clear","Clear temporary definitions and verify reload.",capability="compile_preset_v1")
+    add("preset_get","Read active preset filename.",capability="compile_preset_v1")
+    add("preset_list","List existing presets in authorized directory.",capability="compile_preset_v1")
+    add("preset_load","Select an existing preset, persisting selection.",{"name":name},("name",),capability="compile_preset_v1",persistent=True)
+    add("preset_save","Explicitly save active preset.",capability="compile_preset_v1",persistent=True)
+    add("reload","Reload effects, optionally stage an X36 revision.",{"shader_commit":commit})
+    for op,desc in {
+        "benchmark_capabilities":"Read installed executable capability manifest.",
+        "benchmark_status":"Read owned benchmark state.",
+        "benchmark_start":"Start/reuse owned benchmark.",
+        "benchmark_close":"Close owned benchmark and restore original shader.",
+        "benchmark_restart":"Restart owned benchmark with merged launch config.",
+        "benchmark_reset":"Reset current scene.",
+        "benchmark_set":"Apply transactional live benchmark settings.",
+        "gpu_telemetry":"Read optional GPU device telemetry."
+    }.items():add(op,desc,{"config":config} if op in ("benchmark_start","benchmark_restart","benchmark_set") else {},scope="benchmark")
+    add("test","Profile canonical X36 with optional staged revision.",common)
+    add("fps","Measure ReShade present callback intervals (not display FPS).",common)
+    add("profile","Profile one arbitrary loaded technique.",profile,("target",),capability="generic_profile_v1")
+    add("compare","Precompiled X36 A-B-A comparison.",compare,("shader_commit",),capability="precompiled_pair_v1")
+    capture={**inline,"settings":settings,"stage":enum(("before","after","both"),"after"),"warmup_ms":timing["warmup_ms"],"reset":boolean,"transfer":enum(("preview","raw","local"),"preview")}
+    add("capture","Capture native benchmark frame(s) separately from timing.",capture,scope="benchmark",capability="frame_capture_v1")
+    case=obj({"name":name,**timing,**inline,"settings":settings,"rounds":compare["rounds"]})
+    matrix=common|{"target":target,"rounds":compare["rounds"],"mode":enum(("test","fps","profile","compare"),"test"),"cases":array(case,16,1)}
+    add("test_matrix","Run cases with shared launch config and revision/target.",matrix,("cases",),scope="benchmark")
+    actions=[]
+    for op in sorted(PLAN_ACTIONS):
+        schema=operations[op]["inputSchema"]
+        fields={k:v for k,v in schema["properties"].items() if k not in ("config","close_after")}
+        actions.append(obj({"op":{"const":op},**fields},("op",*schema["required"])))
+    step=obj({"name":name,"config":config,"preprocessor":obj({"effect":name,"definitions":definitions},("effect","definitions")),"job":{"oneOf":actions}},("job",))
+    add("test_plan","Execute ordered workload transitions, captures and matrices.",{"steps":array(step,24,1),"close_after":boolean},("steps",),scope="benchmark")
+    rgb=array({"type":"number","minimum":0},3,3)
+    patch=obj({"rgb":rgb,"background":rgb,"area":{"type":"number"},"pos_x":{"type":"number"},"pos_y":{"type":"number"},"label":{"type":"string","maxLength":64}},("rgb",))
+    add("measure","Measure locally authorized ColourSpace patches.",{"variant":enum(("raw","shader")),"shader_commit":commit,"settings":settings,"warmup_ms":timing["warmup_ms"],"patches":array(patch,64,1)},("variant","patches"),scope="colourspace")
+    add("colourspace_restart","Reconnect authorized local ColourSpace Servant.",scope="colourspace")
+    return {"schema":1,"bridge_protocol":BRIDGE_PROTOCOL,"schema_dialect":"https://json-schema.org/draft/2020-12/schema",
+            "operations":operations,
+            "envelope":{"session":{"type":"string","pattern":"^[a-f0-9]{32}$"},"id":integer(1,1000000000),"op":{"enum":sorted(operations)}},
+            "transport":{"prefix":PREFIX,"status":"status.json","request":"request.json","queue":"queue.json","cancel":"cancel.json",
+                         "progress":"progress/{session}/{id}.json","result":"results/{session}/{id}/result.json",
+                         "schema":"protocol.json","benchmark_capabilities":"benchmark-capabilities.json","request_limit_bytes":8192,"queue_limit_bytes":65536,
+                         "queue_max_jobs":32},
+            "notes":["Schemas describe input shape, not hardware/runtime availability or all conditional constraints.",
+                     "Runtime/native validation is authoritative; discover compiled shader uniforms and installed benchmark options separately.",
+                     "Operations require an active locally authorized session; only benchmark measurements support remote cancellation.",
+                     "Use one queue writer or compare-and-swap updates; increasing job IDs are never replayed in a new session."]}
+
 def validate_job(obj, session, last):
     if not isinstance(obj, dict) or obj.get("session") != session:
         return None
@@ -631,6 +739,9 @@ def validate_job(obj, session, last):
         return obj
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
+    if op=="protocol_discover":
+        if set(obj)!={"session","id","op"}:raise BridgeError("Unexpected protocol discovery fields")
+        return obj
     if op=="gpu_telemetry":
         if set(obj)!={"session","id","op"}:raise BridgeError("Unexpected GPU telemetry fields")
         return obj
@@ -1928,6 +2039,8 @@ class Session:
         self.flush_results()
         # The mailbox is usable even if no effect runtime or compiled shader exists.
         self.publish("ready",0,addon_connected=False)
+        try:self.box.put("protocol.json",json_bytes(operation_manifest()|{"session":self.session}))
+        except (BridgeError,OSError):pass
         if self.benchmark is not None:
             try:
                 manifest=self.benchmark_capabilities()
@@ -2069,7 +2182,7 @@ class Session:
         try:self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":20,"queued_jobs":True,"remote_benchmark_cancellation":True,"durable_result_outbox":True,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":BRIDGE_PROTOCOL,"protocol_manifest":PREFIX+"/protocol.json","queued_jobs":True,"remote_benchmark_cancellation":True,"durable_result_outbox":True,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -2635,6 +2748,7 @@ class Session:
 
     def execute(self,job):
         self.check_stop()
+        if job["op"]=="protocol_discover":return {"status":"ok","manifest":operation_manifest()}
         if job["op"]=="gpu_telemetry":
             if self.benchmark is None or self.colourspace is not None:raise BridgeError("GPU telemetry requires locally authorized benchmark mode")
             sampler=TelemetryWindow(True)
@@ -3209,7 +3323,7 @@ class Session:
                 finally:
                     self.stop_job_monitor()
                     self.job_cancel.clear()
-                if job["op"] not in ("status","diagnostics","logs","benchmark_capabilities","gpu_telemetry","finish"):
+                if job["op"] not in ("status","diagnostics","logs","benchmark_capabilities","gpu_telemetry","protocol_discover","finish"):
                     try:result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
                     except (BridgeError,OSError,ValueError):
                         result["job_diagnostics"]={"available":False,"message":"Job diagnostics could not be collected"}
@@ -3294,6 +3408,14 @@ def self_test():
     from types import SimpleNamespace
     import tempfile
     sid="a"*32
+    manifest=operation_manifest()
+    assert set(manifest["operations"])==CONTROL_OPS|BENCH_OPS|{"status","diagnostics","logs","restore","finish","protocol_discover","reshade_capabilities","reload","test","fps","profile","compare","test_matrix","test_plan","capture","gpu_telemetry","measure","colourspace_restart"}
+    assert len(json_bytes(manifest))<400000
+    assert validate_job({"session":sid,"id":1,"op":"protocol_discover"},sid,0)
+    for op,entry in manifest["operations"].items():
+        schema=entry["inputSchema"]
+        assert set(schema["required"])<=set(schema["properties"])
+        assert schema["additionalProperties"] is False
     queued={"session":sid,"jobs":[{"id":3,"op":"fps"},{"id":2,"op":"test"}]}
     assert queue_requests(None,queued,sid,0)["id"]==2
     assert queue_requests({"session":sid,"id":1,"op":"status"},queued,sid,0)["id"]==1
@@ -3853,6 +3975,7 @@ def find_game(name, wait_seconds):
 def main():
     parser=argparse.ArgumentParser(description="Manual ReShade runtime control and X36 profiling bridge")
     parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--describe-protocol",action="store_true",help="Print machine-readable job schemas and exit")
     parser.add_argument("--control-only",action="store_true",help="Control any loaded ReShade effect without a local X36 shader file")
     parser.add_argument("--colourspace",action="store_true",help="Authorize local ColourSpace Servant HDR measurements")
     parser.add_argument("--colourspace-port",type=int,default=20102)
@@ -3879,6 +4002,8 @@ def main():
     args=parser.parse_args()
     if args.self_test:
         self_test();return
+    if args.describe_protocol:
+        print(json.dumps(operation_manifest(),indent=2));return
     if os.name!="nt":raise BridgeError("Windows only")
     if args.control_only and (args.benchmark or args.colourspace or args.recover_original):raise BridgeError("Control-only is for a locally running game or PID, without shader replacement")
     if args.colourspace and args.benchmark:raise BridgeError("ColourSpace mode requires a locally running pattern generator, not the benchmark")
