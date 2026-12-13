@@ -439,11 +439,27 @@ BENCH_BLOCKED_FLAGS = frozenset({"--image","--done-file","--output","--input","-
 BENCH_SAFE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 BENCH_SAFE_VALUE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 
+def validate_benchmark_tokens(tokens):
+    if not isinstance(tokens, list) or len(tokens) > 128:
+        raise BridgeError("Invalid benchmark argument list")
+    for tok in tokens:
+        if type(tok) is not str:
+            raise BridgeError("Unsafe benchmark argument")
+        flag, sep, value = tok.partition("=") if tok.startswith("--") else (tok, "", "")
+        if (not BENCH_SAFE_VALUE.fullmatch(flag) or ".." in flag or flag.casefold() in BENCH_BLOCKED_FLAGS
+                or (sep and (not BENCH_SAFE_VALUE.fullmatch(value) or ".." in value or value.startswith("--")))):
+            raise BridgeError("Unsafe benchmark argument")
+
 def validate_benchmark_config(config, live=False):
     if not isinstance(config,dict):
         raise BridgeError("Benchmark config must be an object")
     if len(config) > 64:
         raise BridgeError("Too many benchmark options")
+    if "argv" in config:
+        if live or set(config) != {"argv"}:
+            raise BridgeError("Raw argv must be the complete launch configuration")
+        validate_benchmark_tokens(config["argv"])
+        return
     for k,v in config.items():
         if type(k) is not str or not BENCH_SAFE_KEY.fullmatch(k) or k.casefold().replace("-", "_") in BENCH_BLOCKED_KEYS:
             raise BridgeError("Unsafe benchmark option")
@@ -459,11 +475,7 @@ def validate_benchmark_config(config, live=False):
             continue
         if k == "extra_args":
             if v is None:continue
-            if not isinstance(v, list) or len(v) > 128:
-                raise BridgeError("Invalid extra_args list")
-            for tok in v:
-                if type(tok) is not str or not BENCH_SAFE_VALUE.fullmatch(tok) or ".." in tok or tok.casefold() in BENCH_BLOCKED_FLAGS:
-                    raise BridgeError("Unsafe benchmark argument")
+            validate_benchmark_tokens(v)
             continue
         # The selected executable owns ranges, enums and option compatibility.
         if v is None or type(v) in (bool,int):
@@ -476,8 +488,20 @@ def validate_benchmark_config(config, live=False):
         else:
             raise BridgeError("Invalid benchmark option")
 
+def merge_benchmark_config(current, incoming):
+    validate_benchmark_config(incoming)
+    if "argv" in incoming:
+        return {"argv": list(incoming["argv"])}
+    if "argv" in current:
+        if not incoming:
+            return {"argv": list(current["argv"])}
+        current = BENCH_DEFAULTS
+    return {k:v for k,v in (current|incoming).items() if v is not None}
+
 def benchmark_argv(config):
     validate_benchmark_config(config)
+    if "argv" in config:
+        return list(config["argv"])
     result=[]
     for k,v in config.items():
         if k == "extra_args" or v is None:continue
@@ -929,7 +953,7 @@ class Session:
             validate_benchmark_config(config)
             if op=="benchmark_start" and self.benchmark_running():
                 raise BridgeError("Benchmark already running; use benchmark_restart")
-            desired={k:v for k,v in (self.benchmark_config|config).items() if v is not None}
+            desired=merge_benchmark_config(self.benchmark_config,config)
             argv=benchmark_argv(desired)
             if staged:self.benchmark_stop()
             else:self.close_benchmark_and_restore()
@@ -997,7 +1021,12 @@ class Session:
                     n=BENCH_LIVE_ENUMS[key].index(value) if key in BENCH_LIVE_ENUMS and type(value) is str else int(value)
                     if benchmark_message(hwnd,BENCH_LIVE[key],n)!=1:
                         raise BridgeError("Benchmark setting rejected")
-                    if key!="fullscreen":self.benchmark_config[key]=value
+                    if key!="fullscreen" and "argv" not in self.benchmark_config:
+                        if key in BENCH_LIVE_ENUMS and type(value) is int and value<len(BENCH_LIVE_ENUMS[key]):
+                            self.benchmark_config[key]=BENCH_LIVE_ENUMS[key][value]
+                        elif key not in BENCH_LIVE_ENUMS:
+                            self.benchmark_config[key]=bool(value)
+                        else:self.benchmark_config[key]=value
                 # F11/Streamline resize is deferred to the render loop.
                 # Wait for the acknowledged state rather than failing before
                 # the resize command can take effect.
@@ -1649,8 +1678,9 @@ class Session:
             running=self.benchmark_running()
             config=job.get("config",{})
             validate_benchmark_config(config)
-            benchmark_argv({k:v for k,v in (self.benchmark_config|config).items() if v is not None})
-            if running and any(self.benchmark_config.get(k)!=v for k,v in config.items()):
+            desired=merge_benchmark_config(self.benchmark_config,config)
+            benchmark_argv(desired)
+            if running and desired!=self.benchmark_config:
                 raise BridgeError("Benchmark launch config changed; use benchmark_restart explicitly")
             try:
                 # Recover an unexpectedly exited owned process before staging.
@@ -2030,6 +2060,15 @@ def self_test():
     assert "--fullscreen" in benchmark_argv(BENCH_DEFAULTS)
     assert validate_job(b|{"config":{"fullscreen":False}},sid,1)["config"]["fullscreen"] is False
     assert benchmark_argv({"fullscreen":1})[:2]==["--fullscreen","1"]
+    raw={"argv":["--future-mode","--rt=next","--fps","5000"]}
+    assert benchmark_argv(raw)==raw["argv"]
+    assert merge_benchmark_config(BENCH_DEFAULTS,raw)==raw
+    assert merge_benchmark_config(raw,{})==raw
+    assert merge_benchmark_config(raw,{"fps":999})["fps"]==999
+    for bad in ({"argv":["--image=x.png"]},{"argv":["--output","x"]},{"argv":[],"fps":5}):
+        try:validate_benchmark_config(bad)
+        except BridgeError:pass
+        else:raise AssertionError("Unsafe raw argv accepted")
     assert benchmark_decode(0x36000000|1024|16)["camera"]=="static"
     live_sl=benchmark_argv({"dlss":"quality","framegen":2,"paused":True,"patterns":True,"hdr_stats":True,
                             "fixed_scene_step":True,"width":0,"height":0})
