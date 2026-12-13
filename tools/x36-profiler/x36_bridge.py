@@ -15,6 +15,8 @@ import secrets
 import signal
 import stat
 import statistics
+import struct
+import zlib
 import subprocess
 import sys
 import time
@@ -376,6 +378,18 @@ def validate_job(obj, session, last):
     op = obj.get("op")
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
+    if op=="capture":
+        if set(obj)-{"session","id","op","stage","warmup_ms","reset","transfer","settings","effects_enabled","techniques","uniforms"}:
+            raise BridgeError("Unknown capture fields")
+        if obj.get("stage","after") not in ("before","after","both") or obj.get("transfer","preview") not in ("preview","raw","local"):
+            raise BridgeError("Invalid frame capture mode")
+        warm=obj.get("warmup_ms",2000)
+        if type(warm) is not int or not 0<=warm<=10000 or type(obj.get("reset",True)) is not bool:
+            raise BridgeError("Invalid frame capture warmup or reset")
+        proxy={k:v for k,v in obj.items() if k not in ("stage","transfer","reset")}
+        proxy["op"]="test"
+        validate_job(proxy,session,last)
+        return obj
     if op=="test_matrix":
         if set(obj)-{"session","id","op","mode","cases","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","close_after","effects_enabled","techniques","uniforms"}:
             raise BridgeError("Unknown test matrix fields")
@@ -803,6 +817,92 @@ class Mailbox:
             p=name if len(parts)==1 else name+".part"+str(i+1).zfill(3)
             self.put(p,part);paths.append(PREFIX+"/"+p)
         return paths
+
+CAPTURE_LIMIT=128*1024*1024
+
+def capture_metadata(folder,root):
+    folder=check_local(folder)
+    if folder.parent.resolve()!=root.resolve() or not folder.is_dir():
+        raise BridgeError("Unexpected capture output directory")
+    values=bounded_read(folder/"capture.txt",256).decode("ascii").split()
+    if len(values)!=7:raise BridgeError("Invalid capture metadata")
+    w,h,fmt,color,size,frame,mode=map(int,values)
+    stride={1:4,2:4,3:8,4:4,5:4}.get(fmt)
+    if not stride or min(w,h)<1 or size!=w*h*stride or size>CAPTURE_LIMIT or mode not in (1,2,3) or color not in range(5):
+        raise BridgeError("Invalid capture dimensions or format")
+    return {"width":w,"height":h,"pixel_format":fmt,"color_space":color,"bytes":size,"frame":frame,"mode":mode}
+
+def hdrraw_capture(meta,data):
+    # Reuse the benchmark's existing HDRRAW1 format, including its exact
+    # packed PQ and half-float scRGB payload. Refuse ambiguous color spaces.
+    w,h,fmt,color=map(meta.get,("width","height","pixel_format","color_space"))
+    if fmt in (1,2) and color==1:
+        if fmt==2:
+            data=b"".join(struct.pack("<I",((v&1023)<<20)|((v>>20)&1023)|(v&0xc00ffc00)) for (v,) in struct.iter_unpack("<I",data))
+        return struct.pack("<8sIIII",b"HDRRAW1\0",w,h,2,4)+data
+    if fmt==3 and color==2:
+        return struct.pack("<8sIIII",b"HDRRAW1\0",w,h,1,8)+data
+    return None
+
+def capture_preview(meta,data):
+    w,h,fmt,color=map(meta.get,("width","height","pixel_format","color_space"))
+    if (fmt not in (1,2,3,4,5) or color not in (1,2,3)
+            or (color==1 and fmt not in (1,2)) or (color==2 and fmt!=3)
+            or (color==3 and fmt not in (4,5))):
+        raise BridgeError("Unsupported color space for SDR preview")
+    # Fixed view transform, identical for before and after. Nearest sampling
+    # avoids mixing encoded HDR signals. Preview is for inspection only.
+    scale=min(1.,800/w,600/h)
+    ow,oh=max(1,int(w*scale)),max(1,int(h*scale))
+    def pq(v):
+        u=(v/1023.)**(1/78.84375)
+        return 10000*(max(u-.8359375,0)/max(18.8515625-18.6875*u,1e-9))**(1/.1593017578125)
+    lut=[pq(i) for i in range(1024)] if color==1 else None
+    def srgb(v):
+        v=max(0.,min(1.,v))
+        return int(255*(12.92*v if v<=.0031308 else 1.055*v**(1/2.4)-.055)+.5)
+    rows=bytearray()
+    for y in range(oh):
+        rows.append(0)
+        sy=min(h-1,int((y+.5)*h/oh))
+        for x in range(ow):
+            sx=min(w-1,int((x+.5)*w/ow))
+            offset=(sy*w+sx)*(8 if fmt==3 else 4)
+            if color==3:
+                rgb=data[offset:offset+3]
+                rows.extend(rgb[::-1] if fmt==5 else rgb)
+                continue
+            if color==1:
+                v=struct.unpack_from("<I",data,offset)[0]
+                r,g,b=lut[v&1023],lut[(v>>10)&1023],lut[(v>>20)&1023]
+                if fmt==2:r,b=b,r
+                r,g,b=1.660491*r-.587641*g-.07285*b,-.12455*r+1.1329*g-.008349*b,-.018151*r-.100579*g+1.11873*b
+            else:
+                r,g,b,_=struct.unpack_from("<4e",data,offset)
+                r,g,b=(v*80 if math.isfinite(v) else 0 for v in (r,g,b))
+            # Fixed 100-nit shoulder: map luminance rather than clipping
+            # individual highlights. This is not a calibrated HDR display.
+            lum=max(0.,.2126*r+.7152*g+.0722*b)
+            factor=1/(100+lum)
+            rows.extend((srgb(r*factor),srgb(g*factor),srgb(b*factor)))
+    def chunk(name,payload):
+        return struct.pack(">I",len(payload))+name+payload+struct.pack(">I",zlib.crc32(name+payload)&0xffffffff)
+    png=b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",ow,oh,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(rows,6))+chunk(b"IEND",b"")
+    return png,ow,oh
+
+def upload_capture_payload(box,name,data,compress=False):
+    packed=zlib.compress(data,1) if compress else data
+    if len(packed)>MAX_REPLY:
+        raise BridgeError("Capture exceeds remote transfer limit; use preview or local")
+    # Text chunks are compatible with GitHub connector clients. Concatenate
+    # decoded bytes in order, then decompress once for native HDRRAW.
+    files=[]
+    for i,offset in enumerate(range(0,len(packed),300000),1):
+        path=name+f".part{i:03d}.b64"
+        box.put(path,base64.b64encode(packed[offset:offset+300000]))
+        files.append(PREFIX+"/"+path)
+    return {"files":files,"encoding":"base64 chunks","compression":"zlib" if compress else "none",
+            "bytes":len(data),"sha256":sha(data)}
 
 def fetch_shader(commit):
     if not re.fullmatch(r"[a-f0-9]{40}",commit):
@@ -1514,7 +1614,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":14,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":15,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1533,7 +1633,7 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -2059,6 +2159,7 @@ class Session:
 
     def execute(self,job):
         self.check_stop()
+        if job["op"]=="capture":return self.capture_frame(job)
         if job["op"]=="test_matrix":return self.test_matrix(job)
         if getattr(self,"control_only",False):
             if job["op"] not in CONTROL_OPS | {"status","diagnostics","logs","restore","finish","fps"}:
@@ -2110,6 +2211,80 @@ class Session:
                 self.close_benchmark_and_restore()
                 raise
         return self.execute_job(job)
+
+    def capture_frame(self,job):
+        # Only the locally authorized benchmark window, not arbitrary game,
+        # desktop or other applications. No remote output paths.
+        if self.benchmark is None or self.colourspace is not None or not self.benchmark_running():
+            raise BridgeError("Frame capture requires the running locally authorized benchmark")
+        caps=self.local("status",timeout=10).split()
+        if "frame_capture_v1" not in caps:
+            raise BridgeError("Install matching ReShade DLL and profiler add-on for frame capture")
+        scoped=bool(job.get("settings") or job.get("uniforms") or job.get("techniques") or "effects_enabled" in job)
+        if scoped and "scoped_controls_v1" not in caps:
+            raise BridgeError("Install matching profiler add-on for scoped capture settings")
+        hwnd=benchmark_window(self.child.pid)
+        if not hwnd:raise BridgeError("Benchmark main window not ready")
+        scope_started=False
+        folder=None
+        stage={"before":1,"after":2,"both":3}[job.get("stage","after")]
+        warm=job.get("warmup_ms",2000)
+        try:
+            if scoped:
+                scope_started=True
+                self.local("scope_begin",timeout=10)
+                self.apply_inline_controls(job)
+                if job.get("settings"):
+                    self.local("set "+" ".join(f"{n} {float(v):.17g}" for n,v in job["settings"].items()),timeout=10)
+                self.local("scope_verify",timeout=10)
+            state=benchmark_read_state(hwnd)
+            if state.get("inspection_zoom") or state.get("gpu_profile") or state.get("hdr_stats"):
+                raise BridgeError("Disable benchmark diagnostics and inspection zoom before capture")
+            if job.get("reset",True):self.reset_benchmark_scene(hwnd)
+            folder=Path(self.local(f"capture {stage} {warm}",timeout=45))
+            if scoped:self.local("scope_verify",timeout=10)
+            after=benchmark_read_state(hwnd)
+            for key in ("output_resolution","render_resolution","camera","lighting","fullscreen","fg_multiplier","dlss_enabled"):
+                if after.get(key)!=state.get(key):
+                    raise BridgeError("Benchmark workload changed during frame capture")
+        except BaseException:
+            # Close the owned benchmark if a pending capture cannot be safely
+            # cancelled, including loss of local IPC.
+            if not scoped:self.close_benchmark_and_restore()
+            raise
+        finally:
+            if scope_started and self.benchmark_running():
+                try:self.local("scope_end",timeout=15,cleanup=True)
+                except (BridgeError,OSError) as exc:
+                    self.close_benchmark_and_restore()
+                    raise RestorationError("Capture settings restoration not verified; session requires recovery") from exc
+        meta=capture_metadata(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
+        if meta["mode"]!=stage:raise BridgeError("Capture stage mismatch")
+        result={"status":"ok","metadata":meta,"scene_reset":job.get("reset",True),"warmup_ms":warm,
+                "same_frame":stage==3,"benchmark_pid":self.child.pid,"captures":{}}
+        base="results/"+self.session+"/"+str(job["id"])+"/"
+        for bit,name in ((1,"before"),(2,"after")):
+            if not stage&bit:continue
+            data=bounded_read(folder/(name+".raw"),CAPTURE_LIMIT)
+            if len(data)!=meta["bytes"]:raise BridgeError("Incomplete captured frame")
+            entry={"raw_sha256":sha(data),"native_bytes":len(data),"local_capture":True}
+            hdr=hdrraw_capture(meta,data)
+            if hdr is not None:
+                # The existing benchmark analyzer can read this directly.
+                atomic_write(folder/(name+".hdrraw"),hdr)
+                entry["hdrraw_compatible"]=True
+            else:entry["hdrraw_compatible"]=False
+            transfer=job.get("transfer","preview")
+            if transfer=="preview":
+                png,w,h=capture_preview(meta,data)
+                atomic_write(folder/(name+".png"),png)
+                entry["preview"]=upload_capture_payload(self.box,base+name+".png",png)
+                entry["preview"]["width"]=w;entry["preview"]["height"]=h
+                entry["preview"]["view_transform"]="fixed SDR inspection preview"
+            elif transfer=="raw":
+                entry["native"]=upload_capture_payload(self.box,base+name+(".hdrraw" if hdr is not None else ".raw"),hdr if hdr is not None else data,True)
+            result["captures"][name]=entry
+        return result
 
     def test_matrix(self,job):
         # One source revision and one benchmark launch configuration per matrix.
@@ -2213,6 +2388,7 @@ class Session:
                         "compare_supported":"precompiled_pair_v1" in tokens,
                         "pair_matrix_supported":"pair_matrix_v1" in tokens,
                         "scoped_controls_supported":"scoped_controls_v1" in tokens,
+                        "frame_capture_supported":"frame_capture_v1" in tokens and self.benchmark is not None,
                         "effects_set_supported":"effects_set_v1" in tokens,
                         "fps_profile_supported":"fps_profile_v1" in tokens,
                         "runtime_config_supported":"runtime_config_v1" in tokens,
@@ -2453,6 +2629,18 @@ class Session:
 
 def self_test():
     sid="a"*32
+    cap={"session":sid,"id":1,"op":"capture","stage":"both","transfer":"preview"}
+    assert validate_job(cap,sid,0)==cap
+    for bad in (cap|{"path":"C:/test"},cap|{"stage":"bad"},cap|{"reset":1}):
+        try:validate_job(bad,sid,0)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid capture request accepted")
+    meta={"width":2,"height":1,"pixel_format":1,"color_space":1}
+    native=struct.pack("<II",0xc0000000,0xffffffff)
+    hdr=hdrraw_capture(meta,native)
+    assert hdr[:24]==struct.pack("<8sIIII",b"HDRRAW1\0",2,1,2,4) and hdr[24:]==native
+    png,w,h=capture_preview(meta,native)
+    assert png.startswith(b"\x89PNG\r\n\x1a\n") and (w,h)==(2,1)
     live={"taa":True,"ao":True}
     def send_test(key,value):
         if key=="taa" and value==0:return 0
