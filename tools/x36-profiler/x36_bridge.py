@@ -1051,8 +1051,12 @@ def profile_report(folder, root):
     passes=list(csv.DictReader(io.StringIO(files["passes.csv"].decode("utf-8-sig"))))
     from collections import Counter, defaultdict
     by_frame=defaultdict(dict)
+    indices=defaultdict(set)
+    for p in passes:indices[p["pass_name"]].add(p["pass_index"])
     for p in passes:
-        by_frame[p["frame"]][p["pass_name"]]=p
+        name=p["pass_name"]
+        if len(indices[name])>1:name=f"{name} [pass {p['pass_index']}]"
+        by_frame[p["frame"]][name]=p
     valid=[r for r in frames if r["status"]=="ok" and r.get("overlay_open","0")=="0"]
     names=sorted({n for r in valid for n in by_frame[r["frame"]]})
     metrics={}
@@ -1667,7 +1671,7 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("Invalid generic profile request","Requested technique must be loaded and enabled","Profile target changed during capture","Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("Profile state snapshot unavailable","Invalid generic profile request","Requested technique must be loaded and enabled","Profile target changed during capture","Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -2528,6 +2532,12 @@ class Session:
                     raise BridgeError("Captured the wrong effect or technique")
                 if report["valid_without_overlay"]!=report["submitted"]:raise BridgeError("Test contains invalid samples")
                 report["target"]=target
+                snapshot=bounded_read(folder/"profile_uniforms.csv",MAX_REPLY)
+                raw["profile_uniforms.csv"]=snapshot
+                entries=list(csv.DictReader(io.StringIO(snapshot.decode("utf-8-sig"))))
+                report["verified_uniform_elements"]=len(entries)
+                report["uniform_snapshot_sha256"]=sha(snapshot)
+                report["profile_state_verified_at_boundaries"]=True
                 report["first_settings"]={};report["last_settings"]={}
             if benchmark_test is not None:
                 if workload()!=scene_workload:raise BridgeError("Benchmark workload changed during test")
@@ -2567,11 +2577,12 @@ class Session:
                            "measurement_mode":"fps" if fps_mode else "profile" if generic_profile else "standalone"})
 
         if defer_upload:
-            return report,compact,raw if job.get("raw",False) else {}
+            return report,compact,raw if job.get("raw",False) else ({"profile_uniforms.csv":raw["profile_uniforms.csv"]} if generic_profile else {})
         self.box.put(base+"summary.json",json_bytes(report))
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
         if job.get("raw",False):
             report["raw_files"]={n:self.box.upload(base+n,data) for n,data in raw.items()}
+        elif generic_profile:report["uniform_snapshot_files"]=self.box.upload(base+"profile_uniforms.csv",raw["profile_uniforms.csv"])
         return report
     def loop(self):
         last=0
