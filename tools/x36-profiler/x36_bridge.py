@@ -336,6 +336,34 @@ def parse_control_result(op, raw):
         raise BridgeError("Invalid ReShade control response")
     return {"applied": True}
 
+def matrix_jobs(job):
+    mode=job.get("mode","test")
+    if mode not in ("test","fps","compare"):
+        raise BridgeError("Invalid test matrix mode")
+    common={k:v for k,v in job.items() if k in ("session","id","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms")}
+    cases=job.get("cases")
+    if not isinstance(cases,list) or not 1<=len(cases)<=16:
+        raise BridgeError("Test matrix requires 1 to 16 cases")
+    result=[]
+    total=0
+    for i,case in enumerate(cases,1):
+        if not isinstance(case,dict) or set(case)-{"name","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms"}:
+            raise BridgeError("Invalid test matrix case")
+        name=case.get("name",f"case-{i}")
+        if not valid_control_name(name) or len(name.encode("utf-8"))>128:
+            raise BridgeError("Invalid test matrix case name")
+        sub=common|{k:v for k,v in case.items() if k!="name"}|{"op":mode,"close_after":False}
+        if "settings" in case:
+            if not isinstance(common.get("settings",{}),dict) or not isinstance(case["settings"],dict):
+                raise BridgeError("Invalid settings")
+            sub["settings"]=common.get("settings",{})|case["settings"]
+        validate_job(sub,job["session"],job["id"]-1)
+        total+=sub.get("rounds",5) if mode=="compare" else 1
+        result.append((name,sub))
+    if total>48:
+        raise BridgeError("Test matrix exceeds 48 capture windows")
+    return result
+
 def validate_job(obj, session, last):
     if not isinstance(obj, dict) or obj.get("session") != session:
         return None
@@ -345,6 +373,13 @@ def validate_job(obj, session, last):
     op = obj.get("op")
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
+    if op=="test_matrix":
+        if set(obj)-{"session","id","op","mode","cases","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","close_after","effects_enabled","techniques","uniforms"}:
+            raise BridgeError("Unknown test matrix fields")
+        if type(obj.get("close_after",False)) is not bool:
+            raise BridgeError("Invalid close_after flag")
+        matrix_jobs(obj)
+        return obj
     if op=="measure":
         if set(obj)-{"session","id","op","variant","shader_commit","settings","patches","warmup_ms"}:
             raise BridgeError("Unknown measurement job fields")
@@ -1153,7 +1188,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":10,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":11,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1311,13 +1346,15 @@ class Session:
         atomic_write(self.candidate,isolated)
         return original,candidate,isolated,resources
 
-    def compare(self,job,prepared=None):
+    def compare(self,job,prepared=None,matrix=None):
         # The canonical shader stays untouched throughout the pair.
         self.check_stop()
         capabilities=self.local("status",timeout=10).split()
         if "precompiled_pair_v1" not in capabilities:
             raise BridgeError("Install the updated comparison-aware profiler add-on")
         combined_window="pair_window_v1" in capabilities
+        if matrix is not None and "pair_matrix_v1" not in capabilities:
+            raise BridgeError("Install matching profiler add-on for precompiled test matrices")
         if self.benchmark is not None and "job_settings_v1" not in capabilities:
             raise BridgeError("Install matching persistent bridge profiler add-on")
         scene_hwnd=None
@@ -1342,16 +1379,11 @@ class Session:
         if sha(bounded_read(self.shader,MAX_SHADER))!=sha(original) or sha(bounded_read(self.candidate,MAX_SHADER))!=sha(isolated):
             raise BridgeError("Shader source changed during comparison preparation")
         preloaded=staged_before_launch and "pair_preloaded_v1" in capabilities
-        windows=[]
-        pending=[]
-        seconds=job.get("seconds",5);warm=job.get("warmup_ms",2000)
         settings=job.get("settings",{})
-        rounds=job.get("rounds",5)
-        try:
-            if settings:
-                command="set_job" if scene_hwnd else "set"
-                self.local(command+" "+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items()),timeout=10)
-            self.local("pair_load_preloaded" if preloaded else "pair_load",timeout=125)
+        def capture_case(case_job):
+            windows=[];pending=[]
+            seconds=case_job.get("seconds",5);warm=case_job.get("warmup_ms",2000)
+            rounds=case_job.get("rounds",5)
             for i in range(rounds):
                 self.check_stop()
                 label="A" if i%2==0 else "B"
@@ -1394,21 +1426,61 @@ class Session:
                     raise BridgeError("Comparison windows have different recorded settings")
                 report.update({"variant":label,"window":i+1,"shader_sha256":sha(original if label=="A" else candidate),
                                "loaded_sha256":sha(original if label=="A" else isolated)})
-                windows.append(report);pending.append((compact,raw))
+                windows.append(report);pending.append((compact,raw if case_job.get("raw",False) else {}))
             self.local("pair_verify",timeout=10)
             if sha(bounded_read(self.shader,MAX_SHADER))!=sha(original) or sha(bounded_read(self.candidate,MAX_SHADER))!=sha(isolated):
                 raise BridgeError("Shader source changed during comparison")
+            return windows,pending
+
+        cases=[]
+        try:
+            if matrix is None and settings:
+                command="set_job" if scene_hwnd else "set"
+                self.local(command+" "+" ".join(f"{n} {float(v):.17g}" for n,v in settings.items()),timeout=10)
+            self.local("pair_load_preloaded" if preloaded else "pair_load",timeout=125)
+            if matrix is None:
+                windows,pending=capture_case(job)
+            else:
+                pending_bytes=0
+                for name,case_job in matrix:
+                    self.check_stop()
+                    command="pair_case"+"".join(f" {n} {float(v):.17g}" for n,v in case_job.get("settings",{}).items())
+                    self.local(command,timeout=10)
+                    windows,pending=capture_case(case_job)
+                    pending_bytes+=sum(len(compact)+sum(len(v) for v in raw.values()) for compact,raw in pending)
+                    if pending_bytes>128*1024*1024:
+                        raise BridgeError("Test matrix capture payload too large; split the matrix")
+                    cases.append((name,case_job,windows,pending))
         finally:
-            # Even a failed/aborted comparison must return to the original technique.
-            # Cleanup does not require the remote mailbox or wait for uploads.
             self.local("pair_end",timeout=15,cleanup=True)
-            if scene_hwnd and settings:self.local("restore_job",timeout=10,cleanup=True)
+            if matrix is None and scene_hwnd and settings:self.local("restore_job",timeout=10,cleanup=True)
             self.remove_candidate()
         # Restore A first, then optionally release GPU/display before any
         # timing uploads. Keep the process alive by default.
         benchmark_result=self.benchmark_measurement_end(job,not staged_before_launch) if scene_hwnd else {}
         # Upload only after all windows: no GitHub round trips between A/B captures.
         base="results/"+self.session+"/"+str(job["id"])+"/"
+        if matrix is not None:
+            results=[]
+            for i,(name,case_job,windows,pending) in enumerate(cases,1):
+                path=base+f"cases/{i}/"
+                for n,(window,(compact,raw)) in enumerate(zip(windows,pending),1):
+                    dest=path+f"windows/{n}/"
+                    window["timing_files"]=self.box.upload(dest+"timings.csv",compact)
+                    if raw:window["raw_files"]={k:self.box.upload(dest+k,data) for k,data in raw.items()}
+                    self.box.put(dest+"summary.json",json_bytes(window))
+                case={"status":"ok","name":name,"index":i,"requested_settings":case_job.get("settings",{}),
+                      "seconds":case_job.get("seconds",5),"warmup_ms":case_job.get("warmup_ms",2000),
+                      "rounds":len(windows),"windows":windows,"comparison":comparison_report(windows)}
+                self.box.put(path+"summary.json",json_bytes(case))
+                results.append({"name":name,"index":i,"summary":path+"summary.json","comparison":case["comparison"]["aggregate"]})
+            report={"status":"ok","mode":"compare","cases":results,"pair_reused":True,"baseline_sha256":sha(original),
+                    "candidate_commit":job["shader_commit"],"candidate_sha256":sha(candidate),
+                    "candidate_staged_before_launch":staged_before_launch,"pair_reload_skipped":preloaded,
+                    "scene_reset_per_window":True,"restored_baseline":True,**benchmark_result}
+            self.box.put(base+"summary.json",json_bytes(report))
+            return report
+        seconds=job.get("seconds",5);warm=job.get("warmup_ms",2000);rounds=job.get("rounds",5)
         for i,(report,(compact,raw)) in enumerate(zip(windows,pending),1):
             path=base+"windows/"+str(i)+"/"
             report["timing_files"]=self.box.upload(path+"timings.csv",compact)
@@ -1661,6 +1733,7 @@ class Session:
 
     def execute(self,job):
         self.check_stop()
+        if job["op"]=="test_matrix":return self.test_matrix(job)
         if getattr(self,"control_only",False):
             if job["op"] not in CONTROL_OPS | {"status","diagnostics","restore","finish","fps"}:
                 raise BridgeError("Control-only session does not allow shader replacement or X36 profiling")
@@ -1712,7 +1785,71 @@ class Session:
                 raise
         return self.execute_job(job)
 
-    def execute_job(self,job,benchmark_test=None):
+    def test_matrix(self,job):
+        # One source revision and one benchmark launch configuration per matrix.
+        if self.benchmark is None or self.colourspace is not None or self.control_only:
+            raise BridgeError("Test matrix requires benchmark mode")
+        cases=matrix_jobs(job)
+        mode=job.get("mode","test")
+        running=self.benchmark_running()
+        config=job.get("config",{})
+        desired=merge_benchmark_config(self.benchmark_config,config)
+        benchmark_argv(desired)
+        if running and desired!=self.benchmark_config:
+            raise BridgeError("Benchmark launch config changed; use benchmark_restart explicitly")
+        try:
+            if not running and self.child is not None:self.close_benchmark_and_restore()
+            prepared=None
+            reloaded=False
+            if mode=="compare":
+                self.restore_comparison_base(running)
+                if not running:prepared=self.stage_pair(job)
+            else:
+                reloaded=self.prepare_standalone(job,running)
+            if not running:
+                state=self.benchmark_execute({"op":"benchmark_start","config":config},staged=True)
+                if not state["benchmark"]["addon_connected"]:
+                    raise BridgeError("Benchmark profiler did not connect")
+            if mode=="fps":self.wait_addon_ready()
+            else:self.wait_baseline_ready()
+            self.recovery_reload=False
+            if mode=="compare":return self.compare(job,prepared,matrix=cases)
+            captures=[]
+            pid=self.child.pid
+            pending_bytes=0
+            for i,(name,case_job) in enumerate(cases,1):
+                self.check_stop()
+                if not self.benchmark_running() or self.child.pid!=pid:
+                    raise BridgeError("Benchmark process changed during matrix")
+                print(f"Matrix case {i}/{len(cases)}: {name}",flush=True)
+                result=self.execute_job(case_job,benchmark_test=(not running and i==1,reloaded and i==1),defer_upload=True)
+                report,compact,raw=result
+                pending_bytes+=len(compact)+sum(len(v) for v in raw.values())
+                if pending_bytes>128*1024*1024:
+                    raise BridgeError("Test matrix capture payload too large; split the matrix")
+                captures.append((name,report,compact,raw))
+            # Close only once, after the final capture and before any upload.
+            lifecycle=self.benchmark_measurement_end(job,running)
+            base="results/"+self.session+"/"+str(job["id"])+"/"
+            results=[]
+            for i,(name,report,compact,raw) in enumerate(captures,1):
+                path=base+f"cases/{i}/"
+                report.update({"name":name,"index":i})
+                report["timing_files"]=self.box.upload(path+"timings.csv",compact)
+                if raw:report["raw_files"]={k:self.box.upload(path+k,data) for k,data in raw.items()}
+                self.box.put(path+"summary.json",json_bytes(report))
+                results.append({"name":name,"index":i,"summary":path+"summary.json",
+                                "metrics_ms":{k:v for k,v in report["metrics_ms"].items() if k!="passes"},
+                                "fps":report.get("fps"),"requested_settings":report["requested_settings"]})
+            report={"status":"ok","mode":mode,"cases":results,"shader_commit":job.get("shader_commit"),
+                    "scene_reset_per_window":True,**lifecycle}
+            self.box.put(base+"summary.json",json_bytes(report))
+            return report
+        except BaseException:
+            self.close_benchmark_and_restore()
+            raise
+
+    def execute_job(self,job,benchmark_test=None,defer_upload=False):
         self.check_stop()
         op=job["op"]
         if op in BENCH_OPS:return self.benchmark_execute(job)
@@ -1860,6 +1997,8 @@ class Session:
                            "restored_baseline":self.standalone_base is None,
                            "measurement_mode":"fps" if fps_mode else "standalone"})
 
+        if defer_upload:
+            return report,compact,raw if job.get("raw",False) else {}
         self.box.put(base+"summary.json",json_bytes(report))
         report["timing_files"]=self.box.upload(base+"timings.csv",compact)
         if job.get("raw",False):
@@ -1963,6 +2102,16 @@ def self_test():
     sid="a"*32
     j={"session":sid,"id":1,"op":"test","shader_commit":"b"*40,"settings":{"EnableNeuralSharpen":True,"HDRSaturationPercent":120},"seconds":3}
     assert validate_job(j,sid,0)==j
+    matrix={"session":sid,"id":2,"op":"test_matrix","shader_commit":"b"*40,"settings":{"Gain":1},"cases":[{"name":"off","settings":{"Gain":0}},{"name":"on","settings":{"Other":2}}],"close_after":True}
+    assert validate_job(matrix,sid,1)==matrix
+    assert [sub["settings"] for _,sub in matrix_jobs(matrix)]==[{"Gain":0},{"Gain":1,"Other":2}]
+    assert all(not sub["close_after"] for _,sub in matrix_jobs(matrix))
+    pair_matrix=matrix|{"mode":"compare","rounds":3}
+    assert len(matrix_jobs(pair_matrix))==2
+    for bad in (matrix|{"cases":[]},matrix|{"cases":[{"config":{"fps":1}}]},matrix|{"cases":[{"shader_commit":"a"*40}]},matrix|{"mode":"compare","rounds":9,"cases":[{}]*6},matrix|{"close_after":1}):
+        try:validate_job(bad,sid,1)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid matrix accepted")
     assert validate_job(j|{"settings":{"EnableHighlightDetailRecovery":2,"CustomUniform":42.5}},sid,0)["settings"]["EnableHighlightDetailRecovery"]==2
     u={"session":sid,"id":1,"op":"uniform_set","effect":"Custom Effect.fx","uniform":"Tint","values":[0.5,1.0,2.0]}
     assert validate_job(u,sid,0)==u
