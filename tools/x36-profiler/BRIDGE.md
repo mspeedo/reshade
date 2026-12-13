@@ -782,9 +782,12 @@ marker must match the benchmark PID. No agent-supplied paths are accepted.
   measures the effect callback target, not a separately generated FG
   frame or physical panel output. An externally supplied command list
   other than the immediate queue list is rejected.
-- The runtime must invoke both effect callbacks. Keep global effects
-  enabled; to capture a bypass reference, disable individual techniques
-  instead. Disable overlays, inspection zoom and diagnostic views.
+- Global effects may be disabled. The updated benchmark add-on captures the
+  original swapchain image before effects/GUI and confirms bypass at runtime
+  present. The result marks `bypass:true`; for both stages the bridge checks
+  identical raw SHA-256 hashes. Actual effect callbacks take precedence if
+  add-on effects still execute. Disable overlays, inspection zoom and diagnostic
+  views. The fallback requires the normal public swapchain-present event.
 - Settings/uniforms/techniques use the same verified transactional scope.
   Reset and warmup are unchanged. Capture is separate from timed tests;
   it stalls the queue for the readback. A failed or timed-out capture
