@@ -161,7 +161,8 @@ def bounded_read(path, limit):
     return data
 
 CONFIG_OPS = {"config_get", "config_set", "config_reload", "performance_mode_set"}
-CONTROL_OPS = {"techniques", "uniforms", "uniform_metadata", "technique_set", "uniform_get", "uniform_set", "effects_set"} | CONFIG_OPS
+COMPILE_OPS = {"preprocessor_list","preprocessor_set","preprocessor_clear","preset_get","preset_list","preset_load","preset_save"}
+CONTROL_OPS = COMPILE_OPS | {"techniques", "uniforms", "uniform_metadata", "technique_set", "uniform_get", "uniform_set", "effects_set"} | CONFIG_OPS
 
 def valid_control_name(value):
     return isinstance(value, str) and 0 < len(value.encode("utf-8")) <= 512 and not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
@@ -194,6 +195,26 @@ def config_elements(value):
 
 def validate_controls(obj):
     op = obj["op"]
+    if op in COMPILE_OPS:
+        fields={"preprocessor_list":{"effect"},"preprocessor_set":{"effect","definitions"},"preprocessor_clear":set(),
+                "preset_get":set(),"preset_list":set(),"preset_load":{"name"},"preset_save":set()}[op]
+        if set(obj)-({"session","id","op"}|fields):raise BridgeError("Unknown compile/preset fields")
+        if op in ("preprocessor_list","preprocessor_set") and not valid_control_name(obj.get("effect")):
+            raise BridgeError("Invalid effect identifier")
+        if op=="preset_load":
+            name=obj.get("name")
+            if not valid_control_name(name) or any(ch in name for ch in "/\\:") or name in (".",".."):
+                raise BridgeError("Invalid preset name")
+        if op=="preprocessor_set":
+            defs=obj.get("definitions")
+            if not isinstance(defs,dict) or not 1<=len(defs)<=64:
+                raise BridgeError("Invalid preprocessor definition batch")
+            for k,v in defs.items():
+                if not isinstance(k,str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}",k):raise BridgeError("Invalid preprocessor identifier")
+                if not isinstance(v,str) or not v or len(v)>512 or not re.fullmatch(r"[A-Za-z0-9 _.+*/%()!<>=&|^~?:,\-]+",v) or "//" in v or "/*" in v:
+                    raise BridgeError("Invalid preprocessor token expression")
+            if len(control_command(obj).encode("ascii"))>3900:raise BridgeError("Preprocessor batch too large")
+        return obj
     fields = {
         "techniques": {"offset"},
         "uniforms": {"effect", "offset"},
@@ -271,6 +292,13 @@ def decode_control_name(name):
 
 def control_command(job):
     op = job["op"]
+    if op in COMPILE_OPS:
+        if op=="preprocessor_list":return op+" "+encode_control_name(job["effect"])
+        if op=="preprocessor_set":
+            defs=job["definitions"]
+            return op+" "+encode_control_name(job["effect"])+" "+str(len(defs))+" "+" ".join(encode_control_name(k)+" "+encode_control_name(v) for k,v in defs.items())
+        if op=="preset_load":return op+" "+encode_control_name(job["name"])
+        return op
     if op == "performance_mode_set":
         return control_command({"op":"config_set","section":"GENERAL","key":"PerformanceMode","value":job["enabled"]})
     if op == "config_reload":
@@ -299,6 +327,21 @@ def control_command(job):
 
 def parse_control_result(op, raw):
     parts = raw.split()
+    if op in COMPILE_OPS:
+        if op in ("preprocessor_list","preset_get","preset_list"):
+            if not parts or parts[0]!="compile_catalog":raise BridgeError("Invalid compile/preset catalog")
+            items=[decode_control_name(v) if v!="-" else "" for v in parts[1:]]
+            if op=="preprocessor_list":
+                if len(items)%2:raise BridgeError("Invalid preprocessor catalog")
+                return {"definitions":[{"name":k,"value":v} for k,v in zip(items[::2],items[1::2])]}
+            if op=="preset_get":
+                if len(items)!=1:raise BridgeError("Invalid current preset response")
+                return {"name":items[0]}
+            return {"presets":items}
+        allowed={"preprocessor_set":{"Temporary definitions compiled"},"preprocessor_clear":{"Temporary definitions cleared","Temporary definitions cleared and effects reloaded"},
+                 "preset_load":{"Preset loaded","Preset loaded and effects reloaded"},"preset_save":{"Preset saved"}}
+        if raw not in allowed[op]:raise BridgeError("Invalid compile/preset acknowledgement")
+        return {"applied":True,"temporary":op.startswith("preprocessor_"),"message":raw}
     if op == "config_get":
         if raw == "config_missing":
             return {"found": False, "values": [], "value": None}
@@ -1652,7 +1695,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":16,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":17,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1671,7 +1714,7 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("Profile state snapshot unavailable","Invalid generic profile request","Requested technique must be loaded and enabled","Profile target changed during capture","Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("Clear temporary preprocessor definitions before configuration changes","Matching runtime compile/preset ABI required","Restore temporary ReShade overrides before compile or preset operations","Invalid compile/preset request","Invalid compile/preset response","Current preset unavailable","Compile/preset catalog too large","Clear temporary preprocessor definitions before preset changes","Clear temporary preprocessor definitions before comparison","Compilation failed; previous saved state restored","Compilation failed; restoration not verified","Saved definitions restored but compilation failed","Compile/preset reload or restoration timed out","Profile state snapshot unavailable","Invalid generic profile request","Requested technique must be loaded and enabled","Profile target changed during capture","Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -2405,6 +2448,8 @@ class Session:
             caps=self.local("status",timeout=10).split()
             if "universal_controls_v1" not in caps:
                 raise BridgeError("Install matching universal ReShade profiler add-on")
+            if op in COMPILE_OPS and "compile_preset_v1" not in caps:
+                raise BridgeError("Install matching ReShade DLL and add-on for compile/preset controls")
             if op=="uniform_metadata" and "uniform_metadata_v1" not in caps:
                 raise BridgeError("Install matching profiler add-on for uniform metadata")
             if op=="effects_set" and "effects_set_v1" not in caps:
@@ -2415,7 +2460,12 @@ class Session:
                 raise BridgeError("Install matching ReShade DLL and profiler add-on for generic configuration control")
             if op=="config_reload" and job.get("clear_cache",False) and "clean_reload_v1" not in caps:
                 raise BridgeError("Install matching ReShade DLL and profiler add-on for cache cleanup")
-            result=parse_control_result(op,self.local(control_command(job),timeout=130 if op in CONFIG_OPS else 10))
+            try:
+                result=parse_control_result(op,self.local(control_command(job),timeout=255 if op in COMPILE_OPS else 130 if op in CONFIG_OPS else 10))
+            except BridgeError as exc:
+                if op in COMPILE_OPS and str(exc) in ("Compilation failed; restoration not verified","Saved definitions restored but compilation failed","Compile/preset reload or restoration timed out"):
+                    raise RestorationError("Compile/preset restoration not verified; session requires recovery") from exc
+                raise
             if op=="config_reload" and job.get("clear_cache",False) and "cache_cleanup" not in result:
                 raise BridgeError("Cache cleanup acknowledgement missing")
             return {"status":"ok",**result}
@@ -2435,6 +2485,8 @@ class Session:
                         "scoped_controls_supported":"scoped_controls_v1" in tokens,
                         "generic_profile_supported":"generic_profile_v1" in tokens,
                         "uniform_metadata_supported":"uniform_metadata_v1" in tokens,
+                        "compile_preset_supported":"compile_preset_v1" in tokens,
+                        "temporary_defines_active":"temporary_defines_active" in tokens,
                         "frame_capture_supported":"frame_capture_v1" in tokens and self.benchmark is not None,
                         "effects_set_supported":"effects_set_v1" in tokens,
                         "fps_profile_supported":"fps_profile_v1" in tokens,
@@ -2458,6 +2510,10 @@ class Session:
                 return {"status":"error","message":str(e),"shader_commit":commit,**self.diagnostics()}
         if op=="restore":
             self.restore()
+            if self.ready:
+                caps=self.local("status",timeout=10).split()
+                if "temporary_defines_active" in caps:
+                    self.local("preprocessor_clear",timeout=130,cleanup=True)
             self.standalone_base=None
             return {"status":"ok","restored":True}
         if op=="finish":
@@ -2696,6 +2752,17 @@ class Session:
 
 def self_test():
     sid="a"*32
+    compile_job={"session":sid,"id":1,"op":"preprocessor_set","effect":"Example.fx","definitions":{"FEATURE":"1","SCALE":"(2.0 + 1.0)"}}
+    assert validate_job(compile_job,sid,0)==compile_job
+    assert control_command(compile_job).startswith("preprocessor_set 4578616d706c652e6678 2 ")
+    for bad in (compile_job|{"definitions":{"X":"1\n#include"}},compile_job|{"definitions":{"X":"\"C:/test\""}},compile_job|{"definitions":{}},
+                {"session":sid,"id":1,"op":"preset_load","name":"../Preset.ini"}):
+        try:validate_job(bad,sid,0)
+        except BridgeError:pass
+        else:raise AssertionError("Invalid compile/preset request accepted")
+    assert parse_control_result("preprocessor_list","compile_catalog 46454154555245 31")=={"definitions":[{"name":"FEATURE","value":"1"}]}
+    assert parse_control_result("preset_list","compile_catalog 412e696e69")["presets"]==["A.ini"]
+    assert parse_control_result("preprocessor_clear","Temporary definitions cleared")["temporary"]
     generic={"session":sid,"id":1,"op":"profile","target":{"effect":"Example.fx","technique":"ExampleTechnique"},"seconds":5}
     assert validate_job(generic,sid,0)==generic
     assert len(matrix_jobs(generic|{"op":"test_matrix","mode":"profile","cases":[{},{}]}))==2

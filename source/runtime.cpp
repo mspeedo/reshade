@@ -32,6 +32,12 @@ extern "C" __declspec(dllexport) void X36ProfilerSetCallback(X36ProfileCallback 
 #include "addon_manager.hpp"
 #include "input.hpp"
 #include "platform_utils.hpp"
+#if RESHADE_ADDON
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#endif
 #include "reshade_api_object_impl.hpp"
 #include <set>
 #include <cmath> // std::abs, std::fmod
@@ -1316,6 +1322,165 @@ extern "C" __declspec(dllexport) int ReShadeBridgeCapture(reshade::api::effect_r
 }
 #endif
 
+// Temporary compiler overrides are kept separate from all persistent preset
+// and global definitions. The compiler's existing cache key includes them.
+int reshade::runtime::bridge_compile_preset(unsigned action, const char *target, const char *const *items, size_t count, char *output, size_t *output_size)
+{
+#if RESHADE_ADDON
+	if (action == 0) return 1;
+	if (action == 8) return _bridge_compile_definitions.empty() && !_bridge_compile_clear_pending ? 1 : 2;
+	const bool busy = is_loading() || !_reload_required_effects.empty() || _is_in_preset_transition;
+	if (action == 3)
+	{
+		if (_bridge_compile_definitions.empty() && !_bridge_compile_clear_pending) return 1;
+		// Lease loss can request restoration while worker threads still read
+		// the immutable override. Clear only when the runtime is idle.
+		_bridge_compile_clear_pending = true;
+		return 2;
+	}
+	if (busy || _bridge_compile_clear_pending) return 3;
+	if (action == 9)
+	{
+		const auto target_effect = std::find_if(_effects.begin(), _effects.end(), [&](const effect &e) {
+			return e.source_file.filename().u8string() == _bridge_compile_effect;
+		});
+		return !_bridge_compile_definitions.empty() && target_effect != _effects.end() && target_effect->compiled && !target_effect->skipped ? 1 : 8;
+	}
+	const auto emit = [&](const std::vector<std::string> &values) {
+		if (!output || !output_size) return 0;
+		size_t used = 0;
+		for (const auto &v : values)
+		{
+			if (v.size() + 1 > *output_size - used) return 9;
+			std::memcpy(output + used, v.c_str(), v.size() + 1);
+			used += v.size() + 1;
+		}
+		*output_size = used;
+		return 1;
+	};
+	const std::string name = target ? target : "";
+	const auto is_identifier = [](const std::string &v) {
+		if (v.empty() || v.size() > 128 || (v[0] >= '0' && v[0] <= '9')) return false;
+		return std::all_of(v.begin(), v.end(), [](unsigned char ch) {
+			return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_';
+		});
+	};
+	const auto effect_it = std::find_if(_effects.begin(), _effects.end(), [&](const effect &e) {
+		return e.source_file.filename().u8string() == name;
+	});
+	if (action == 1)
+	{
+		// Explicit scopes: global/preset are stored definitions; an effect
+		// reports the runtime's discovered/used compiler definitions.
+		const std::vector<std::pair<std::string, std::string>> *defs = nullptr;
+		if (name == "GLOBAL") defs = &_global_preprocessor_definitions;
+		else if (name == "PRESET")
+		{
+			const auto it = _preset_preprocessor_definitions.find({});
+			if (it != _preset_preprocessor_definitions.end()) defs = &it->second;
+		}
+		else if (effect_it != _effects.end()) defs = &effect_it->definitions;
+		else return 8;
+		std::vector<std::string> out;
+		if (defs)
+			for (const auto &d : *defs) { out.push_back(d.first); out.push_back(d.second); }
+		return emit(out);
+	}
+#if RESHADE_GUI
+	if (_preset_is_modified && action != 7 && action != 4 && action != 5) return 6;
+#endif
+	if (action == 2)
+	{
+		if (effect_it == _effects.end() || !items || !count || count > 128 || count % 2) return 8;
+		std::vector<std::pair<std::string, std::string>> next;
+		for (size_t i = 0; i < count; i += 2)
+		{
+			const std::string key = items[i] ? items[i] : "";
+			const std::string value = items[i+1] ? items[i+1] : "";
+			// Accept generic preprocessor tokens/expressions, not directives,
+			// quoted include paths, newlines or filesystem separators.
+			if (!is_identifier(key) || key.rfind("__",0)==0 || key.rfind("RESHADE_",0)==0 || key.rfind("BUFFER_",0)==0 ||
+				value.empty() || value.size()>512 ||
+				!std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+					return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+						std::string_view(" _.+-*/%()!<>=&|^~?:,").find(ch)!=std::string_view::npos;
+				}) || value.find("//") != std::string::npos || value.find("/*") != std::string::npos ||
+				std::any_of(next.begin(),next.end(),[&](const auto &d){return d.first==key;})) return 8;
+			next.emplace_back(key,value);
+		}
+		std::sort(next.begin(),next.end());
+		if (name == _bridge_compile_effect && next == _bridge_compile_definitions && effect_it->compiled && !effect_it->skipped && _last_reload_successful.load()) return 1;
+		_bridge_compile_effect = name;
+		_bridge_compile_definitions = std::move(next);
+		reload_effect_next_frame(nullptr);
+		return 2;
+	}
+	if (action == 4) return emit({_current_preset_path.filename().u8string()});
+	// Restrict selection to existing, non-reparse, native presets in the
+	// current locally selected preset directory. No remote paths or creation.
+	const auto root = _current_preset_path.parent_path();
+	const auto valid_preset = [&](const std::filesystem::path &path) {
+		std::error_code ec;
+		const auto attributes = GetFileAttributesW(path.c_str());
+		if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))) return false;
+		if (path.extension()!=L".ini" && path.extension()!=L".txt") return false;
+		if (std::filesystem::file_size(path,ec)>4u*1024u*1024u || ec) return false;
+		auto canonical = std::filesystem::canonical(path,ec);
+		if (ec) return false;
+		auto directory = std::filesystem::canonical(root,ec);
+		return !ec && canonical.parent_path()==directory && ini_file::load_cache(canonical).has({},"Techniques");
+	};
+	if (action == 5)
+	{
+		std::vector<std::string> names;
+		std::error_code ec;
+		size_t scanned = 0;
+		for (std::filesystem::directory_iterator it(root,ec), end; !ec && it!=end; it.increment(ec))
+		{
+			if (++scanned > 4096) return 9;
+			if (valid_preset(it->path())) names.push_back(it->path().filename().u8string());
+			if (names.size()>512) return 9;
+		}
+		if (ec) return 8;
+		std::sort(names.begin(),names.end());
+		return emit(names);
+	}
+	if (!_bridge_compile_definitions.empty()) return 10;
+	if (action == 6)
+	{
+		if (name.empty() || name.size()>512 || name.find_first_of("/\\:")!=std::string::npos || name=="." || name=="..") return 8;
+		const auto path = root / std::filesystem::u8path(name);
+		if (!valid_preset(path)) return 8;
+		// Do not implicitly save the old preset. The agent has a separate
+		// explicitly authorized save operation.
+		_current_preset_path = path;
+		_is_in_preset_transition = false;
+		save_config();
+		// Use a single native full reload to apply the selected preset and
+		// its compile definitions, including Performance Mode constants.
+		reload_effect_next_frame(nullptr);
+		return 2;
+	}
+	if (action == 7)
+	{
+		save_current_preset();
+		if (!ini_file::flush_cache(_current_preset_path)) return 8;
+#if RESHADE_GUI
+		_preset_is_modified = false;
+#endif
+		return 1;
+	}
+#endif
+	return 0;
+}
+#if RESHADE_ADDON
+extern "C" __declspec(dllexport) int ReShadeBridgeCompilePreset(reshade::api::effect_runtime *rt, unsigned action, const char *target,
+	const char *const *items, size_t count, char *output, size_t *output_size)
+{
+	return rt ? static_cast<reshade::runtime *>(rt)->bridge_compile_preset(action,target,items,count,output,output_size) : 0;
+}
+#endif
+
 void reshade::runtime::load_config()
 {
 	const ini_file &config = ini_file::load_cache(_config_path);
@@ -1860,6 +2025,8 @@ bool reshade::runtime::load_effect(const std::filesystem::path &source_file, con
 		preprocessor_definitions.insert(preprocessor_definitions.begin(), preset_it->second.cbegin(), preset_it->second.cend());
 
 #if RESHADE_ADDON
+	if (effect_name == _bridge_compile_effect)
+		preprocessor_definitions.insert(preprocessor_definitions.begin(), _bridge_compile_definitions.cbegin(), _bridge_compile_definitions.cend());
 	std::vector<std::string> addon_definitions;
 	addon_definitions.reserve(addon_loaded_info.size());
 	for (const addon_info &info : addon_loaded_info)
@@ -3990,6 +4157,16 @@ exit_failure:
 
 void reshade::runtime::update_effects()
 {
+	#if RESHADE_ADDON
+	if (_bridge_compile_clear_pending && !is_loading() && _reload_required_effects.empty() && !_is_in_preset_transition)
+	{
+		_bridge_compile_clear_pending = false;
+		_bridge_compile_effect.clear();
+		_bridge_compile_definitions.clear();
+		reload_effect_next_frame(nullptr);
+	}
+	#endif
+
 	// Delay first load to the first render call to avoid loading while the application is still initializing
 	if (_frame_count == 0 && !_no_reload_on_init)
 		reload_effects();

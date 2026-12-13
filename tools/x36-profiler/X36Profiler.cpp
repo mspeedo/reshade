@@ -77,6 +77,8 @@ struct LocalControl {
     int profileSeconds=0,originalSeconds=20,pairWarmupMs=2000;
     bool pairReset=false;
     int captureMode=0;
+    std::string compilePreviousPreset;
+    bool compileRecoveryPreset=false;
     std::string profileEffect,profileTechnique;
     uint64_t profileGeneration=0;
     UniformChanges profileUniforms;
@@ -133,6 +135,8 @@ using BridgeConfigValuesFn=int(*)(effect_runtime*,bool,const char*,const char*,c
 BridgeConfigValuesFn bridgeConfigValues=nullptr;
 using BridgeCaptureFn=int(*)(effect_runtime*,unsigned,unsigned,uint32_t*,void*,size_t);
 BridgeCaptureFn bridgeCapture=nullptr;
+using BridgeCompilePresetFn=int(*)(effect_runtime*,unsigned,const char*,const char*const*,size_t,char*,size_t*);
+BridgeCompilePresetFn bridgeCompilePreset=nullptr;
 // A host submission index is available only in the matching benchmark.
 // Never infer a host frame from wall-clock time or ReShade's counter.
 static bool hostPhase(uint32_t& epoch,uint64_t& frame) {
@@ -558,6 +562,9 @@ static bool universalControl(effect_runtime* rt,LocalControl& c,const std::strin
     }
     std::string effect,name,encoded,extra;
     if(configOp){
+        if(op!="config_get"&&op!="config_read"&&bridgeCompilePreset&&bridgeCompilePreset(rt,8,nullptr,nullptr,0,nullptr,nullptr)!=1){
+            respond(c,false,"Clear temporary preprocessor definitions before configuration changes");return true;
+        }
         if(!bridgeConfig){respond(c,false,"Matching runtime configuration ABI required");return true;}
         if(op!="config_get"&&op!="config_read"&&(c.scoped||!c.original.empty()||!c.originalTechniques.empty()||c.originalEffectsCaptured)){
             respond(c,false,"Restore temporary ReShade overrides before configuration changes");return true;
@@ -957,6 +964,7 @@ static void releaseControl(effect_runtime* rt,State& s,bool restore=true) {
     auto& c=s.control;
     if(c.session.empty())return;
     if(bridgeCapture)bridgeCapture(rt,5,0,nullptr,nullptr,0);
+    if(bridgeCompilePreset)bridgeCompilePreset(rt,3,nullptr,nullptr,0,nullptr,nullptr);
     if(s.recording)stop(s);
     if(restore){
         if(c.pair||c.pairPreparing||c.variant=='B')endPair(rt,c);
@@ -1010,6 +1018,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             if((in>>seq>>op)&&seq>c.last&&op=="shutdown"&&
                (in>>reloadOriginal)&&!(in>>extra)&&(reloadOriginal==0||reloadOriginal==1)) {
                 if(bridgeCapture)bridgeCapture(rt,5,0,nullptr,nullptr,0);
+                if(bridgeCompilePreset)bridgeCompilePreset(rt,3,nullptr,nullptr,0,nullptr,nullptr);
                 if(c.pending)respond(c,false,"Cancelled by local shutdown");
                 c.last=seq;c.pending=seq;c.action="shutdown";c.deadline=now+std::chrono::seconds(30);
                 if(s.recording||s.draining)save(rt,s,"bridge shutdown");
@@ -1216,6 +1225,33 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             bridgeCapture(rt,5,0,nullptr,nullptr,0);
             respond(c,ok,ok?out.u8string():"Runtime frame capture write failed");return;
         }
+        if(c.action=="compile_wait"||c.action=="compile_clear_wait"||c.action=="preset_wait"||c.action=="compile_recovery_wait"){
+            const int result=bridgeConfig(rt,3,nullptr,nullptr,nullptr);
+            const bool clearPending=bridgeCompilePreset(rt,8,nullptr,nullptr,0,nullptr,nullptr)!=1;
+            const bool clearing=c.action=="compile_clear_wait"||(c.action=="compile_recovery_wait"&&!c.compileRecoveryPreset);
+            if(result==4||(clearing&&clearPending)){
+                if(now>=c.deadline){
+                    if(!c.compileRecoveryPreset)bridgeCompilePreset(rt,3,nullptr,nullptr,0,nullptr,nullptr);
+                    respond(c,false,"Compile/preset reload or restoration timed out");
+                }
+                return;
+            }
+            if(c.action=="compile_recovery_wait"){
+                respond(c,false,result==1?"Compilation failed; previous saved state restored":"Compilation failed; restoration not verified");return;
+            }
+            if(result==1&&(c.action!="compile_wait"||bridgeCompilePreset(rt,9,nullptr,nullptr,0,nullptr,nullptr)==1)){
+                respond(c,true,c.action=="preset_wait"?"Preset loaded and effects reloaded":c.action=="compile_clear_wait"?"Temporary definitions cleared and effects reloaded":"Temporary definitions compiled");return;
+            }
+            if(c.action=="compile_clear_wait"){
+                respond(c,false,"Saved definitions restored but compilation failed");return;
+            }
+            c.compileRecoveryPreset=c.action=="preset_wait";
+            const int restore=bridgeCompilePreset(rt,c.compileRecoveryPreset?6:3,
+                c.compileRecoveryPreset?c.compilePreviousPreset.c_str():nullptr,nullptr,0,nullptr,nullptr);
+            if(restore==1){respond(c,false,"Compilation failed; previous saved state restored");return;}
+            if(restore!=2){respond(c,false,"Compilation failed; restoration not verified");return;}
+            c.action="compile_recovery_wait";c.deadline=now+std::chrono::seconds(120);return;
+        }
         if(c.action=="config_wait"||c.action=="config_wait_clean"||c.action=="config_wait_cache_disabled"){
             const int result=bridgeConfig(rt,3,nullptr,nullptr,nullptr);
             if(result==1){
@@ -1316,6 +1352,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         respond(c,ok,ok?"Job scope restored":"Job scope restoration not verified");return;
     }
     if(op=="pair_load"||op=="pair_load_preloaded") {
+        if(bridgeCompilePreset&&bridgeCompilePreset(rt,8,nullptr,nullptr,0,nullptr,nullptr)!=1){respond(c,false,"Clear temporary preprocessor definitions before comparison");return;}
         const bool preloaded=op=="pair_load_preloaded";
         if(!pairTimestampAvailable){
             respond(c,false,"Install matching ReShade DLL with candidate timestamp support");return;
@@ -1485,6 +1522,57 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         respond(c,true,snapshot.str());return;
     }
     if(c.measurementActive){respond(c,false,"Finish measurement before another operation");return;}
+    if(op=="preprocessor_list"||op=="preprocessor_set"||op=="preprocessor_clear"||op=="preset_get"||op=="preset_list"||op=="preset_load"||op=="preset_save"){
+        if(!bridgeCompilePreset||!bridgeConfig){respond(c,false,"Matching runtime compile/preset ABI required");return;}
+        if(c.scoped||c.pair||c.pairPreparing||c.measurementActive||c.measurementPrepared||c.measurementIdleMode||
+           !c.original.empty()||!c.originalTechniques.empty()||c.originalEffectsCaptured||!c.jobOriginal.empty()){
+            respond(c,false,"Restore temporary ReShade overrides before compile or preset operations");return;
+        }
+        const unsigned action=op=="preprocessor_list"?1:op=="preprocessor_set"?2:op=="preprocessor_clear"?3:
+            op=="preset_get"?4:op=="preset_list"?5:op=="preset_load"?6:7;
+        std::string target,encoded,extra;
+        std::vector<std::string> values;std::vector<const char*> ptrs;
+        if(action==1||action==2||action==6){
+            if(!(in>>encoded)||!unhexName(encoded,target)){respond(c,false,"Invalid compile/preset request");return;}
+        }
+        if(action==2){
+            unsigned count=0;
+            if(!(in>>count)||count==0||count>64){respond(c,false,"Invalid compile/preset request");return;}
+            for(unsigned i=0;i<count*2;++i){
+                std::string value;
+                if(!(in>>encoded)||!unhexName(encoded,value)){respond(c,false,"Invalid compile/preset request");return;}
+                values.push_back(std::move(value));
+            }
+            for(const auto& v:values)ptrs.push_back(v.c_str());
+        }
+        if(in>>extra){respond(c,false,"Invalid compile/preset request");return;}
+        char buffer[14000]={};size_t size=sizeof(buffer);
+        if(action==6){
+            if(bridgeCompilePreset(rt,4,nullptr,nullptr,0,buffer,&size)!=1||!size){respond(c,false,"Current preset unavailable");return;}
+            c.compilePreviousPreset=buffer;c.compileRecoveryPreset=false;
+        }
+        size=sizeof(buffer);
+        const int result=bridgeCompilePreset(rt,action,target.c_str(),ptrs.data(),ptrs.size(),buffer,&size);
+        if(result==2){
+            c.action=action==3?"compile_clear_wait":action==6?"preset_wait":"compile_wait";
+            c.compileRecoveryPreset=false;c.deadline=now+std::chrono::seconds(120);return;
+        }
+        if(result==1){
+            if(action==1||action==4||action==5){
+                std::string message="compile_catalog";
+                for(size_t i=0;i<size;){
+                    const size_t n=std::strlen(buffer+i);
+                    if(n>=size-i){respond(c,false,"Invalid compile/preset response");return;}
+                    message+=" "+(n?hexName(std::string(buffer+i,n)):std::string("-"));
+                    i+=n+1;
+                }
+                respond(c,true,message);return;
+            }
+            respond(c,true,action==7?"Preset saved":action==3?"Temporary definitions cleared":action==6?"Preset loaded":"Temporary definitions compiled");return;
+        }
+        respond(c,false,result==3?"ReShade runtime is busy":result==6?"Save or discard unsaved preset changes first":
+            result==9?"Compile/preset catalog too large":result==10?"Clear temporary preprocessor definitions before preset changes":"Invalid compile/preset request");return;
+    }
     if(op=="status") {
         auto tech=rt->find_technique(TargetEffect,TargetTechnique);
         std::string status=tech.handle?"technique_found":"technique_missing";
@@ -1496,6 +1584,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(registerBridge)status+=" generic_profile_v1";
         status+=" uniform_metadata_v1";
         if(bridgeCapture)status+=" frame_capture_v1";
+        if(bridgeCompilePreset){status+=" compile_preset_v1";if(bridgeCompilePreset(rt,8,nullptr,nullptr,0,nullptr,nullptr)!=1)status+=" temporary_defines_active";}
         if(bridgeConfig){
             status+=" runtime_config_v1";
             if(bridgeConfig(rt,5,nullptr,nullptr,nullptr)==1)status+=" clean_reload_v1";
@@ -1714,6 +1803,7 @@ BOOL APIENTRY DllMain(HMODULE mod,DWORD reason,LPVOID) {
         bridgeConfig=reinterpret_cast<BridgeConfigFn>(GetProcAddress(module,"ReShadeBridgeConfig"));
         bridgeConfigValues=reinterpret_cast<BridgeConfigValuesFn>(GetProcAddress(module,"ReShadeBridgeConfigValues"));
         bridgeCapture=reinterpret_cast<BridgeCaptureFn>(GetProcAddress(module,"ReShadeBridgeCapture"));
+        bridgeCompilePreset=reinterpret_cast<BridgeCompilePresetFn>(GetProcAddress(module,"ReShadeBridgeCompilePreset"));
         registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"ReShadeProfilerSetCallback"));
         if(!registerBridge)
             registerBridge=reinterpret_cast<X36ProfileRegister>(GetProcAddress(module,"X36ProfilerSetCallback"));
