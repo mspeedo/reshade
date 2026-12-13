@@ -928,3 +928,93 @@ is allowed for that purpose. Startup preset configuration may still select
 a different preset on future application launch. Compile-time matrices,
 arbitrary preset creation and persistent definition editing are not part
 of this increment.
+
+
+## Autonomous test plans (protocol 18)
+
+Use `test_plan` to execute a complete ordered experiment on the locally
+authorized benchmark. The bridge validates the full plan before running it
+and chooses the process transition for each step. Example:
+
+```json
+{
+  "session": "SESSION",
+  "id": 40,
+  "op": "test_plan",
+  "close_after": true,
+  "steps": [
+    {
+      "name": "DLAA FG2",
+      "config": {"mode": "pq", "dlss": "dlaa", "framegen": 2},
+      "job": {"op": "test", "seconds": 5}
+    },
+    {
+      "name": "Night scene",
+      "config": {"lighting": "night"},
+      "job": {"op": "test_matrix", "mode": "test", "seconds": 5,
+              "cases": [{"name": "A"}, {"name": "B"}]}
+    },
+    {
+      "name": "Visual check",
+      "job": {"op": "capture", "stage": "both", "transfer": "preview"}
+    },
+    {
+      "name": "DLSS Quality",
+      "config": {"dlss": "quality"},
+      "job": {"op": "test", "seconds": 5}
+    }
+  ]
+}
+```
+
+Each step contains a unique name, optional benchmark config delta and one
+existing `test`, `fps`, `profile`, `compare`, `test_matrix` or `capture`
+request. The nested job must not include session, id, config or close_after;
+those are controlled by the parent plan. Configuration deltas inherit the
+previous launch configuration, following the existing named/raw argv merge
+rules. An explicit `shader_commit` in a measurement or matrix uses the
+existing source staging/reload path. A process restart restores the canonical
+shader before the next step, so repeat the desired commit where necessary.
+
+Transition policy:
+- No running benchmark: start (stage a requested revision/pair first when
+  possible).
+- Identical launch configuration: reuse the existing process.
+- Changed values supported by the current live IPC, with ordinary named
+  launch settings and available non-fixed scene runtime: apply and verify a
+  transactional live update. Fullscreen changes use restart.
+- Other changes, including resolution, DLSS, FG, raw argv, extra arguments
+  and unknown future launch options: restart, with no semantic range
+  restrictions on the forwarded launch options.
+
+Each step can optionally have `"preprocessor":{"effect":"Example.fx",
+"definitions":{"FEATURE_MODE":"2"}}`. The bridge applies this temporary
+batch and verifies compilation before the nested measurement, then clears
+it and verifies restoration. This works with installed-shader tests,
+profiles, FPS, captures and non-comparison matrices. It cannot be combined
+with an explicit shader revision or precompiled A/B in the same step.
+Clear any pre-existing temporary definitions before submitting a plan.
+Use separate steps for different compile-time configurations. Runtime
+uniform changes inside nested jobs use their existing transactional scopes.
+
+Plans default to `close_after:true`: close the owned benchmark and restore
+canonical shader bytes at completion. With false, the last workload stays
+running, and an explicitly staged shader can remain loaded until normal
+restore/close. Any failed step aborts the remaining steps and closes the
+benchmark, retaining completed step reports. A restoration failure is
+reported separately and requires local inspection.
+
+The bridge buffers result uploads until all measurements and cleanup finish.
+Source retrieval for explicit new shader commits can still require network
+access; there are no result upload round trips between captures or steps.
+Step-local diagnostics are collected before the next process transition.
+Reports live in `results/<session>/<id>/steps/<index>/`, including nested
+matrix case/window paths; the parent summary lists completed steps,
+transition choices, measured PIDs and actual launch count.
+
+Limits: 24 steps, 96 measurement windows, 128 MiB deferred result buffer,
+and the existing 8 KiB mailbox request limit. No arbitrary commands,
+persistent config/preset mutation, recursive plans or automatic continuation
+after a failed capture. Cancellation through local stop still applies.
+This increment does not implement a persistent upload outbox or remote
+cancellation; failed network publication can still require manual recovery.
