@@ -79,6 +79,8 @@ struct LocalControl {
     int captureMode=0;
     std::string profileEffect,profileTechnique;
     uint64_t profileGeneration=0;
+    UniformChanges profileUniforms;
+    std::map<TechniqueKey,bool> profileTechniques;
     Clock::time_point poll{},deadline{},warmup{};
     UniformChanges original,jobOriginal;
     std::map<TechniqueKey,bool> originalTechniques;
@@ -210,8 +212,22 @@ static void save(effect_runtime* rt,State& s,const char* why) {
         <<"A blank setting means unavailable; no GPU texture readback or shader modifications.\n";
     if(s.phaseEpoch)meta<<"Host phase epoch: "<<s.phaseEpoch<<"\nHost frame interval: "<<s.phaseFirst<<" "<<s.phaseEnd<<" (end exclusive)\n";
     for(size_t p=0;p<s.passNames.size();++p)meta<<"Pass "<<p<<": "<<s.passNames[p]<<'\n';
+    bool snapshotOk=true;
+    if(!s.control.profileEffect.empty()){
+        std::ofstream snapshot(s.output/"profile_uniforms.csv");
+        snapshot.imbue(std::locale::classic());snapshot<<std::setprecision(17);
+        snapshot<<"uniform,index,rows,columns,array_length,values\n";
+        for(const auto& item:s.control.profileUniforms){
+            csv(snapshot,std::get<1>(item.first));
+            snapshot<<','<<std::get<2>(item.first)<<','<<item.second.rows<<','<<item.second.cols<<','<<item.second.arrays<<',';
+            std::ostringstream values;values.imbue(std::locale::classic());values<<std::setprecision(17);
+            for(size_t i=0;i<item.second.values.size();++i){if(i)values<<' ';values<<item.second.values[i];}
+            csv(snapshot,values.str());snapshot<<'\n';
+        }
+        snapshot.close();snapshotOk=bool(snapshot);
+    }
     frames.flush();passes.flush();meta.flush();
-    const bool success=bool(frames)&&bool(passes)&&bool(meta);
+    const bool success=snapshotOk&&bool(frames)&&bool(passes)&&bool(meta);
     s.status=success?"Saved "+std::to_string(valid)+"/"+std::to_string(s.rows.size())+" valid frames.":"Failed to write profiler logs.";
     reshade::log::message(success?reshade::log::level::info:reshade::log::level::error,s.status.c_str());
     s.rows.clear();s.passNames.clear();s.target={};s.handles={};s.fpsOnly=false;
@@ -356,7 +372,7 @@ static bool reply(const fs::path& path,const std::string& body) {
 }
 static void respond(LocalControl& c,bool ok,const std::string& message) {
     if(c.pending)reply(c.dir/(std::to_string(c.pending)+".result"),std::string(ok?"ok\n":"error\n")+message+"\n");
-    c.pending=0;c.action.clear();c.profileEffect.clear();c.profileTechnique.clear();
+    c.pending=0;c.action.clear();c.profileEffect.clear();c.profileTechnique.clear();c.profileUniforms.clear();c.profileTechniques.clear();
     // A completed capture may have left a slow polling deadline. Resume
     // transition polling immediately so the next resident switch is prompt.
     if(c.pair||c.pairPreparing)c.poll=Clock::now();
@@ -414,6 +430,37 @@ static bool readUniform(effect_runtime* rt,const UniformKey& key,UniformValue& v
 }
 static bool sameUniformShape(const UniformValue& a,const UniformValue& b) {
     return a.type==b.type&&a.rows==b.rows&&a.cols==b.cols&&a.arrays==b.arrays;
+}
+// Take this snapshot only at capture boundaries, never per GPU submission.
+static bool profileSnapshot(effect_runtime* rt,const std::string& effect,UniformChanges& uniforms,std::map<TechniqueKey,bool>& techniques){
+    uniforms.clear();techniques.clear();bool ok=true;
+    rt->enumerate_uniform_variables(effect.c_str(),[&](effect_runtime*,effect_uniform_variable h){
+        UniformValue shape;
+        if(!ok||!uniformInfo(rt,h,shape))return;
+        char n[513]={};size_t ns=sizeof(n);rt->get_uniform_variable_name(h,n,&ns);
+        if(!n[0]||ns>=sizeof(n)||std::max(1u,shape.arrays)>4096u-uniforms.size()){ok=false;return;}
+        for(uint32_t i=0;i<std::max(1u,shape.arrays);++i){
+            UniformKey key{effect,n,i};UniformValue v;
+            if(!readUniform(rt,key,v)||!uniforms.emplace(key,std::move(v)).second){ok=false;return;}
+        }
+    });
+    rt->enumerate_techniques(nullptr,[&](effect_runtime*,effect_technique h){
+        if(!ok)return;
+        char e[513]={},n[513]={};size_t es=sizeof(e),ns=sizeof(n);
+        rt->get_technique_effect_name(h,e,&es);rt->get_technique_name(h,n,&ns);
+        if(!e[0]||!n[0]||es>=sizeof(e)||ns>=sizeof(n)||techniques.size()>=4096||
+           !techniques.emplace(TechniqueKey{e,n},rt->get_technique_state(h)).second)ok=false;
+    });
+    return ok;
+}
+static bool verifyProfileSnapshot(effect_runtime* rt,const LocalControl& c){
+    UniformChanges uniforms;std::map<TechniqueKey,bool> techniques;
+    if(!profileSnapshot(rt,c.profileEffect,uniforms,techniques)||techniques!=c.profileTechniques||uniforms.size()!=c.profileUniforms.size())return false;
+    for(const auto& item:c.profileUniforms){
+        auto it=uniforms.find(item.first);
+        if(it==uniforms.end()||!sameUniformShape(it->second,item.second)||it->second.values!=item.second.values)return false;
+    }
+    return true;
 }
 static bool normalizeUniform(UniformValue& v) {
     if(v.values.size()!=size_t(v.rows)*v.cols)return false;
@@ -1217,6 +1264,9 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                    (c.pair&&!verifyPair(rt,c))) {
                     respond(c,false,"Target effect not ready");return;
                 }
+                if(!c.profileEffect.empty()&&!profileSnapshot(rt,c.profileEffect,c.profileUniforms,c.profileTechniques)){
+                    respond(c,false,"Profile state snapshot unavailable");return;
+                }
                 s.seconds=c.profileSeconds;start(s);c.action="profile";
             }
             return;
@@ -1224,7 +1274,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(c.action=="profile"||c.action=="profile_phase") {
             if(!s.recording&&!s.draining) {
                 s.seconds=c.originalSeconds;
-                if(!c.profileEffect.empty()&&(c.profileGeneration!=c.reloadGeneration||!rt->get_effects_state()||!rt->get_technique_state(rt->find_technique(c.profileEffect.c_str(),c.profileTechnique.c_str()))))respond(c,false,"Profile target changed during capture");
+                if(!c.profileEffect.empty()&&(c.profileGeneration!=c.reloadGeneration||!rt->get_effects_state()||!rt->get_technique_state(rt->find_technique(c.profileEffect.c_str(),c.profileTechnique.c_str()))||!verifyProfileSnapshot(rt,c)))respond(c,false,"Profile target changed during capture");
                 else if(c.pair&&!verifyPair(rt,c))respond(c,false,"Comparison invalidated by reload or settings change");
                 else if(s.status.rfind("Saved ",0)==0&&!s.output.empty())respond(c,true,s.output.u8string());
                 else respond(c,false,"Profiler did not save valid logs");
