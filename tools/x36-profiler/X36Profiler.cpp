@@ -82,7 +82,7 @@ struct LocalControl {
     bool originalEffectsCaptured=false,originalEffectsState=true;
     bool pair=false,pairInvalid=false,pairPreparing=false;
     char variant='A';
-    PairUniforms pairSettings;
+    PairUniforms pairSettings,pairMatrixOriginal;
     uint64_t reloadGeneration=0,pairGeneration=0;
     bool measurementActive=false, measurementRaw=false;
     bool measurementIdleMode=false, measurementPrepared=false, measurementOriginalEffects=true;
@@ -812,8 +812,8 @@ static bool endPair(effect_runtime* rt,LocalControl& c) {
     if(a.handle)rt->set_technique_state(a,true);
     c.variant='A';
     const bool ok=a.handle&&rt->get_technique_state(a)&&(!b.handle||!rt->get_technique_state(b))
-        &&(c.pairSettings.empty()||applyPairUniforms(rt,TargetEffect,c.pairSettings));
-    if(ok){c.pair=false;c.pairPreparing=false;c.pairInvalid=false;c.pairSettings.clear();}
+        &&(c.pairSettings.empty()||applyPairUniforms(rt,TargetEffect,c.pairMatrixOriginal.empty()?c.pairSettings:c.pairMatrixOriginal));
+    if(ok){c.pair=false;c.pairPreparing=false;c.pairInvalid=false;c.pairSettings.clear();c.pairMatrixOriginal.clear();}
     else c.pairInvalid=true;
     return ok;
 }
@@ -1128,12 +1128,48 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(!readPairUniforms(rt,TargetEffect,c.pairSettings)){
             respond(c,false,"Pair baseline schema unavailable");return;
         }
+        c.pairMatrixOriginal.clear();
         c.variant='A';c.pairPreparing=true;c.pairInvalid=false;c.reloadSeen=preloaded;c.renderSeen=false;
         c.deadline=now+std::chrono::seconds(120);
         // Reuse preparation and confirm a fresh baseline render.
         c.action="pair_load";
         if(!preloaded)rt->reload_effect_next_frame(nullptr);
         return;
+    }
+    if(op=="pair_case"){
+        // A matrix changes both already compiled variants together. Every
+        // case starts from the original pair snapshot, not the previous case.
+        if(!verifyPair(rt,c)||c.variant!='A'||s.overlay){
+            respond(c,false,"Pair invalidated");return;
+        }
+        if(c.pairMatrixOriginal.empty())c.pairMatrixOriginal=c.pairSettings;
+        PairUniforms desired=c.pairMatrixOriginal;
+        std::string name;double value=0;
+        std::map<std::string,bool> seen;
+        while(in>>name){
+            if(!(in>>value)){respond(c,false,"Missing numeric value");return;}
+            auto it=desired.find(name);
+            UniformValue next;
+            if(it==desired.end()||!seen.emplace(name,true).second||
+               !readUniform(rt,UniformKey{TargetEffect,name,0},next)||
+               next.rows!=1||next.cols!=1||next.arrays!=0){
+                respond(c,false,"ReShade uniform not found or not editable");return;
+            }
+            next.values={value};
+            if(!normalizeUniform(next)){respond(c,false,"ReShade uniform type or shape mismatch");return;}
+            it->second.value=next.values[0];
+        }
+        const PairUniforms previous=c.pairSettings;
+        if(!applyPairUniforms(rt,TargetEffect,desired)||!applyPairUniforms(rt,CandidateEffect,desired)){
+            const bool restoredA=applyPairUniforms(rt,TargetEffect,previous);
+            const bool restoredB=applyPairUniforms(rt,CandidateEffect,previous);
+            if(!restoredA||!restoredB)c.pairInvalid=true;
+            respond(c,false,"Setting readback mismatch");return;
+        }
+        c.pairSettings=std::move(desired);
+        const bool ok=verifyPair(rt,c);
+        if(!ok)c.pairInvalid=true;
+        respond(c,ok,ok?"Pair case settings applied and verified":"Pair invalidated");return;
     }
     if(op=="pair_window"){
         std::string variant,extra;int seconds=0,warm=0,reset=0;
@@ -1243,7 +1279,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         status+=rt->get_effects_state()?" effects_enabled":" effects_disabled";
         if(tech.handle)status+=rt->get_technique_state(tech)?" technique_enabled":" technique_disabled";
         if(s.baselineRendered)status+=" baseline_rendered";
-        status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
+        status+=" pair_matrix_v1 precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
         if(bridgeConfig){
             status+=" runtime_config_v1";
