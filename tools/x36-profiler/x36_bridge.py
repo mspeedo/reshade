@@ -1593,6 +1593,20 @@ def profile_report(folder, root):
             "last_settings":{k:valid[-1].get(k,"") for k in REPORT_SETTINGS} if valid else {}}
     return report,out.getvalue().encode(),files
 
+def require_valid_profile_samples(report,context="Test"):
+    """Fail closed while preserving bounded, actionable timestamp diagnostics."""
+    valid=report["valid_without_overlay"];submitted=report["submitted"]
+    if valid and valid==submitted:return
+    statuses=report["statuses"]
+    known=("ok","pending","query_not_ready","query_identity_mismatch","invalid_timestamps",
+           "duplicate_technique","drain_incomplete")
+    parts=[f"{key}={statuses[key]}" for key in known if statuses.get(key)]
+    unknown=sum(value for key,value in statuses.items() if key not in known)
+    if unknown:parts.append(f"unknown={unknown}")
+    overlay=max(0,statuses.get("ok",0)-valid)
+    if overlay:parts.append(f"overlay_excluded={overlay}")
+    raise BridgeError(f"{context} contains invalid samples (valid {valid}/{submitted}; "+(", ".join(parts) or "no rows")+")")
+
 def validate_capture_quality(report,seconds,workload=None,fps_only=False):
     q=report["capture_quality"]
     if q["stop_reason"] not in (None,"capture ended"):
@@ -2456,8 +2470,7 @@ class Session:
                 expected=SHADER if label=="A" else CANDIDATE
                 if ("Effect: "+expected) not in meta.splitlines():
                     raise BridgeError("Captured the wrong effect")
-                if not report["valid_without_overlay"] or report["valid_without_overlay"]!=report["submitted"]:
-                    raise BridgeError("Comparison window contains invalid or overlay samples; repeat with a stationary scene and closed overlay")
+                require_valid_profile_samples(report,"Comparison window")
                 validate_capture_quality(report,seconds,scene_workload)
                 if windows and report["first_settings"]!=windows[0]["first_settings"]:
                     raise BridgeError("Comparison windows have different recorded settings")
@@ -3262,14 +3275,15 @@ class Session:
             tech_status=self.local("status",timeout=10)
             report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
             report["gpu_telemetry"]=telemetry
-            if report["valid_without_overlay"]==0:
+            if generic_profile or benchmark_test is not None:
+                require_valid_profile_samples(report)
+            elif report["valid_without_overlay"]==0:
                 raise BridgeError("No valid gameplay timing samples")
             validate_capture_quality(report,seconds,scene_workload,fps_only=fps_mode)
             if generic_profile:
                 lines=raw["session.txt"].decode("utf-8-sig").splitlines()
                 if "Effect: "+target["effect"] not in lines or "Technique: "+target["technique"] not in lines:
                     raise BridgeError("Captured the wrong effect or technique")
-                if report["valid_without_overlay"]!=report["submitted"]:raise BridgeError("Test contains invalid samples")
                 report["target"]=target
                 snapshot=bounded_read(folder/"profile_uniforms.csv",MAX_REPLY)
                 raw["profile_uniforms.csv"]=snapshot
@@ -3283,8 +3297,6 @@ class Session:
                 expected_effect="Effect: FPS_ONLY" if fps_mode else ("Effect: "+(target["effect"] if generic_profile else SHADER))
                 if expected_effect not in raw["session.txt"].decode("utf-8-sig").splitlines():
                     raise BridgeError("Captured the wrong effect")
-                if report["valid_without_overlay"]!=report["submitted"]:
-                    raise BridgeError("Test contains invalid samples")
                 if not fps_mode and report["first_settings"]!=report["last_settings"]:
                     raise BridgeError("Test contains changed settings")
                 if self.shader is not None and sha(bounded_read(self.shader,MAX_SHADER))!=self.current_hash:
@@ -4048,6 +4060,19 @@ def self_test():
         try:validate_capture_quality(failed,.03,{"fg_active":True},fps_only=True)
         except BridgeError as exc:assert "effect reloaded" in str(exc)
         else:raise AssertionError("Premature capture accepted")
+    # Invalid timestamps, incomplete drains and overlay-contaminated samples
+    # must remain fatal; report the exact reason without leaking local paths.
+    require_valid_profile_samples({"valid_without_overlay":2,"submitted":2,"statuses":{"ok":2}})
+    for status in ("query_not_ready","query_identity_mismatch","invalid_timestamps","duplicate_technique","drain_incomplete"):
+        try:require_valid_profile_samples({"valid_without_overlay":2,"submitted":3,"statuses":{"ok":2,status:1}})
+        except BridgeError as exc:assert "valid 2/3" in str(exc) and status+"=1" in str(exc)
+        else:raise AssertionError("Invalid GPU sample accepted")
+    try:require_valid_profile_samples({"valid_without_overlay":1,"submitted":2,"statuses":{"ok":2}},"Comparison window")
+    except BridgeError as exc:assert "overlay_excluded=1" in str(exc)
+    else:raise AssertionError("Overlay sample accepted")
+    try:require_valid_profile_samples({"valid_without_overlay":0,"submitted":0,"statuses":{}})
+    except BridgeError as exc:assert "no rows" in str(exc)
+    else:raise AssertionError("Empty profile accepted")
     print("Bridge self-test passed")
 
 def parse_processes(text, name):

@@ -1071,6 +1071,17 @@ Native rendered/display FPS counters, continuous FG state monitoring,
 multi-GPU adapter matching and adaptive precision-driven comparison rounds
 are not included in this increment.
 
+D3D12 timestamp query storage uses a 32-slot ring rather than the upstream
+four-slot ring to increase nonblocking readback latency tolerance during
+bursty FG/MFG presents. Other graphics APIs retain four slots. The profiler
+allows up to 128 D3D12 present callbacks to drain pending queries (16 on
+other APIs); no GPU waits or extra timestamp writes are added. Failed or
+missing query results, invalid timestamps, incomplete drains and overlay
+samples still invalidate strict benchmark, generic profile and comparison
+measurements. Rejection messages include valid/submitted counts and bounded
+per-status counts for diagnosis. Install the matching runtime, add-on and
+controller together for this change.
+
 
 ## Reliable mailbox, queued jobs and cancellation (protocol 20)
 

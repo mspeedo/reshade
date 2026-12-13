@@ -46,6 +46,9 @@ constexpr Setting settings[] = {
 };
 constexpr size_t SettingCount=sizeof(settings)/sizeof(settings[0]);
 constexpr size_t MaxFrames=100000;
+// Drain the deeper D3D12 timestamp ring even with bursty MFG presents.
+// A finite callback budget still fails closed if a pending query never returns.
+static int drainLimit(effect_runtime* rt) {return rt->get_device()->get_api()==device_api::d3d12?128:16;}
 struct Row {
     uint64_t frame=0, readFrame=0, heap=0, freq=0;
     uint32_t hostEpoch=0;
@@ -347,7 +350,7 @@ static bool callback(effect_runtime* rt,effect_technique tech,uint32_t phase,uin
         }
         return true;
     } catch(...) {
-        s->recording=false;s->draining=true;s->drainFrames=16;
+        s->recording=false;s->draining=true;s->drainFrames=drainLimit(rt);
         return false;
     }
 }
@@ -1723,7 +1726,7 @@ static void present(effect_runtime* rt) {
         }
         if(s->recording&&!s->overlay&&rt->is_key_pressed(VK_F8))++s->marker;
         if(s->recording&&s->seconds>0&&ms(now-s->start)>=s->seconds*1000.0)stop(*s);
-        if(s->draining&&(s->pending.empty()||++s->drainFrames>=16))save(rt,*s,"capture ended");
+        if(s->draining&&(s->pending.empty()||++s->drainFrames>=drainLimit(rt)))save(rt,*s,"capture ended");
     } catch(...) {s->recording=s->draining=false;s->status="Profiler error; capture stopped.";}
 }
 static void drawSettings(effect_runtime* rt) {

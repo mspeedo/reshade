@@ -58,6 +58,14 @@ extern "C" __declspec(dllexport) void X36ProfilerSetCallback(X36ProfileCallback 
 #include <stb_image_write_hdr_png.h>
 #include <stb_image_resize2.h>
 
+// A burst of generated presents may advance the runtime frame counter long
+// before the previous GPU timestamp writes finish. Keep a deeper nonblocking
+// readback ring on D3D12; retain the upstream layout on other APIs.
+static constexpr uint32_t timestamp_ring_slots(reshade::api::device_api api)
+{
+	return api == reshade::api::device_api::d3d12 ? 32u : 4u;
+}
+
 std::string expand_macro_string(const std::string &input, std::vector<std::pair<std::string_view, std::string>> macros = {})
 {
 	std::string result;
@@ -2687,7 +2695,7 @@ bool reshade::runtime::create_effect(size_t effect_index, size_t permutation_ind
 
 	// Create optional query heap for time measurements
 	if (permutation_index == 0 &&
-		!_device->create_query_heap(api::query_type::timestamp, static_cast<uint32_t>((permutation.module.techniques.size() + total_pass_count) * 2 * 4), &effect.query_heap))
+		!_device->create_query_heap(api::query_type::timestamp, static_cast<uint32_t>((permutation.module.techniques.size() + total_pass_count) * 2 * timestamp_ring_slots(_device->get_api())), &effect.query_heap))
 	{
 		log::message(log::level::error, "Failed to create query heap for effect file '%s'!", effect.source_file.u8string().c_str());
 	}
@@ -2816,7 +2824,7 @@ bool reshade::runtime::create_effect(size_t effect_index, size_t permutation_ind
 		if (permutation_index == 0)
 		{
 			tech.query_base_index = static_cast<uint32_t>(query_base_index);
-			query_base_index += (1 + tech.permutations[0].passes.size()) * 2 * 4;
+			query_base_index += (1 + tech.permutations[0].passes.size()) * 2 * timestamp_ring_slots(_device->get_api());
 		}
 
 		for (size_t pass_index = 0; pass_index < tech.permutations[permutation_index].passes.size(); ++pass_index, ++pass_index_in_effect)
@@ -4480,7 +4488,7 @@ void reshade::runtime::render_technique(technique &tech, api::command_list *cmd_
 	if (gather_gpu_statistics)
 	{
 		const uint32_t query_count = static_cast<uint32_t>((1 + tech.permutations[0].passes.size()) * 2);
-		query_base_index = tech.query_base_index + (_frame_count % 4) * query_count;
+		query_base_index = tech.query_base_index + (_frame_count % timestamp_ring_slots(_device->get_api())) * query_count;
 
 		// Evaluate queries from oldest frame in queue
 		temp_mem<uint64_t> timestamps(query_count);
