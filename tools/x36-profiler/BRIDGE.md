@@ -859,3 +859,72 @@ For multiple techniques, measure separate targets with matched workload; do
 not assume separately measured times sum to the full-chain wall time.
 Generic package deployment, preset/preprocessor controls and whole-chain
 instrumentation are separate future work.
+
+
+## Compile-time definitions and preset control (protocol 17)
+
+The connected runtime advertises `compile_preset_v1`. Unlike the native
+persistent preprocessor setter, the bridge uses an in-memory effect-specific
+override inserted into ReShade's compiler definition list and cache key.
+The original INI definitions remain intact.
+
+```json
+{"session":"SESSION","id":33,"op":"preprocessor_list","effect":"Example.fx"}
+```
+
+This returns ReShade's discovered compiler definitions (the same filtered
+list used by its overlay), not all possible source macros. Pass `"GLOBAL"`
+or `"PRESET"` to inspect definitions stored at those scopes. Short names,
+internal macros, unused macros and other filtered definitions may not appear.
+
+```json
+{"session":"SESSION","id":34,"op":"preprocessor_set","effect":"Example.fx","definitions":{"FEATURE_MODE":"2","QUALITY_LEVEL":"1"}}
+```
+
+One batch replaces the entire previous temporary override; only one effect
+has temporary overrides at a time. Values are strings containing native
+preprocessor token expressions, not quoted paths or directives. There is
+no hardcoded list of shader parameters or semantic enum/range validation.
+The bridge waits for native recompilation and checks that the target effect
+was compiled rather than skipped. An unused macro can compile successfully
+without affecting output; inspect the discovered definitions or test the
+resulting behavior. All effects reload once per changed batch. No benchmark
+process restart is needed. Runtime uniforms can be changed through the
+existing scoped test/profile controls afterward.
+
+```json
+{"session":"SESSION","id":35,"op":"preprocessor_clear"}
+```
+
+Clear restores the saved native definitions and verifies the reload. Failed
+compilation triggers automatic restoration to the saved definition state
+(not the preceding temporary batch). Restore also clears temporary definitions;
+lease expiry and shutdown request cleanup on the next safe runtime update.
+Closing the owned benchmark naturally discards the in-memory overrides.
+Manual runtime termination or an unresponsive process can prevent a verified
+cleanup, although temporary definitions are never written to the preset.
+Clear overrides before precompiled X36 comparison, configuration writes,
+or preset changes. Compare different compile-time configurations through
+separate sequential measurements for now, not a simultaneous pair.
+
+Preset commands:
+
+- `preset_get`: current preset filename.
+- `preset_list`: existing native preset files in the current preset directory.
+- `preset_load`: select an existing preset by its exact filename, e.g.
+  `{"session":"SESSION","id":36,"op":"preset_load","name":"Example.ini"}`.
+  The selection persists in native configuration, and effects reload once.
+  A failed compilation attempts to restore the previous preset selection.
+- `preset_save`: explicitly save and flush the active preset's current state.
+  No implicit save when switching presets. The normal native GUI save
+  behavior remains unchanged.
+
+Preset discovery is nonrecursive, excludes reparse points, and checks for
+a native technique list. No arbitrary paths, preset creation, export or
+remote file deletion are provided. Restore outstanding uniform/technique
+overrides before compile/preset operations. Unsaved GUI modifications
+must be saved or discarded before a reload or switch; explicit preset_save
+is allowed for that purpose. Startup preset configuration may still select
+a different preset on future application launch. Compile-time matrices,
+arbitrary preset creation and persistent definition editing are not part
+of this increment.
