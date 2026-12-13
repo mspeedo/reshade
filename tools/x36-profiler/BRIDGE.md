@@ -756,3 +756,58 @@ Operational errors use OPERATION_FAILED or RESTORATION_FAILED. This does
 not yet implement a durable queue or retryable result outbox. The runtime
 configuration API still reports native stored INI values; full config/preset
 transactions and generic continuous runtime telemetry are future work.
+
+
+## Live benchmark frame capture (protocol 15)
+
+The benchmark already provides native HDRRAW1 captures and reference-image
+analysis. The bridge reuses that exact format (PQ packed RGB10A2 and scRGB
+RGBA16F), rather than defining a new HDR file format. This operation adds
+one-shot capture during a normal running benchmark, including D3D12 with
+DLSS/FG, where the original reference capture and startup-only native capture
+modes are not generally applicable.
+
+Example:
+
+```json
+{"session":"SESSION","id":29,"op":"capture","stage":"both","warmup_ms":2000,"reset":true,"transfer":"preview"}
+```
+
+- Requires the locally authorized running benchmark and matching ReShade DLL
+  and profiler add-on (`frame_capture_v1`). It never captures the desktop or
+  unrelated applications.
+- `stage`: before, after (default), or both. Both reads occur in the same
+  runtime frame around the ReShade effect chain, before the GUI overlay.
+  The runtime rejects before captures if an external add-on has already
+  rendered effects, and rejects loading/overlay/native screenshot activity.
+  The capture includes only the ReShade runtime back buffer, not a separately
+  generated FG frame, monitor processing, or physical panel output.
+- `reset` defaults true; `warmup_ms` defaults 2000. Optional existing
+  settings, uniforms, techniques and effects_enabled fields use the
+  transactional scope; readback and restoration are verified. No process
+  restart on success. Run captures separately from timing measurements
+  because GPU readback stalls rendering.
+- `transfer`: preview (default), raw, or local. The original native pixels
+  remain in the local X36Profiler capture folder. PQ/scRGB captures also
+  produce a compatible .hdrraw file usable by the benchmark's existing
+  analyze_reference.py. SDR or unknown color space retains the native raw
+  payload and metadata; unsupported preview color spaces are rejected.
+  The SDR inspection preview is downsampled and uses a fixed view transform;
+  it is not suitable for quantitative HDR evaluation.
+- Remote transfers use ordered independently base64-encoded chunks. Decode
+  each chunk and concatenate the bytes in manifest order; for raw transfers,
+  zlib-decompress the concatenated stream once. Verify the advertised
+  SHA-256 of the reconstructed file. Preview PNGs are not zlib-wrapped
+  again. Raw transfer is bounded to 32 MiB compressed per image; use
+  preview/local for larger captures. Native readback is bounded to 128 MiB
+  per image. No remote file paths are accepted.
+- The runtime uses its existing screenshot texture readback implementation,
+  not the normal screenshot command: it does not change screenshot uniforms,
+  save presets, play sounds or execute configured post-save commands.
+  The legacy benchmark screenshot and reference modes remain untouched.
+
+Capture matrices and precompiled A/B visual capture are future work. For now,
+agents can submit consecutive captures with different scoped settings, each
+with reset and warmup. Same-frame before/after capture is distinct from
+matching two separate shader revisions. Live validation is required for
+specific DLSS/FG/native ReShade configurations.
