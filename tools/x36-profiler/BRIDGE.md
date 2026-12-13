@@ -542,7 +542,7 @@ polling remains 250 ms and per-present state transitions are unchanged.
 
 
 
-## Universal runtime configuration (protocol 8)
+## Universal runtime configuration (protocol 9)
 
 Requires the matching ReShade DLL and profiler add-on; status reports `runtime_config_v1` / `runtime_config_supported`. Works in control-only and running benchmark sessions. Example jobs (use the current session and increasing IDs):
 
@@ -551,9 +551,14 @@ Requires the matching ReShade DLL and profiler add-on; status reports `runtime_c
 {"session":"SESSION","id":21,"op":"performance_mode_set","enabled":true}
 {"session":"SESSION","id":22,"op":"config_set","section":"GENERAL","key":"SkipLoadingDisabledEffects","value":false}
 {"session":"SESSION","id":23,"op":"config_reload"}
+{"session":"SESSION","id":24,"op":"config_reload","clear_cache":true}
 ```
 
 `config_get` returns the **active runtime value**, not merely the stored INI entry. `config_set` accepts booleans or bounded integers and persists the setting like the ReShade UI; these explicit settings are **not** automatically rolled back on finish/restore. `performance_mode_set` is an alias for setting PerformanceMode. `config_reload` rereads the existing local configuration (including its configured startup preset, if any) and queues a full effects reload. Commands needing a recompile wait for the runtime to become idle and report compilation errors/timeouts separately; the setting may already have been saved even on failure. No X36 technique or render is required to acknowledge reload. No-op writes do not recompile. Save/discard unsaved preset changes locally and restore temporary bridge technique/uniform/global overrides before configuration writes. Performance Mode compiles saved preset values into constants; return to normal mode before editing uniforms or running existing X36 A/B comparisons. Generic FPS profiling works in either mode.
+
+### Clean reload (Ctrl/Shift + Reload)
+ 
+Set the optional boolean `clear_cache` to true on `config_reload` to reload local configuration, invoke ReShade's native `clear_effect_cache()` and queue full effect recompilation. This matches the GUI Ctrl/Shift + Reload sequence. The bridge waits for compilation completion and requires the `clean_reload_v1` runtime capability (status: `clean_reload_supported`). A successful result includes `cache_cleanup: "invoked"` (native cleanup was called; individual deletion failures are reported in the ReShade log) or `"skipped_cache_disabled"` (NoEffectCache is enabled, matching the GUI behavior). Omitted or false preserves ordinary reload behavior, including compatibility with protocol 8 runtimes. No remote path is accepted; cleanup is restricted to ReShade's configured native effect cache. Existing busy, unsaved-preset and temporary-override guards apply.
 
 Supported setting keys (maximum integer value, minimum 0; boolean keys accept true/false):
 

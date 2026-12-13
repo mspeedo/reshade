@@ -493,13 +493,22 @@ static bool universalControl(effect_runtime* rt,LocalControl& c,const std::strin
             respond(c,false,"Restore temporary ReShade overrides before configuration changes");return true;
         }
         unsigned value=0,action=op=="config_get"?0u:op=="config_set"?1u:2u;
-        if(action!=2&&(!(in>>encoded)||!unhexName(encoded,effect)||!(in>>encoded)||!unhexName(encoded,name))){
+        if(action==2){
+            if(in>>extra){
+                if(extra!="0"&&extra!="1"){respond(c,false,"Invalid ReShade control request");return true;}
+                if(extra=="1")action=4;
+            }
+            if(action==4&&bridgeConfig(rt,5,nullptr,nullptr,nullptr)!=1){
+                respond(c,false,"Matching runtime cache cleanup ABI required");return true;
+            }
+        }else if(!(in>>encoded)||!unhexName(encoded,effect)||!(in>>encoded)||!unhexName(encoded,name)){
             respond(c,false,"Invalid ReShade control request");return true;
         }
         if((action==1&&!(in>>value))||(in>>extra)){respond(c,false,"Invalid ReShade control request");return true;}
         const int result=bridgeConfig(rt,action,effect.c_str(),name.c_str(),&value);
-        if(result==2){
-            c.action="config_wait";c.deadline=Clock::now()+std::chrono::seconds(120);return true;
+        if(result==2||result==7){
+            c.action=result==7?"config_wait_cache_disabled":action==4?"config_wait_clean":"config_wait";
+            c.deadline=Clock::now()+std::chrono::seconds(120);return true;
         }
         if(result==1){
             respond(c,true,action==0?"config_value "+std::to_string(value):"ReShade config applied");return true;
@@ -980,9 +989,14 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             }
             return;
         }
-        if(c.action=="config_wait"){
+        if(c.action=="config_wait"||c.action=="config_wait_clean"||c.action=="config_wait_cache_disabled"){
             const int result=bridgeConfig(rt,3,nullptr,nullptr,nullptr);
-            if(result==1){respond(c,true,"ReShade config applied and effects reloaded");return;}
+            if(result==1){
+                const char* message=c.action=="config_wait_clean"?"ReShade config applied and effects reloaded; native cache cleanup invoked":
+                    c.action=="config_wait_cache_disabled"?"ReShade config applied and effects reloaded; cache disabled":
+                    "ReShade config applied and effects reloaded";
+                respond(c,true,message);return;
+            }
             if(result==5){respond(c,false,"ReShade config saved but effect compilation failed");return;}
             if(now>=c.deadline){respond(c,false,"ReShade config saved but reload timed out");return;}
             return;
@@ -1186,7 +1200,10 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
         if(s.baselineRendered)status+=" baseline_rendered";
         status+=" precompiled_pair_v1 host_phase_v1 pair_diagnostics_v2 pair_window_v1 pair_preloaded_v1 job_settings_v1 colourspace_measure_v1 colourspace_idle_v2 colourspace_uniforms_v1 universal_controls_v1 effects_set_v1 fps_profile_v1";
         if(pairTimestampAvailable)status+=" pair_timestamps_v1";
-        if(bridgeConfig)status+=" runtime_config_v1";
+        if(bridgeConfig){
+            status+=" runtime_config_v1";
+            if(bridgeConfig(rt,5,nullptr,nullptr,nullptr)==1)status+=" clean_reload_v1";
+        }
         respond(c,true,status);return;
     }
     if(universalControl(rt,c,op,in))return;
