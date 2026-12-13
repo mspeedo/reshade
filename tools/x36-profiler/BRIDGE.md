@@ -1066,3 +1066,72 @@ interval statistics. They are not guaranteed to be actual rendered or
 display-presented FPS under DLSS/FG. Native rendered/display FPS counters,
 continuous FG state monitoring, multi-GPU adapter matching and adaptive
 precision-driven comparison rounds are not included in this increment.
+
+
+## Reliable mailbox, queued jobs and cancellation (protocol 20)
+
+The legacy request.json remains supported. An agent may instead write
+`x36-bridge/queue.json` with the active session ID and up to 32 jobs:
+
+```json
+{"session":"SESSION","jobs":[
+  {"id":42,"op":"test","seconds":5},
+  {"id":43,"op":"test_matrix","cases":[{},{}],"close_after":true}
+]}
+```
+
+Nested jobs omit the session field. The bridge selects the lowest job ID
+greater than its last accepted ID, considering both request.json and
+queue.json. IDs must increase; do not insert an earlier ID after a higher
+one has been accepted. Identical duplicate IDs are deduplicated and
+conflicting duplicates are rejected. The queue is a persistent mailbox
+document, not an executable script. Queue updates should use GitHub's
+SHA-based conflict protection. Queue contents are limited to 64 KiB.
+A new locally authorized session gets a new ID: old queued commands are
+never automatically executed in it.
+
+For an active benchmark test, fps, profile, compare, test_matrix,
+test_plan or capture, write `x36-bridge/cancel.json`:
+
+```json
+{"session":"SESSION","id":43}
+```
+
+The monitor polls cancellation about every three seconds, subject to
+network delay. Cancellation is cooperative, not an immediate GPU interrupt.
+It closes the owned benchmark and restores canonical shader bytes, reporting
+CANCELLED or RESTORATION_FAILED. Already completed plan steps remain
+available. Cancellation does not end the locally authorized session.
+To cancel a job which has not started, remove it from the queue before it
+is accepted. Arbitrary runtime mutations and ColourSpace measurements
+are not remotely cancellable by this mechanism; the local stop key remains
+available.
+
+Read `x36-bridge/progress/<session>/<id>.json` for best-effort progress
+(phase, matrix case, A/B window or plan step). The terminal result remains
+the authoritative completion indicator. Cancellation reads and progress
+metadata writes may occur during measurements, but result artifact uploads
+remain deferred until measurement execution and cleanup finish.
+
+Result publication uses a disk-backed outbox under the bridge's local
+application-data directory, scoped by the authorized mailbox repository
+and branch. The bridge atomically stores result artifacts before sending
+them, publishes each job's terminal result.json after its artifacts,
+and removes local pending copies only after a successful acknowledged
+upload. Identical remote file contents are accepted as an idempotent retry.
+On a connection failure, pending result files remain on disk and are
+retried before new work is accepted. An owned running benchmark is closed
+if publication fails. The next locally authorized session for the same
+mailbox/branch also attempts to drain old pending results, without replaying
+old measurements. Status can report upload_pending until files are drained.
+Per-plan completed step artifacts are also persisted when prepared.
+
+Outbox limits: 512 MiB and 8192 files, reserving room for a terminal result.
+An interrupted capture or matrix that has not yet produced result artifacts
+is not automatically resumed. Abrupt process termination may leave
+completed artifacts without a terminal result, and local raw profiler
+files remain the recovery source for incomplete measurements. Status and
+progress documents are best effort and are not durably queued. This is
+single-session ordered execution with durable result delivery, not a
+distributed exactly-once execution service. No background agent or
+unattended restart is installed.

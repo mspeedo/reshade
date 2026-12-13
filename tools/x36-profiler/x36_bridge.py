@@ -62,6 +62,9 @@ class BridgeError(Exception):
 class RestorationError(BridgeError):
     pass
 
+class JobCancelled(Exception):
+    pass
+
 class StopRequested(Exception):
     pass
 
@@ -1020,12 +1023,80 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise BridgeError("HTTP redirect refused")
 
+QUEUE_LIMIT=32
+OUTBOX_LIMIT=512*1024*1024
+OUTBOX_FILE_LIMIT=8192
+CANCELLABLE_JOBS={"test","fps","profile","compare","test_matrix","test_plan","capture"}
+
+def queue_requests(legacy,queue,session,last):
+    candidates=[legacy]
+    if isinstance(queue,dict) and queue.get("session")==session:
+        if set(queue)!={"session","jobs"} or not isinstance(queue["jobs"],list) or len(queue["jobs"])>QUEUE_LIMIT:
+            raise BridgeError("Invalid mailbox queue")
+        for job in queue["jobs"]:
+            if not isinstance(job,dict) or "session" in job:raise BridgeError("Invalid queued job")
+            candidates.append(job|{"session":session})
+    by_id={}
+    for job in candidates:
+        if not isinstance(job,dict) or job.get("session")!=session or type(job.get("id")) is not int or not last<job["id"]<=1000000000:continue
+        if job["id"] in by_id and by_id[job["id"]]!=job:raise BridgeError("Conflicting requests for same job ID")
+        by_id[job["id"]]=job
+    return by_id[min(by_id)] if by_id else None
+
+def cancel_matches(obj,session,jid):
+    return isinstance(obj,dict) and set(obj)=={"session","id"} and obj["session"]==session and type(obj["id"]) is int and obj["id"]==jid
+
+def result_path_valid(name):
+    return isinstance(name,str) and re.fullmatch(r"results/[a-f0-9]{32}/[1-9][0-9]{0,9}/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_.-]+",name) is not None and all(part not in (".","..") for part in name.split("/"))
+
+class ResultOutbox:
+    """Disk-backed result files bound to the locally authorized repo/branch."""
+    def __init__(self,root):
+        self.root=check_local(root);self.root.mkdir(parents=True,exist_ok=True)
+        self.files={};self.bytes=0
+        for path in self.root.rglob("*"):
+            check_local(path)
+            if path.is_dir():continue
+            if not path.is_file():raise BridgeError("Invalid local outbox entry")
+            name=path.relative_to(self.root).as_posix()
+            if not result_path_valid(name):
+                if re.fullmatch(r".+\.[a-f0-9]{16}\.tmp",name):continue
+                raise BridgeError("Invalid local outbox filename")
+            size=path.stat().st_size
+            if size>450000:raise BridgeError("Invalid local outbox file size")
+            self.files[name]=size;self.bytes+=size
+        if self.bytes>OUTBOX_LIMIT or len(self.files)>OUTBOX_FILE_LIMIT:
+            raise BridgeError("Local result outbox exceeds bounds")
+
+    def put(self,name,data):
+        if not result_path_valid(name) or len(data)>450000:raise BridgeError("Invalid outbox result")
+        path=check_local(self.root/name)
+        size=self.bytes-self.files.get(name,0)+len(data)
+        terminal=bool(re.fullmatch(r"results/[a-f0-9]{32}/[0-9]+/result\.json",name))
+        if size>OUTBOX_LIMIT-(0 if terminal else 450000) or len(self.files)+(name not in self.files)>OUTBOX_FILE_LIMIT-(0 if terminal else 1):
+            raise BridgeError("Local result outbox full; recover pending uploads")
+        path.parent.mkdir(parents=True,exist_ok=True)
+        atomic_write(path,data)
+        self.files[name]=len(data);self.bytes=size
+
+    def flush(self,send,limit=32):
+        def order(name):
+            parts=name.split("/")
+            return (parts[1],int(parts[2]),len(parts)==4 and parts[3]=="result.json",name)
+        for name in sorted(self.files,key=order)[:limit]:
+            path=check_local(self.root/name)
+            send(name,bounded_read(path,450000))
+            path.unlink()
+            self.bytes-=self.files.pop(name)
+        return len(self.files)
+
 class Mailbox:
     def __init__(self, repo, token):
         if not re.fullmatch(r"mspeedo/[A-Za-z0-9_.-]+", repo):
             raise BridgeError("Use a dedicated private repository in your mspeedo account")
         self.repo, self.token = repo, token
         self.cancel_event=None
+        self.outbox=None
         self.opener = urllib.request.build_opener(NoRedirect())
         meta = self.api("")
         if not meta.get("private"):
@@ -1057,14 +1128,23 @@ class Mailbox:
             raise BridgeError("GitHub connection failed") from None
     def get(self, name):
         return self.api("/contents/"+PREFIX+"/"+name+"?ref="+self.branch, allow404=True)
-    def request(self):
-        meta=self.get("request.json")
+    def read_json(self,name,limit):
+        meta=self.get(name)
         if meta is None:
             return None
-        if meta.get("size", 0)>8192 or meta.get("encoding")!="base64":
+        if meta.get("size", 0)>limit or meta.get("encoding")!="base64":
             raise BridgeError("Request file too large or invalid")
-        return json.loads(base64.b64decode(meta["content"]))
-    def put(self, name, data):
+        data=base64.b64decode(meta["content"])
+        if len(data)>limit:raise BridgeError("Mailbox JSON exceeds limit")
+        return json.loads(data)
+    def request(self):return self.read_json("request.json",8192)
+    def queued_request(self,session,last):
+        return queue_requests(self.request(),self.read_json("queue.json",65536),session,last)
+    def put(self,name,data):
+        if self.outbox is not None and name.startswith("results/"):
+            self.outbox.put(name,data);return
+        self.send(name,data)
+    def send(self, name, data):
         if len(data)>450000:
             raise BridgeError("Mailbox file too large")
         for attempt in range(3):
@@ -1072,6 +1152,7 @@ class Mailbox:
             body={"message":"X36 bridge: "+name, "branch":self.branch,
                   "content":base64.b64encode(data).decode("ascii")}
             if old is not None:
+                if old.get("encoding")=="base64" and base64.b64decode(old.get("content",""))==data:return
                 body["sha"]=old["sha"]
             try:
                 self.api("/contents/"+PREFIX+"/"+name, "PUT", body)
@@ -1106,16 +1187,20 @@ class PlanBuffer:
     def __init__(self,box,root):
         self.box=box;self.root=root;self.token=getattr(box,"token",None)
         self.files={};self.bytes=0
+        self.disk_backed=getattr(box,"outbox",None) is not None
     def put(self,name,data):
         if not name.startswith(self.root) or len(data)>450000:
             raise BridgeError("Invalid plan result file")
-        size=self.bytes-len(self.files.get(name,b""))+len(data)
+        previous=self.files.get(name,0 if self.disk_backed else b"")
+        size=self.bytes-(previous if self.disk_backed else len(previous))+len(data)
         if size>PLAN_BUFFER_LIMIT:raise BridgeError("Test plan result buffer full; split the plan")
-        self.files[name]=data;self.bytes=size
+        if self.disk_backed:self.box.put(name,data)
+        self.files[name]=len(data) if self.disk_backed else data;self.bytes=size
     def upload(self,name,data):
         return Mailbox.upload(self,name,data)
     def flush(self):
-        for name,data in self.files.items():self.box.put(name,data)
+        if not self.disk_backed:
+            for name,data in self.files.items():self.box.put(name,data)
 
 CAPTURE_LIMIT=128*1024*1024
 
@@ -1581,6 +1666,11 @@ class Session:
         self.recovery_reload=False
         self.touched=False
         self.last_job=0
+        self.job_cancel=threading.Event()
+        self.job_monitor_stop=threading.Event()
+        self.job_monitor=None
+        self.progress_lock=threading.Lock()
+        self.progress_info={}
         self.stop_event=threading.Event()
         self.box.cancel_event=self.stop_event
         self.original=None
@@ -1774,6 +1864,7 @@ class Session:
     def check_stop(self):
         if self.stop_event.is_set():raise StopRequested()
         if time.monotonic()>=self.end:raise StopRequested()
+        if self.job_cancel.is_set():raise JobCancelled()
     def write_journal(self,hashes):
         atomic_write(self.journal,json_bytes({"schema":1,"original_sha256":sha(self.original),
                                               "allowed_current":list(dict.fromkeys(hashes)),
@@ -1832,6 +1923,9 @@ class Session:
             self.write_journal([self.current_hash])
         self.lease()
         self.heartbeat_thread=threading.Thread(target=self.heartbeat,daemon=True);self.heartbeat_thread.start()
+        scope=sha((self.box.repo+"\n"+self.box.branch).encode())
+        self.box.outbox=ResultOutbox(self.root/"outbox"/scope)
+        self.flush_results()
         # The mailbox is usable even if no effect runtime or compiled shader exists.
         self.publish("ready",0,addon_connected=False)
         if self.benchmark is not None:
@@ -1839,7 +1933,8 @@ class Session:
                 manifest=self.benchmark_capabilities()
                 self.box.put("benchmark-capabilities.json",json_bytes({"session":self.session,**manifest}))
             except (BridgeError,OSError):
-                self.box.put("benchmark-capabilities.json",json_bytes({"session":self.session,"available":False,"reason":"Benchmark capability query failed"}))
+                try:self.box.put("benchmark-capabilities.json",json_bytes({"session":self.session,"available":False,"reason":"Benchmark capability query failed"}))
+                except BridgeError:pass
         self.diagnostics()
         print("Session:",self.session,flush=True)
         print("Tell ChatGPT the mailbox repository and session ID.",flush=True)
@@ -1932,11 +2027,49 @@ class Session:
             result["upload_failed"]=True
         return result
 
+    def flush_results(self,limit=32):
+        self.outbox_upload_failed=False
+        try:return self.box.outbox.flush(self.box.send,limit)
+        except (BridgeError,OSError):
+            self.outbox_upload_failed=True
+            print("Result publication deferred; local outbox retained.",flush=True)
+            return len(self.box.outbox.files)
+
+    def set_progress(self,phase,**fields):
+        with self.progress_lock:self.progress_info={"phase":phase,**fields}
+
+    def monitor_job(self,box,jid,cancellable):
+        last_progress=None
+        while not self.job_monitor_stop.is_set() and not self.stop_event.is_set():
+            try:
+                if cancellable and cancel_matches(box.read_json("cancel.json",1024),self.session,jid) and not self.job_monitor_stop.is_set():
+                    self.job_cancel.set()
+                with self.progress_lock:progress=dict(self.progress_info)
+                if self.job_cancel.is_set():progress["cancel_requested"]=True
+                if progress!=last_progress and not self.job_monitor_stop.is_set():
+                    box.send(f"progress/{self.session}/{jid}.json",json_bytes({"session":self.session,"id":jid,**progress}))
+                    last_progress=progress
+            except (BridgeError,OSError,ValueError):pass
+            except StopRequested:return
+            if self.job_monitor_stop.wait(3):return
+
+    def start_job_monitor(self,job):
+        self.job_cancel.clear();self.job_monitor_stop.clear()
+        self.set_progress("executing",operation=job["op"])
+        self.job_monitor=threading.Thread(target=self.monitor_job,
+            args=(self.box,job["id"],self.benchmark is not None and job["op"] in CANCELLABLE_JOBS),daemon=True)
+        self.job_monitor.start()
+
+    def stop_job_monitor(self):
+        self.job_monitor_stop.set()
+        if self.job_monitor is not None:self.job_monitor.join()
+        self.job_monitor=None
+
     def publish(self,state,jid,**extra):
-        self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
+        try:self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":19,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":20,"queued_jobs":True,"remote_benchmark_cancellation":True,"durable_result_outbox":True,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1953,6 +2086,8 @@ class Session:
                          "benchmark_running":self.benchmark_running(),
                          "benchmark_pid":self.child.pid if self.benchmark_running() else None,
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
+        except (BridgeError,OSError):
+            print("Mailbox status publication deferred.",flush=True)
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
     LOCAL_ERRORS = ("Clear temporary preprocessor definitions before configuration changes","Matching runtime compile/preset ABI required","Restore temporary ReShade overrides before compile or preset operations","Invalid compile/preset request","Invalid compile/preset response","Current preset unavailable","Compile/preset catalog too large","Clear temporary preprocessor definitions before preset changes","Clear temporary preprocessor definitions before comparison","Compilation failed; previous saved state restored","Compilation failed; restoration not verified","Saved definitions restored but compilation failed","Compile/preset reload or restoration timed out","Profile state snapshot unavailable","Invalid generic profile request","Requested technique must be loaded and enabled","Profile target changed during capture","Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
@@ -2041,7 +2176,7 @@ class Session:
         # Restore canonical bytes after exit.
         if self.benchmark is None:return
         try:
-            self.benchmark_stop(cleanup=self.stop_event.is_set() or time.monotonic()>=self.end)
+            self.benchmark_stop(cleanup=self.stop_event.is_set() or getattr(self,"job_cancel",threading.Event()).is_set() or time.monotonic()>=self.end)
         finally:
             if not self.benchmark_running():
                 self.restore(cleanup=True)
@@ -2150,6 +2285,7 @@ class Session:
             for i in range(rounds):
                 self.check_stop()
                 label="A" if i%2==0 else "B"
+                if hasattr(self,"progress_lock"):self.set_progress("comparison_window",window=i+1,total=rounds,variant=label)
                 print(f"Compare {i+1}/{rounds}: {label}",flush=True)
                 if scene_hwnd and workload()!=scene_workload:
                     raise BridgeError("Benchmark workload changed between comparison windows")
@@ -2602,6 +2738,7 @@ class Session:
                 desired=merge_benchmark_config(current,config)
                 state=self.benchmark_state() if running and current!=desired else {}
                 transition,live=plan_transition(current,desired,running,state.get("runtime"))
+                if hasattr(self,"progress_lock"):self.set_progress("plan_step",step=i,total=len(steps),transition=transition)
                 print(f"Plan step {i}/{len(steps)}: {name} [{transition}]",flush=True)
                 if transition=="restart":
                     self.close_benchmark_and_restore()
@@ -2639,6 +2776,10 @@ class Session:
             if job.get("close_after",True):
                 self.close_benchmark_and_restore()
                 if self.benchmark_running():raise RestorationError("Plan benchmark closure not confirmed")
+        except JobCancelled:
+            failure={"step":active_index,"message":"Cancelled by remote agent","error_code":"CANCELLED"}
+            try:self.close_benchmark_and_restore()
+            except (BridgeError,OSError):failure["error_code"]="RESTORATION_FAILED"
         except (BridgeError,OSError,ValueError,KeyError) as exc:
             failure={"step":active_index,"message":str(exc) if isinstance(exc,BridgeError) else type(exc).__name__,
                      "error_code":"RESTORATION_FAILED" if isinstance(exc,RestorationError) else "PLAN_STEP_FAILED"}
@@ -2776,6 +2917,7 @@ class Session:
                 self.check_stop()
                 if not self.benchmark_running() or self.child.pid!=pid:
                     raise BridgeError("Benchmark process changed during matrix")
+                if hasattr(self,"progress_lock"):self.set_progress("matrix_case",case=i,total=len(cases))
                 print(f"Matrix case {i}/{len(cases)}: {name}",flush=True)
                 result=self.execute_job(case_job,benchmark_test=(not running and i==1,reloaded and i==1),defer_upload=True)
                 report,compact,raw=result
@@ -3015,11 +3157,20 @@ class Session:
         return report
     def loop(self):
         last=0
+        upload_pending=False
         while not self.stop_event.is_set() and time.monotonic()<self.end:
             self.lease()
+            pending=self.flush_results()
+            if pending:
+                upload_pending=True
+                if self.outbox_upload_failed and self.benchmark_running():self.close_benchmark_and_restore()
+                self.stop_event.wait(3);continue
+            if upload_pending:
+                self.publish("ready",last,pending_result_files=0,**({"result":"results/"+self.session+"/"+str(last)+"/result.json"} if last else {}))
+                upload_pending=False
             obj=None
             try:
-                obj=self.box.request()
+                obj=self.box.queued_request(self.session,last)
                 job=validate_job(obj,self.session,last)
             except (BridgeError,ValueError,TypeError) as e:
                 print("Mailbox read/validation:",str(e),flush=True)
@@ -3030,7 +3181,9 @@ class Session:
                     path="results/"+self.session+"/"+str(last)+"/result.json"
                     rejection={"status":"error","error_code":"INVALID_REQUEST","message":str(e) if isinstance(e,BridgeError) else "Invalid request payload","session":self.session,"id":last}
                     self.box.put(path,json_bytes(rejection))
-                    self.publish("ready",last,result=path)
+                    pending=self.flush_results()
+                    upload_pending=bool(pending)
+                    self.publish("upload_pending" if pending else "ready",last,result=path,pending_result_files=pending)
                 self.stop_event.wait(3);continue
             self.check_stop()
             if job:
@@ -3039,22 +3192,34 @@ class Session:
                 print("Running job",last,job["op"],flush=True)
                 self.publish("running",last)
                 checkpoint=self.diagnostic_checkpoint()
+                self.start_job_monitor(job)
                 try:
                     result=self.execute(job)
+                except JobCancelled:
+                    result={"status":"error","error_code":"CANCELLED","message":"Cancelled by remote agent"}
+                    try:self.close_benchmark_and_restore()
+                    except (BridgeError,OSError):
+                        result.update({"error_code":"RESTORATION_FAILED","requires_local_inspection":True})
                 except (BridgeError,OSError,ValueError,KeyError) as e:
                     # Report only controlled error messages; never expose local filesystem paths.
                     result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__,**self.diagnostics()}
                     result["error_code"]="RESTORATION_FAILED" if isinstance(e,RestorationError) else "OPERATION_FAILED"
                     if isinstance(e,RestorationError):result["requires_local_inspection"]=True
                     print("Job failed:",result["message"],flush=True)
+                finally:
+                    self.stop_job_monitor()
+                    self.job_cancel.clear()
                 if job["op"] not in ("status","diagnostics","logs","benchmark_capabilities","gpu_telemetry","finish"):
                     try:result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
                     except (BridgeError,OSError,ValueError):
                         result["job_diagnostics"]={"available":False,"message":"Job diagnostics could not be collected"}
                 result.update({"session":self.session,"id":last})
                 self.box.put("results/"+self.session+"/"+str(last)+"/result.json",json_bytes(result))
+                pending=self.flush_results()
+                upload_pending=bool(pending)
+                if self.outbox_upload_failed and self.benchmark_running():self.close_benchmark_and_restore()
                 if job["op"]=="finish" or result.get("requires_local_inspection"):break
-                self.publish("ready",last,result="results/"+self.session+"/"+str(last)+"/result.json",
+                self.publish("upload_pending" if pending else "ready",last,result="results/"+self.session+"/"+str(last)+"/result.json",pending_result_files=pending,
                              addon_connected=(self.dir/"ready.txt").exists() and
                              (self.benchmark is None or self.benchmark_running()))
             connected=(self.dir/"ready.txt").exists() and (self.benchmark is None or self.benchmark_running())
@@ -3067,6 +3232,7 @@ class Session:
         # Do not let a second Q or Ctrl+C interrupt local rollback.
         self.stop_event.set()
         self.heartbeat_stop.set()
+        self.stop_job_monitor()
         if self.heartbeat_thread:self.heartbeat_thread.join()
         if self.colourspace_client is not None:self.colourspace_client.close()
         if not self.owns_lock:
@@ -3115,6 +3281,7 @@ class Session:
                 except OSError:pass
             self.box.cancel_event=None
             try:
+                if self.box.outbox is not None:self.flush_results(limit=8)
                 self.publish("closed",self.last_job,original_restored=restored,runtime_restored=runtime_restored)
             except Exception:
                 print("Local session closed; mailbox close status could not be published.",flush=True)
@@ -3125,7 +3292,32 @@ class Session:
 
 def self_test():
     from types import SimpleNamespace
+    import tempfile
     sid="a"*32
+    queued={"session":sid,"jobs":[{"id":3,"op":"fps"},{"id":2,"op":"test"}]}
+    assert queue_requests(None,queued,sid,0)["id"]==2
+    assert queue_requests({"session":sid,"id":1,"op":"status"},queued,sid,0)["id"]==1
+    assert queue_requests(None,queued,sid,3) is None
+    try:queue_requests({"session":sid,"id":2,"op":"fps"},queued,sid,0)
+    except BridgeError:pass
+    else:raise AssertionError("Conflicting queue IDs accepted")
+    assert cancel_matches({"session":sid,"id":2},sid,2) and not cancel_matches({"session":sid,"id":3},sid,2)
+    with tempfile.TemporaryDirectory() as td:
+        root=Path(td)/"outbox";out=ResultOutbox(root)
+        base="results/"+sid+"/1/"
+        out.put(base+"result.json",b"done")
+        out.put(base+"timings.csv",b"data")
+        try:out.put(base+"../bad",b"x")
+        except BridgeError:pass
+        else:raise AssertionError("Invalid outbox path accepted")
+        out=ResultOutbox(root)
+        sent=[]
+        def broken(name,data):raise BridgeError("offline")
+        try:out.flush(broken)
+        except BridgeError:pass
+        assert len(out.files)==2
+        assert out.flush(lambda n,d:sent.append(n),1)==1 and sent==[base+"timings.csv"]
+        assert ResultOutbox(root).flush(lambda n,d:sent.append(n))==0 and sent[-1]==base+"result.json"
     assert validate_job({"session":sid,"id":1,"op":"gpu_telemetry"},sid,0)
     tjob={"session":sid,"id":1,"op":"test","telemetry":True}
     assert validate_job(tjob,sid,0)==tjob
