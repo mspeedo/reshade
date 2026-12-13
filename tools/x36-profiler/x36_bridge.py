@@ -1466,6 +1466,7 @@ class Session:
                           "colourspace_restart_enabled":bool(self.colourspace and self.colourspace.get("auto_restart")),
                           "colourspace_connected":bool(self.colourspace_client and self.colourspace_client.sock is not None),
                          "benchmark_control":self.benchmark is not None,
+                         "benchmark_capabilities_path":PREFIX+"/benchmark-capabilities.json" if self.benchmark is not None else None,
                          "benchmark_phase_sync":False,
                          "benchmark_scene_reset":self.benchmark is not None,
                          "benchmark_auto_close":False,
@@ -2303,7 +2304,7 @@ class Session:
                     # Report only controlled error messages; never expose local filesystem paths.
                     result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__,**self.diagnostics()}
                     print("Job failed:",result["message"],flush=True)
-                if job["op"] not in ("status","diagnostics","logs","finish"):
+                if job["op"] not in ("status","diagnostics","logs","benchmark_capabilities","finish"):
                     try:result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
                     except (BridgeError,OSError,ValueError):
                         result["job_diagnostics"]={"available":False,"message":"Job diagnostics could not be collected"}
