@@ -1213,7 +1213,12 @@ access can continue using the original mailbox documents without the client.
 
 The build packages protocol.json and bridge_agent.py alongside the existing
 Python files. CI exercises the client with a mock mailbox and checks MCP tool
-registration with the SDK. Universal builds also rebuild the instrumented
-ReShade64.dll and check its required native bridge exports, alongside the
-controller and add-on. A successful CI run is still not proof of GPU/runtime
-behavior on the user's actual machine.
+registration with the SDK. Routine builds compile and package only the controller and add-on, keeping
+iteration fast. The separate Build instrumented ReShade runtime workflow
+(x36-native-runtime.yml) rebuilds ReShade64.dll when native source, headers,
+dependencies or project files change on the universal branch, or when
+explicitly dispatched. It verifies the native bridge exports and publishes
+the DLL with its source commit and SHA-256. Install the latest compatible
+native DLL when those interfaces change; otherwise retain the existing DLL.
+The fast bridge build does not verify native compilation. A successful CI
+run is still not proof of GPU/runtime behavior on the user's actual machine.
