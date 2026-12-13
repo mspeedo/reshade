@@ -1003,13 +1003,16 @@ void reshade::runtime::on_present()
 }
 
 // Bridge ABI: 0 invalid, 1 complete, 2 reload queued, 3 busy, 4 pending,
-// 5 reload failed, 6 unsaved preset. No remote paths or executable settings.
+// 5 reload failed, 6 unsaved preset, 7 reload queued (cache disabled).
+// Action 5 is a side-effect-free capability probe for clean reload support.
 int reshade::runtime::bridge_config(unsigned action, const char *section, const char *key, unsigned *value)
 {
 	const bool busy = is_loading() || !_reload_required_effects.empty();
 	if (action == 3)
 		return busy ? 4 : (_last_reload_successful.load() ? 1 : 5);
-	if (action > 3 || (action != 2 && (!section || !key || !value)))
+	if (action == 5)
+		return 1;
+	if (action > 4 || (action < 2 && (!section || !key || !value)))
 		return 0;
 	if (action != 0 && (busy || _is_in_preset_transition))
 		return 3;
@@ -1020,13 +1023,16 @@ int reshade::runtime::bridge_config(unsigned action, const char *section, const 
 		return false;
 #endif
 	};
-	if (action == 2)
+	if (action == 2 || action == 4)
 	{
 		if (unsaved()) return 6;
-		// Reload the locally configured settings, not remote paths or commands.
+		// Match the UI's Ctrl/Shift + Reload: config, native cache cleanup, reload.
 		load_config();
+		const bool skip_cache = action == 4 && _no_effect_cache;
+		if (action == 4 && !skip_cache)
+			clear_effect_cache();
 		reload_effect_next_frame(nullptr);
-		return 2;
+		return skip_cache ? 7 : 2;
 	}
 	const auto access = [&](auto &field, unsigned maximum, bool recompile) -> int {
 		if (action == 0) { *value = static_cast<unsigned>(field); return 1; }
