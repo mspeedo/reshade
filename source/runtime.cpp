@@ -1101,6 +1101,100 @@ extern "C" __declspec(dllexport) int ReShadeBridgeConfig(reshade::api::effect_ru
 }
 #endif
 
+// Generic configuration transport. Native INI loading owns setting semantics.
+// Only built-in runtime sections are in scope; never transport paths or executable settings.
+static bool bridge_config_safe_key(const std::string &section, const std::string &key)
+{
+	if (section != "GENERAL" && section != "INPUT" && section != "OVERLAY" &&
+		section != "STYLE" && section != "SCREENSHOT")
+		return false;
+	if (key.empty() || key.size() > 128 ||
+		!std::all_of(key.begin(), key.end(), [](unsigned char ch) {
+			return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+				(ch >= '0' && ch <= '9') || ch == '_';
+		}))
+		return false;
+	std::string lower = key;
+	std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+	for (const char *part : { "path", "command", "script", "password", "token", "secret", "credential",
+		"executable", "directory", "plugin", "addon", "dll", "module", "url" })
+		if (lower.find(part) != std::string::npos)
+			return false;
+	return lower != "font" && lower != "editorfont" && lower != "latinfont" &&
+		lower != "filenaming" && lower != "window" && lower != "table";
+}
+static bool bridge_config_safe_value(const std::string &value)
+{
+	return value.size() <= 512 && value.find("..") == std::string::npos &&
+		std::all_of(value.begin(), value.end(), [](unsigned char ch) {
+			return ch >= 128 || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+				(ch >= '0' && ch <= '9') || ch == ' ' || ch == '_' || ch == '.' ||
+				ch == '+' || ch == '-' || ch == '=' || ch == ',';
+		});
+}
+int reshade::runtime::bridge_config_values(bool write, const char *section_in, const char *key_in,
+	const char *const *input, size_t count, char *output, size_t *output_size)
+{
+	if (!section_in || !key_in || !bridge_config_safe_key(section_in, key_in))
+		return 9; // outside the locally authorized native configuration scope
+	const std::string section(section_in), key(key_in);
+	ini_file &config = ini_file::load_cache(_config_path);
+	std::vector<std::string> values;
+	bool found = config.get(section, key, values) || global_config().get(section, key, values);
+	if (!write)
+	{
+		// Native defaults may not have been serialized yet. Preserve readback of
+		// legacy built-in controls without requiring a write to materialize them.
+		if (!found)
+		{
+			unsigned current = 0;
+			if (bridge_config(0, section.c_str(), key.c_str(), &current) == 1)
+			{
+				values = { std::to_string(current) };
+				found = true;
+			}
+		}
+		if (!found) return 8;
+		if (!output || !output_size || values.size() > 64) return 0;
+		size_t used = 0;
+		for (const std::string &value : values)
+		{
+			if (!bridge_config_safe_value(value)) return 9;
+			if (value.size() + 1 > *output_size - used) return 0;
+			std::memcpy(output + used, value.c_str(), value.size() + 1);
+			used += value.size() + 1;
+		}
+		*output_size = used;
+		return 1;
+	}
+	if (is_loading() || !_reload_required_effects.empty() || _is_in_preset_transition)
+		return 3;
+#if RESHADE_GUI
+	if (_preset_is_modified) return 6;
+#endif
+	if (!input || count == 0 || count > 64) return 0;
+	std::vector<std::string> next;
+	for (size_t i = 0; i < count; ++i)
+	{
+		if (!input[i] || !bridge_config_safe_value(input[i])) return 9;
+		next.emplace_back(input[i]);
+	}
+	if (found && values == next) return 1;
+	config.set(section, key, next);
+	// The native config loader, not the bridge, interprets values. Reload all
+	// effects so future compile-affecting settings need no bridge-specific list.
+	load_config();
+	reload_effect_next_frame(nullptr);
+	return 2;
+}
+#if RESHADE_ADDON
+extern "C" __declspec(dllexport) int ReShadeBridgeConfigValues(reshade::api::effect_runtime *rt, bool write,
+	const char *section, const char *key, const char *const *values, size_t count, char *output, size_t *output_size)
+{
+	return rt ? static_cast<reshade::runtime *>(rt)->bridge_config_values(write, section, key, values, count, output, output_size) : 0;
+}
+#endif
+
 void reshade::runtime::load_config()
 {
 	const ini_file &config = ini_file::load_cache(_config_path);

@@ -156,31 +156,6 @@ def bounded_read(path, limit):
     return data
 
 CONFIG_OPS = {"config_get", "config_set", "config_reload", "performance_mode_set"}
-CONFIG_LIMITS = {
-    ("GENERAL", "PerformanceMode"): 1,
-    ("GENERAL", "SkipLoadingDisabledEffects"): 1,
-    ("GENERAL", "NoDebugInfo"): 1,
-    ("GENERAL", "NoEffectCache"): 1,
-    ("GENERAL", "NoReloadOnInit"): 1,
-    ("GENERAL", "PresetTransitionDuration"): 10000,
-    ("INPUT", "ForceShortcutModifiers"): 1,
-    ("SCREENSHOT", "ClearAlpha"): 1,
-    ("SCREENSHOT", "FileFormat"): 3,
-    ("SCREENSHOT", "JPEGQuality"): 100,
-    ("SCREENSHOT", "SaveBeforeShot"): 1,
-    ("SCREENSHOT", "SavePresetFile"): 1,
-    ("SCREENSHOT", "SaveOverlayShot"): 1,
-    ("INPUT", "InputProcessing"): 2,
-    ("OVERLAY", "ShowFPS"): 2,
-    ("OVERLAY", "ShowClock"): 2,
-    ("OVERLAY", "ShowFrameTime"): 2,
-    ("OVERLAY", "ShowPresetName"): 2,
-    ("OVERLAY", "ShowScreenshotMessage"): 1,
-    ("OVERLAY", "ShowPresetTransitionMessage"): 1,
-    ("OVERLAY", "ShowForceLoadEffectsButton"): 1,
-    ("OVERLAY", "VariableListUseTabs"): 1,
-    ("OVERLAY", "AutoSavePreset"): 1,
-}
 CONTROL_OPS = {"techniques", "uniforms", "technique_set", "uniform_get", "uniform_set", "effects_set"} | CONFIG_OPS
 
 def valid_control_name(value):
@@ -188,6 +163,29 @@ def valid_control_name(value):
 
 def valid_number(value):
     return type(value) in (int, float, bool) and (type(value) is not int or abs(value) <= 2**53) and math.isfinite(value)
+
+def config_elements(value):
+    items = value if isinstance(value, list) else [value]
+    if not 1 <= len(items) <= 64:
+        raise BridgeError("Invalid ReShade configuration payload")
+    result = []
+    for item in items:
+        if type(item) is bool:
+            text = "1" if item else "0"
+        elif type(item) is int:
+            text = str(item)
+        elif type(item) is float and math.isfinite(item):
+            text = format(item, ".17g")
+        elif type(item) is str:
+            text = item
+        else:
+            raise BridgeError("Invalid ReShade configuration payload")
+        if len(text.encode("utf-8")) > 512 or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+            raise BridgeError("Invalid ReShade configuration payload")
+        result.append(text)
+    if sum(2 * len(s.encode("utf-8")) + 2 for s in result) > 2800:
+        raise BridgeError("ReShade configuration payload too large")
+    return result
 
 def validate_controls(obj):
     op = obj["op"]
@@ -209,12 +207,10 @@ def validate_controls(obj):
         raise BridgeError("Invalid cache cleanup flag")
     if op in ("config_get", "config_set"):
         section, key = obj.get("section"), obj.get("key")
-        if not isinstance(section, str) or not isinstance(key, str) or (section, key) not in CONFIG_LIMITS:
-            raise BridgeError("Unsupported ReShade configuration setting or value")
+        if not valid_control_name(section) or not valid_control_name(key):
+            raise BridgeError("Invalid ReShade configuration identifier")
         if op == "config_set":
-            value = obj.get("value")
-            if type(value) not in (int, bool) or not 0 <= value <= CONFIG_LIMITS[section, key]:
-                raise BridgeError("Unsupported ReShade configuration setting or value")
+            config_elements(obj.get("value"))
     if op == "performance_mode_set" and type(obj.get("enabled")) is not bool:
         raise BridgeError("Invalid performance mode state")
     for field in ("effect", "technique", "uniform"):
@@ -274,8 +270,13 @@ def control_command(job):
     if op == "config_reload":
         return "config_reload 1" if job.get("clear_cache", False) else op
     if op in ("config_get", "config_set"):
-        cmd = f"{op} {encode_control_name(job['section'])} {encode_control_name(job['key'])}"
-        return cmd + f" {int(job['value'])}" if op == "config_set" else cmd
+        cmd = f"{'config_read' if op == 'config_get' else 'config_write'} {encode_control_name(job['section'])} {encode_control_name(job['key'])}"
+        if op == "config_set":
+            values = config_elements(job["value"])
+            cmd += f" {len(values)} " + " ".join(encode_control_name(v) or "-" for v in values)
+        if len(cmd.encode("ascii")) > 3900:
+            raise BridgeError("ReShade configuration payload too large")
+        return cmd
     if op == "effects_set":
         return f"effects_set {int(job['enabled'])}"
     if op == "techniques":
@@ -293,9 +294,15 @@ def control_command(job):
 def parse_control_result(op, raw):
     parts = raw.split()
     if op == "config_get":
-        if len(parts) != 2 or parts[0] != "config_value" or not parts[1].isdigit():
-            raise BridgeError("Invalid ReShade configuration response")
-        return {"value": int(parts[1])}
+        if raw == "config_missing":
+            return {"found": False, "values": [], "value": None}
+        if len(parts) >= 2 and parts[0] == "config_values" and parts[1].isdigit() and int(parts[1]) == len(parts)-2:
+            values = [decode_control_name(s) if s != "-" else "" for s in parts[2:]]
+            value = values[0] if len(values) == 1 else values
+            if isinstance(value, str) and re.fullmatch(r"-?(0|[1-9]\d*)", value):
+                value = int(value)
+            return {"found": True, "values": values, "value": value}
+        raise BridgeError("Invalid ReShade configuration response")
     if op in CONFIG_OPS:
         if op == "config_reload" and raw in ("ReShade config applied and effects reloaded; native cache cleanup invoked",
                                               "ReShade config applied and effects reloaded; cache disabled"):
@@ -409,12 +416,8 @@ def validate_job(obj, session, last):
 # All executable paths are chosen locally, never by a mailbox job.
 BENCH_OPS = {"benchmark_status","benchmark_start","benchmark_close","benchmark_restart",
              "benchmark_reset","benchmark_set"}
-BENCH_ENUMS = {"mode": ("pq","scrgb","sdr"), "camera": ("pan","static"),
-               "lighting": ("sunset","daylight","night"),
-               "dlss": ("off","dlaa","quality","balanced","performance","ultraperformance"),
-               "rt": ("off","medium","high","pathtraced")}
-BENCH_INTS = {"width":(640,7680), "height":(480,4320), "fps":(0,1000),
-              "peak_nits":(100,10000), "framegen":(1,6)}
+# Existing host IPC enum encoding, not launch-time validation.
+BENCH_LIVE_ENUMS = {"camera": ("pan","static"), "lighting": ("sunset","daylight","night")}
 BENCH_FLAGS = {"taa":"--no-taa", "ao":"--no-ao", "bloom":"--no-bloom",
                "balloons":"--no-balloons", "artifact_stress":"--artifact-stress",
                "patterns":"--patterns", "hdr_stats":"--hdr-stats",
@@ -436,76 +439,84 @@ BENCH_BLOCKED_FLAGS = frozenset({"--image","--done-file","--output","--input","-
 BENCH_SAFE_KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 BENCH_SAFE_VALUE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 
+def validate_benchmark_tokens(tokens):
+    if not isinstance(tokens, list) or len(tokens) > 128:
+        raise BridgeError("Invalid benchmark argument list")
+    for tok in tokens:
+        if type(tok) is not str:
+            raise BridgeError("Unsafe benchmark argument")
+        flag, sep, value = tok.partition("=") if tok.startswith("--") else (tok, "", "")
+        if (not BENCH_SAFE_VALUE.fullmatch(flag) or ".." in flag or flag.casefold() in BENCH_BLOCKED_FLAGS
+                or (sep and (not BENCH_SAFE_VALUE.fullmatch(value) or ".." in value or value.startswith("--")))):
+            raise BridgeError("Unsafe benchmark argument")
+
 def validate_benchmark_config(config, live=False):
     if not isinstance(config,dict):
         raise BridgeError("Benchmark config must be an object")
     if len(config) > 64:
         raise BridgeError("Too many benchmark options")
+    if "argv" in config:
+        if live or set(config) != {"argv"}:
+            raise BridgeError("Raw argv must be the complete launch configuration")
+        validate_benchmark_tokens(config["argv"])
+        return
     for k,v in config.items():
-        if live and k not in BENCH_LIVE:
-            raise BridgeError("Setting requires benchmark restart")
-        if k in BENCH_ENUMS:
-            if type(v) is not str or v not in BENCH_ENUMS[k]:
-                raise BridgeError("Invalid benchmark option")
-        elif k in BENCH_INTS:
-            lo,hi=BENCH_INTS[k]
-            if type(v) is not int or not (lo<=v<=hi or (k in ("width","height") and v==0)):
-                raise BridgeError("Benchmark numeric option outside allowed range")
-        elif k in BENCH_FLAGS or k=="fullscreen":
-            if type(v) is not bool:raise BridgeError("Benchmark flag must be boolean")
-        elif k == "extra_args":
+        if type(k) is not str or not BENCH_SAFE_KEY.fullmatch(k) or k.casefold().replace("-", "_") in BENCH_BLOCKED_KEYS:
+            raise BridgeError("Unsafe benchmark option")
+        if live:
+            if k not in BENCH_LIVE:
+                raise BridgeError("Setting requires benchmark restart")
+            # Current live IPC uses numeric message IDs and integer payloads.
+            if k in BENCH_LIVE_ENUMS and type(v) is str:
+                if v not in BENCH_LIVE_ENUMS[k]:
+                    raise BridgeError("Setting requires benchmark restart")
+            elif type(v) not in (bool,int) or not 0 <= v <= 0xffffffff:
+                raise BridgeError("Invalid benchmark IPC payload")
+            continue
+        if k == "extra_args":
             if v is None:continue
-            if not isinstance(v, list) or len(v) > 32:
-                raise BridgeError("Invalid extra_args list")
-            for tok in v:
-                if type(tok) is not str or not BENCH_SAFE_VALUE.fullmatch(tok) or ".." in tok or tok.casefold() in BENCH_BLOCKED_FLAGS:
-                    raise BridgeError("Unsafe benchmark argument")
+            validate_benchmark_tokens(v)
+            continue
+        # The selected executable owns ranges, enums and option compatibility.
+        if v is None or type(v) in (bool,int):
+            continue
+        if type(v) is float:
+            if not math.isfinite(v):raise BridgeError("Invalid benchmark option")
+        elif type(v) is str:
+            if not BENCH_SAFE_VALUE.fullmatch(v) or ".." in v or v.startswith("--"):
+                raise BridgeError("Unsafe benchmark option value")
         else:
-            if type(k) is not str or not BENCH_SAFE_KEY.fullmatch(k) or k.casefold().replace("-", "_") in BENCH_BLOCKED_KEYS:
-                raise BridgeError("Unknown benchmark option")
-            if v is None or type(v) is bool:
-                continue
-            if type(v) is int:
-                if abs(v) > 2**31:raise BridgeError("Benchmark numeric option outside allowed range")
-            elif type(v) is float:
-                if not math.isfinite(v):raise BridgeError("Invalid benchmark option")
-            elif type(v) is str:
-                if not BENCH_SAFE_VALUE.fullmatch(v) or ".." in v or v.startswith("-"):
-                    raise BridgeError("Unsafe benchmark option value")
-            else:
-                raise BridgeError("Invalid benchmark option")
+            raise BridgeError("Invalid benchmark option")
+
+def merge_benchmark_config(current, incoming):
+    validate_benchmark_config(incoming)
+    if "argv" in incoming:
+        return {"argv": list(incoming["argv"])}
+    if "argv" in current:
+        if not incoming:
+            return {"argv": list(current["argv"])}
+        current = BENCH_DEFAULTS
+    return {k:v for k,v in (current|incoming).items() if v is not None}
 
 def benchmark_argv(config):
     validate_benchmark_config(config)
-    use_sr=config.get("dlss","off")!="off"
-    use_fg=config.get("framegen",1)>1
-    if use_sr or use_fg:
-        if config.get("mode","pq") not in ("pq","scrgb"):
-            raise BridgeError("DLSS/FG require HDR")
-        if use_fg and config.get("mode","pq")!="pq":
-            raise BridgeError("Frame generation requires PQ mode")
-        if use_sr and not config.get("taa",True):
-            raise BridgeError("DLSS requires temporal rendering (taa=true)")
+    if "argv" in config:
+        return list(config["argv"])
     result=[]
-    for k in (*BENCH_ENUMS,*BENCH_INTS):
-        if k in config:result.extend(["--"+k.replace("_","-"),str(config[k])])
-    for k,flag in BENCH_FLAGS.items():
-        if k in config and config[k] != (k in ("taa","ao","bloom","balloons")):
-            result.append(flag)
-    if not config.get("artifact_stress",False):result.append("--no-artifact-stress")
-    if config.get("fullscreen",False):result.append("--fullscreen")
-    known = set(BENCH_ENUMS) | set(BENCH_INTS) | set(BENCH_FLAGS) | {"fullscreen", "extra_args"}
-    for k, v in config.items():
-        if k in known or v is None:continue
+    for k,v in config.items():
+        if k == "extra_args" or v is None:continue
         flag = "--" + k.replace("_", "-")
         if type(v) is bool:
-            if v:result.append(flag)
+            if k in BENCH_FLAGS:
+                if v != (k in ("taa","ao","bloom","balloons")):result.append(BENCH_FLAGS[k])
+            elif v:result.append(flag)
         elif type(v) is float:
             result.extend([flag, format(v, ".17g")])
         else:
             result.extend([flag, str(v)])
-    if config.get("extra_args"):
-        result.extend(config["extra_args"])
+    # Preserve the existing named-mode default; raw extra arguments are appended.
+    if not config.get("artifact_stress",False):result.append("--no-artifact-stress")
+    if config.get("extra_args"):result.extend(config["extra_args"])
     return result
 
 def benchmark_window(pid):
@@ -942,7 +953,7 @@ class Session:
             validate_benchmark_config(config)
             if op=="benchmark_start" and self.benchmark_running():
                 raise BridgeError("Benchmark already running; use benchmark_restart")
-            desired={k:v for k,v in (self.benchmark_config|config).items() if v is not None}
+            desired=merge_benchmark_config(self.benchmark_config,config)
             argv=benchmark_argv(desired)
             if staged:self.benchmark_stop()
             else:self.close_benchmark_and_restore()
@@ -983,7 +994,7 @@ class Session:
             self.ready=(self.dir/"ready.txt").exists()
             # Fullscreen must be applied at creation, not by resizing an
             # existing swapchain. Require a host which supports --fullscreen.
-            if desired["fullscreen"]:
+            if desired.get("fullscreen") is True:
                 deadline=time.monotonic()+30
                 while time.monotonic()<deadline and self.benchmark_running():
                     self.check_stop()
@@ -1006,15 +1017,16 @@ class Session:
                 self.reset_benchmark_scene(hwnd)
             else:
                 if state["fixed_scene"]:raise BridgeError("Fixed scene; use benchmark_restart with new config")
-                # Validate before sending any changes; DLSS's temporal path
-                # cannot be disabled live, including a multi-setting request.
-                if config.get("taa") is False and self.benchmark_config.get("dlss","off")!="off":
-                    raise BridgeError("DLSS requires temporal rendering (taa=true)")
                 for key,value in config.items():
-                    n=BENCH_ENUMS[key].index(value) if key in BENCH_ENUMS else int(value)
+                    n=BENCH_LIVE_ENUMS[key].index(value) if key in BENCH_LIVE_ENUMS and type(value) is str else int(value)
                     if benchmark_message(hwnd,BENCH_LIVE[key],n)!=1:
                         raise BridgeError("Benchmark setting rejected")
-                    if key!="fullscreen":self.benchmark_config[key]=value
+                    if key!="fullscreen" and "argv" not in self.benchmark_config:
+                        if key in BENCH_LIVE_ENUMS and type(value) is int and value<len(BENCH_LIVE_ENUMS[key]):
+                            self.benchmark_config[key]=BENCH_LIVE_ENUMS[key][value]
+                        elif key not in BENCH_LIVE_ENUMS:
+                            self.benchmark_config[key]=bool(value)
+                        else:self.benchmark_config[key]=value
                 # F11/Streamline resize is deferred to the render loop.
                 # Wait for the acknowledged state rather than failing before
                 # the resize command can take effect.
@@ -1022,7 +1034,7 @@ class Session:
                 while True:
                     self.check_stop()
                     after=benchmark_read_state(hwnd)
-                    if all(after.get(k)==v for k,v in config.items()):break
+                    if all((BENCH_LIVE_ENUMS[k].index(after[k]) if k in BENCH_LIVE_ENUMS and type(v) is not str and after.get(k) in BENCH_LIVE_ENUMS[k] else after.get(k))==v for k,v in config.items()):break
                     if time.monotonic()>=deadline:
                         raise BridgeError("Benchmark runtime state did not match request")
                     self.stop_event.wait(.15)
@@ -1141,7 +1153,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":9,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":10,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1159,7 +1171,7 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
-    LOCAL_ERRORS = ("Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
+    LOCAL_ERRORS = ("Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
     PAIR_ERRORS = ("Could not acknowledge pair window","Pair scene reset acknowledgement timed out","Pair scene reset acknowledgement invalid","Invalid pair window or technique switch failed","Install matching ReShade DLL with candidate timestamp support","Pair requires SkipLoadingDisabledEffects disabled","Pair requires Performance Mode disabled","Pair requires only baseline X36 enabled","Pair compile definitions differ before reload","Pair compile definitions differ after reload","Pair baseline schema unavailable","Pair candidate schema unavailable","Preloaded candidate not found; inspect compiler diagnostics","Pair baseline readback unavailable","Pair candidate readback unavailable","Pair candidate activation failed","Pair exclusive activation failed")
     PAIR_UNIFORMS = frozenset(["EnableEOTFBoost","APLInputMode","APLReferenceWhiteNits","CompensationFreezeAPLPercent","MaxAPLBoostStrength","EnablePerAPLBoostStrength","APLBoostStrength03","APLBoostStrength05","APLBoostStrength07","APLBoostStrength10","APLBoostStrength14","APLBoostStrength18","APLBoostStrength22","APLBoostStrength25","APLBoostStrength35","APLBoostStrength50","BoostRollOff","BoostRollOffShape","EnableHighlightDetailRecovery","APLMeasurementRate","TransitionSpeed","TransitionFallScale","EnableNeuralSharpen","NeuralSharpenIntensity","NeuralSharpenMotionBoost","EnableColorPreservingBoostMode","HDRSaturationPercent","SIGNAL_REFERENCE_NITS","EnablePQHDRLUT","PQHDRLUTInputColorSpace","ShowOSD","OSDBrightness","ShowAPLGraph","GraphShowBT2390Reference","GraphUseFullFieldWindowProjection","GraphProjectionWindowSize","GraphAPLIndex","GraphInputSignalLimitNits","GraphAxisMaxNits","GraphOpacity","GraphUsePQSpace"])
     @classmethod
@@ -1666,8 +1678,9 @@ class Session:
             running=self.benchmark_running()
             config=job.get("config",{})
             validate_benchmark_config(config)
-            benchmark_argv({k:v for k,v in (self.benchmark_config|config).items() if v is not None})
-            if running and any(self.benchmark_config.get(k)!=v for k,v in config.items()):
+            desired=merge_benchmark_config(self.benchmark_config,config)
+            benchmark_argv(desired)
+            if running and desired!=self.benchmark_config:
                 raise BridgeError("Benchmark launch config changed; use benchmark_restart explicitly")
             try:
                 # Recover an unexpectedly exited owned process before staging.
@@ -1711,6 +1724,8 @@ class Session:
                 raise BridgeError("Install matching ReShade profiler add-on with effects_set support")
             if op in CONFIG_OPS and "runtime_config_v1" not in caps:
                 raise BridgeError("Install matching ReShade DLL and profiler add-on for configuration control")
+            if op in ("config_get","config_set","performance_mode_set") and "generic_config_v1" not in caps:
+                raise BridgeError("Install matching ReShade DLL and profiler add-on for generic configuration control")
             if op=="config_reload" and job.get("clear_cache",False) and "clean_reload_v1" not in caps:
                 raise BridgeError("Install matching ReShade DLL and profiler add-on for cache cleanup")
             result=parse_control_result(op,self.local(control_command(job),timeout=130 if op in CONFIG_OPS else 10))
@@ -1732,7 +1747,8 @@ class Session:
                         "effects_set_supported":"effects_set_v1" in tokens,
                         "fps_profile_supported":"fps_profile_v1" in tokens,
                         "runtime_config_supported":"runtime_config_v1" in tokens,
-                        "clean_reload_supported":"clean_reload_v1" in tokens,**self.diagnostics()}
+                        "clean_reload_supported":"clean_reload_v1" in tokens,
+                        "generic_config_supported":"generic_config_v1" in tokens,**self.diagnostics()}
             except BridgeError:
                 return {"status":"ok","addon_connected":False,**self.diagnostics()}
         if op=="reload":
@@ -2038,14 +2054,21 @@ def self_test():
     assert parse_processes("INFO: No tasks are running","Game.exe")==[]
     b={"session":sid,"id":2,"op":"benchmark_start","config":{"framegen":2,"dlss":"quality","fps":60}}
     assert validate_job(b,sid,1)==b
-    assert benchmark_argv({"framegen":2,"dlss":"quality","fps":60})==["--dlss","quality","--fps","60","--framegen","2","--no-artifact-stress"]
+    assert benchmark_argv({"framegen":2,"dlss":"quality","fps":60})==["--framegen","2","--dlss","quality","--fps","60","--no-artifact-stress"]
     assert BENCH_DEFAULTS["fullscreen"] is True
-    assert benchmark_argv({"fullscreen":True})==benchmark_argv({"fullscreen":False})+["--fullscreen"]
+    assert "--fullscreen" in benchmark_argv({"fullscreen":True}) and "--fullscreen" not in benchmark_argv({"fullscreen":False})
     assert "--fullscreen" in benchmark_argv(BENCH_DEFAULTS)
     assert validate_job(b|{"config":{"fullscreen":False}},sid,1)["config"]["fullscreen"] is False
-    try:validate_benchmark_config({"fullscreen":1})
-    except BridgeError:pass
-    else:raise AssertionError("Non-boolean fullscreen accepted")
+    assert benchmark_argv({"fullscreen":1})[:2]==["--fullscreen","1"]
+    raw={"argv":["--future-mode","--rt=next","--fps","5000"]}
+    assert benchmark_argv(raw)==raw["argv"]
+    assert merge_benchmark_config(BENCH_DEFAULTS,raw)==raw
+    assert merge_benchmark_config(raw,{})==raw
+    assert merge_benchmark_config(raw,{"fps":999})["fps"]==999
+    for bad in ({"argv":["--image=x.png"]},{"argv":["--output","x"]},{"argv":[],"fps":5}):
+        try:validate_benchmark_config(bad)
+        except BridgeError:pass
+        else:raise AssertionError("Unsafe raw argv accepted")
     assert benchmark_decode(0x36000000|1024|16)["camera"]=="static"
     live_sl=benchmark_argv({"dlss":"quality","framegen":2,"paused":True,"patterns":True,"hdr_stats":True,
                             "fixed_scene_step":True,"width":0,"height":0})
@@ -2054,13 +2077,12 @@ def self_test():
     f=benchmark_decode_features(0x37000000|1|2|4|16|(2<<8),2293|(960<<16),3440|(1440<<16))
     assert f["render_resolution"]==[2293,960] and f["output_resolution"]==[3440,1440] and f["fg_active"] and f["fg_multiplier"]==2
     assert benchmark_decode_features(0x37000000,0,0)["render_resolution"] is None
+    # The host, not the transport, decides whether these workloads are supported.
     for config in ({"framegen":2,"mode":"scrgb"},{"dlss":"quality","mode":"sdr"},
-                   {"dlss":"quality","taa":False}):
-        try:benchmark_argv(config)
-        except BridgeError:pass
-        else:raise AssertionError("Invalid temporal workload accepted")
-    for bad in ({"exe":"cmd.exe"},{"config":{"path":"C:/"}},{"config":{"framegen":True}},
-                {"config":{"dlss":"--image"}},{"config":{"fps":1001}},{"config":{"width":1}},
+                   {"dlss":"quality","taa":False},{"rt":"future_mode","fps":5000,"width":20000,"framegen":12}):
+        assert benchmark_argv(config)
+    for bad in ({"exe":"cmd.exe"},{"config":{"path":"C:/"}},
+                {"config":{"dlss":"--image"}},{"config":{"fps":float("inf")}},
                 {"op":"benchmark_set","config":{"framegen":2}}):
         try:validate_job(b|bad,sid,1)
         except BridgeError:pass
@@ -2149,13 +2171,15 @@ def self_test():
     try:validate_job(pair|{"config":{"path":"C:/"}},sid,1)
     except BridgeError:pass
     else:raise AssertionError("Unsafe measurement config accepted")
-    # Configuration commands use a bounded, typed allowlist and never transport paths or scripts.
+    # Configuration payloads are generic; the native endpoint enforces the local security scope.
     cfg={"session":sid,"id":2,"op":"config_set","section":"GENERAL","key":"PerformanceMode","value":True}
     assert validate_job(cfg,sid,1)==cfg
-    assert control_command(cfg)=="config_set 47454e4552414c 506572666f726d616e63654d6f6465 1"
+    assert control_command(cfg)=="config_write 47454e4552414c 506572666f726d616e63654d6f6465 1 31"
     pm={"session":sid,"id":2,"op":"performance_mode_set","enabled":True}
     assert validate_job(pm,sid,1)==pm and control_command(pm)==control_command(cfg)
-    assert parse_control_result("config_get","config_value 1")=={"value":1}
+    assert parse_control_result("config_get","config_values 1 31")=={"found":True,"values":["1"],"value":1}
+    assert parse_control_result("config_get","config_missing")["found"] is False
+    assert config_elements([True, -3, 1.25, "future enum", ""])==["1","-3","1.25","future enum",""]
     assert parse_control_result("config_set","ReShade config applied and effects reloaded")["effects_reloaded"]
     reload_job={"session":sid,"id":2,"op":"config_reload"}
     assert validate_job(reload_job,sid,1)
@@ -2168,8 +2192,10 @@ def self_test():
         try:validate_job(reload_job|{"clear_cache":flag},sid,1)
         except BridgeError:pass
         else:raise AssertionError("Invalid cache cleanup flag accepted")
-    for bad in (cfg|{"value":2},cfg|{"value":"1"},cfg|{"key":"EffectSearchPaths"},
-                cfg|{"section":"SCREENSHOT","key":"PostSaveCommand"},cfg|{"section":[]},pm|{"enabled":1}):
+    assert validate_job(cfg|{"key":"FutureSetting","value":[-10,2.5,"future"]},sid,1)
+    assert validate_job(cfg|{"value":123456789},sid,1)
+    for bad in (cfg|{"value":{}},cfg|{"value":float("inf")},cfg|{"value":"bad\nvalue"},
+                cfg|{"section":[]},pm|{"enabled":1}):
         try:validate_job(bad,sid,1)
         except BridgeError:pass
         else:raise AssertionError("Unsafe configuration accepted")
@@ -2190,7 +2216,7 @@ def self_test():
     argv_flex=benchmark_argv(fps_job["config"])
     assert "--rt" in argv_flex and "high" in argv_flex and "--sun-scale" in argv_flex and "1.5" in argv_flex
     assert "--custom-flag" in argv_flex and "--future-opt" in argv_flex and "42" in argv_flex
-    for bad_cfg in ({"rt":"ultra"},{"extra_args":["--image","C:/x.png"]},{"extra_args":["../evil"]},
+    for bad_cfg in ({"extra_args":["--image","C:/x.png"]},{"extra_args":["../evil"]},
                     {"custom":"C:/bad"},{"custom":"--flag"},{"image":"foo.png"},{"done_file":"x"}):
         try:validate_benchmark_config(bad_cfg)
         except BridgeError:pass

@@ -542,9 +542,9 @@ polling remains 250 ms and per-present state transitions are unchanged.
 
 
 
-## Universal runtime configuration (protocol 9)
+## Universal runtime configuration (protocol 10)
 
-Requires the matching ReShade DLL and profiler add-on; status reports `runtime_config_v1` / `runtime_config_supported`. Works in control-only and running benchmark sessions. Example jobs (use the current session and increasing IDs):
+Requires the matching ReShade DLL and profiler add-on; status reports `generic_config_v1` / `generic_config_supported` for generic read/write. Works in control-only and running benchmark sessions. Example jobs (use the current session and increasing IDs):
 
 ```json
 {"session":"SESSION","id":20,"op":"config_get","section":"GENERAL","key":"PerformanceMode"}
@@ -554,38 +554,12 @@ Requires the matching ReShade DLL and profiler add-on; status reports `runtime_c
 {"session":"SESSION","id":24,"op":"config_reload","clear_cache":true}
 ```
 
-`config_get` returns the **active runtime value**, not merely the stored INI entry. `config_set` accepts booleans or bounded integers and persists the setting like the ReShade UI; these explicit settings are **not** automatically rolled back on finish/restore. `performance_mode_set` is an alias for setting PerformanceMode. `config_reload` rereads the existing local configuration (including its configured startup preset, if any) and queues a full effects reload. Commands needing a recompile wait for the runtime to become idle and report compilation errors/timeouts separately; the setting may already have been saved even on failure. No X36 technique or render is required to acknowledge reload. No-op writes do not recompile. Save/discard unsaved preset changes locally and restore temporary bridge technique/uniform/global overrides before configuration writes. Performance Mode compiles saved preset values into constants; return to normal mode before editing uniforms or running existing X36 A/B comparisons. Generic FPS profiling works in either mode.
+The bridge no longer maintains a parameter allowlist or per-setting numerical ranges/enums. `config_get` returns the native stored configuration elements (`found`, `values` as exact strings and `value` as a convenient scalar/list), falling back to known active defaults if the INI has no entry. `config_set` accepts a boolean, integer, finite float, string or list of these, persists the native INI value and, when changed, uses ReShade's native configuration loader and full effects reload. Unknown keys can be stored even when the current runtime does not consume them; a successful reload is not proof that an unknown key was applied. Configuration changes persist after bridge shutdown. `performance_mode_set` is a convenience alias. No-op writes do not recompile. Save/discard unsaved preset changes and restore temporary bridge overrides before writes. The existing config/reload ABI remains for older clients. Performance Mode compiles saved preset values into constants; return to normal mode before editing uniforms or running existing X36 A/B comparisons.
 
 ### Clean reload (Ctrl/Shift + Reload)
  
 Set the optional boolean `clear_cache` to true on `config_reload` to reload local configuration, invoke ReShade's native `clear_effect_cache()` and queue full effect recompilation. This matches the GUI Ctrl/Shift + Reload sequence. The bridge waits for compilation completion and requires the `clean_reload_v1` runtime capability (status: `clean_reload_supported`). A successful result includes `cache_cleanup: "invoked"` (native cleanup was called; individual deletion failures are reported in the ReShade log) or `"skipped_cache_disabled"` (NoEffectCache is enabled, matching the GUI behavior). Omitted or false preserves ordinary reload behavior, including compatibility with protocol 8 runtimes. No remote path is accepted; cleanup is restricted to ReShade's configured native effect cache. Existing busy, unsaved-preset and temporary-override guards apply.
 
-Supported setting keys (maximum integer value, minimum 0; boolean keys accept true/false):
+The native endpoint permits generic keys in GENERAL, INPUT, OVERLAY, STYLE and SCREENSHOT, subject only to transport size/format and the local security boundary (path, command, credential, executable, add-on loading and other filesystem-sensitive options are excluded; see runtime.cpp). It accepts safe scalar/array values without bridge-specific limits or enum validation. The native runtime is responsible for interpretation; invalid values can be ignored, clamped or cause errors. Full reload may reselect a locally configured startup preset, consistent with the normal ReShade Reload action. Runtime configuration writes cannot run during comparison or measurement.
 
-| Section | Key | Max | Recompile on change |
-|---|---|---:|---|
-| GENERAL | PerformanceMode | 1 | Yes |
-| GENERAL | SkipLoadingDisabledEffects | 1 | Yes |
-| GENERAL | NoDebugInfo | 1 | Yes |
-| GENERAL | NoEffectCache | 1 | Yes |
-| GENERAL | NoReloadOnInit | 1 | No |
-| GENERAL | PresetTransitionDuration | 10000 | No |
-| INPUT | ForceShortcutModifiers | 1 | No |
-| SCREENSHOT | ClearAlpha | 1 | No |
-| SCREENSHOT | FileFormat | 3 | No |
-| SCREENSHOT | JPEGQuality | 100 | No |
-| SCREENSHOT | SaveBeforeShot | 1 | No |
-| SCREENSHOT | SavePresetFile | 1 | No |
-| SCREENSHOT | SaveOverlayShot | 1 | No |
-| INPUT | InputProcessing | 2 | No |
-| OVERLAY | ShowFPS | 2 | No |
-| OVERLAY | ShowClock | 2 | No |
-| OVERLAY | ShowFrameTime | 2 | No |
-| OVERLAY | ShowPresetName | 2 | No |
-| OVERLAY | ShowScreenshotMessage | 1 | No |
-| OVERLAY | ShowPresetTransitionMessage | 1 | No |
-| OVERLAY | ShowForceLoadEffectsButton | 1 | No |
-| OVERLAY | VariableListUseTabs | 1 | No |
-| OVERLAY | AutoSavePreset | 1 | No |
-
-Overlay settings require a GUI build. ShowFPS, ShowClock, ShowFrameTime and ShowPresetName use 0=off, 1=always, 2=only with overlay. For safety, arbitrary INI sections, filesystem paths, executable/screenshot post-save commands, add-on loading and other unbounded settings are not exposed to the mailbox. Runtime configuration writes cannot run during comparison or measurement. X36 profiling and existing controls remain unchanged.
+Benchmark launch/restart also forwards existing and future parameter values without validating numerical ranges, enums or DLSS/FG combinations. The host decides whether the requested combination is supported. Named boolean aliases and existing default settings remain for compatibility; `extra_args` carries literal safe command-line tokens. For completely unmodified launch arguments use `config: {"argv": ["--dlss", "quality", "--framegen", "2", "--future-option", "value"]}`. This replaces the entire launch configuration, sends tokens in order, and injects no defaults. An empty `argv` launches with the host's own defaults. A subsequent empty restart reuses the raw arguments; supplying named options returns to named mode. Live overrides are not written back into raw argv. Live settings still use the host's current numeric IPC command IDs and enum encoding; future options not exposed by live IPC require restart. No remote executable selection, arbitrary path or shell execution is permitted.
