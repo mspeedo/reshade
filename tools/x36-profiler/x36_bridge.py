@@ -406,18 +406,157 @@ def parse_control_result(op, raw):
         raise BridgeError("Invalid ReShade control response")
     return {"applied": True}
 
+class NvmlReader:
+    """Optional read-only NVML, from a locally installed NVIDIA driver only."""
+    def __init__(self):
+        self.lib=None;self.handle=None;self.initialized=False;self.reason=None;self.name=None
+        if os.name!="nt":
+            self.reason="NVML telemetry is available only on Windows in this bridge";return
+        import ctypes as c
+        self.c=c
+        # Absolute paths to standard driver locations only. Never load a DLL
+        # from a shader, benchmark working directory or mailbox-supplied path.
+        roots=[Path(os.environ.get("SystemRoot",r"C:\Windows"))/"System32"/"nvml.dll"]
+        for key in ("ProgramW6432","ProgramFiles"):
+            if os.environ.get(key):roots.append(Path(os.environ[key])/"NVIDIA Corporation"/"NVSMI"/"nvml.dll")
+        for path in dict.fromkeys(roots):
+            try:
+                if path.is_file():
+                    self.lib=c.CDLL(str(path),winmode=0x1100)
+                    break
+            except OSError:pass
+        if self.lib is None:
+            self.reason="NVIDIA management library not available";return
+        try:
+            if self.call("nvmlInit_v2",[],[])!=0:
+                self.reason="NVML initialization failed";return
+            self.initialized=True
+            count=c.c_uint()
+            if self.call("nvmlDeviceGetCount_v2",[c.POINTER(c.c_uint)],[c.byref(count)])!=0 or count.value!=1:
+                self.reason="Exactly one NVML-visible GPU required; adapter selection is not verified";return
+            handle=c.c_void_p()
+            if self.call("nvmlDeviceGetHandleByIndex_v2",[c.c_uint,c.POINTER(c.c_void_p)],[0,c.byref(handle)])!=0 or not handle.value:
+                self.reason="NVML device unavailable";return
+            self.handle=handle
+            name=c.create_string_buffer(128)
+            if self.call("nvmlDeviceGetName",[c.c_void_p,c.c_char_p,c.c_uint],[handle,name,len(name)])==0:
+                self.name=name.value.decode("utf-8",errors="replace")
+        except (OSError,ValueError,AttributeError):
+            self.reason="NVML driver interface unavailable";self.handle=None
+
+    def call(self,name,types,args):
+        func=getattr(self.lib,name,None)
+        if func is None:return -1
+        func.argtypes=types;func.restype=self.c.c_int
+        return func(*args)
+
+    def close(self):
+        if self.initialized:
+            try:self.call("nvmlShutdown",[],[])
+            except (OSError,ValueError):pass
+            self.initialized=False
+
+    def sample(self):
+        if self.handle is None:return {}
+        c=self.c;h=self.handle;result={}
+        def uint(name,key,extra=(),scale=1.):
+            value=c.c_uint()
+            types=[c.c_void_p]+[c.c_uint]*len(extra)+[c.POINTER(c.c_uint)]
+            if self.call(name,types,[h,*extra,c.byref(value)])==0:result[key]=value.value*scale
+        uint("nvmlDeviceGetClockInfo","graphics_clock_mhz",(0,))
+        uint("nvmlDeviceGetClockInfo","sm_clock_mhz",(1,))
+        uint("nvmlDeviceGetClockInfo","memory_clock_mhz",(2,))
+        uint("nvmlDeviceGetTemperature","temperature_c",(0,))
+        uint("nvmlDeviceGetPowerUsage","power_w",scale=.001)
+        uint("nvmlDeviceGetPerformanceState","pstate")
+        class Util(c.Structure):
+            _fields_=[("gpu",c.c_uint),("memory",c.c_uint)]
+        util=Util()
+        if self.call("nvmlDeviceGetUtilizationRates",[c.c_void_p,c.POINTER(Util)],[h,c.byref(util)])==0:
+            result.update({"gpu_util_percent":util.gpu,"memory_util_percent":util.memory})
+        class Memory(c.Structure):
+            _fields_=[("total",c.c_ulonglong),("free",c.c_ulonglong),("used",c.c_ulonglong)]
+        mem=Memory()
+        if self.call("nvmlDeviceGetMemoryInfo",[c.c_void_p,c.POINTER(Memory)],[h,c.byref(mem)])==0:
+            result.update({"vram_used_mib":mem.used/1048576,"vram_total_mib":mem.total/1048576})
+        reasons=c.c_ulonglong()
+        for name in ("nvmlDeviceGetCurrentClocksEventReasons","nvmlDeviceGetCurrentClocksThrottleReasons"):
+            if self.call(name,[c.c_void_p,c.POINTER(c.c_ulonglong)],[h,c.byref(reasons)])==0:
+                result["clock_event_mask"]=reasons.value;break
+        return result
+
+def telemetry_summary(samples):
+    metrics={}
+    for key in ("graphics_clock_mhz","sm_clock_mhz","memory_clock_mhz","temperature_c","power_w",
+                "pstate","gpu_util_percent","memory_util_percent","vram_used_mib","vram_total_mib"):
+        values=[row[key] for row in samples if key in row]
+        if values:metrics[key]=summarize(values)
+    warnings=[]
+    for key in ("graphics_clock_mhz","sm_clock_mhz","memory_clock_mhz"):
+        s=metrics.get(key)
+        if s and s["n"]>=3 and s["median"]>0 and (s["max"]-s["min"])/s["median"]>.05:
+            warnings.append(key+"_range_above_5_percent")
+    masks=[row["clock_event_mask"] for row in samples if "clock_event_mask" in row]
+    mask=0
+    for m in masks:mask|=m
+    # NVML's idle and application clock event bits do not necessarily imply
+    # unwanted throttling. Report mask and specific thermal/power causes.
+    if mask & 0x60:warnings.append("thermal_clock_event_observed")
+    if mask & 0x8:warnings.append("power_cap_clock_event_observed")
+    if mask & 0x80:warnings.append("external_power_brake_observed")
+    return {"metrics":metrics,"clock_event_mask_union":mask if masks else None,"warnings":warnings}
+
+class TelemetryWindow:
+    def __init__(self,enabled,warmup_ms=0,reader_factory=NvmlReader):
+        self.enabled=enabled;self.warmup=warmup_ms/1000;self.factory=reader_factory
+        self.stop=threading.Event();self.worker=None;self.samples=[];self.name=None;self.reason=None
+        self.origin=None
+    def start(self):
+        if not self.enabled or self.worker is not None:return
+        self.origin=time.monotonic()
+        self.worker=threading.Thread(target=self.run,daemon=True,name="bridge-nvml")
+        self.worker.start()
+    def run(self):
+        reader=None
+        try:
+            reader=self.factory();self.name=reader.name
+            if reader.reason:
+                self.reason=reader.reason;return
+            if self.stop.wait(max(0,self.origin+self.warmup-time.monotonic())):return
+            while not self.stop.is_set() and len(self.samples)<64:
+                stamp=time.monotonic()
+                sample=reader.sample()
+                if sample:self.samples.append({"elapsed_ms":round((stamp-self.origin)*1000,1),**sample})
+                if self.stop.wait(max(0,stamp+1-time.monotonic())):break
+        except (OSError,ValueError,AttributeError,RuntimeError) as exc:
+            self.reason="NVML sampling failed"
+        finally:
+            if reader is not None:reader.close()
+    def finish(self):
+        if not self.enabled:return {"requested":False}
+        self.stop.set()
+        if self.worker is not None:self.worker.join(timeout=2)
+        samples=list(self.samples)
+        result={"requested":True,"available":bool(samples),"provider":"NVML","device_name":self.name,
+                "adapter_match_verified":False,"device_selection":"only NVML-visible GPU",
+                "sample_interval_ms":1000,"scope":"approximate local profile command interval after warmup",
+                "sample_count":len(samples),"samples":samples,**telemetry_summary(samples)}
+        if self.worker is not None and self.worker.is_alive():result["warning"]="NVML worker did not finish promptly"
+        if not samples:result["reason"]=self.reason or "No telemetry samples collected"
+        return result
+
 def matrix_jobs(job):
     mode=job.get("mode","test")
     if mode not in ("test","fps","compare","profile"):
         raise BridgeError("Invalid test matrix mode")
-    common={k:v for k,v in job.items() if k in ("session","id","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms","target")}
+    common={k:v for k,v in job.items() if k in ("session","id","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms","target","telemetry")}
     cases=job.get("cases")
     if not isinstance(cases,list) or not 1<=len(cases)<=16:
         raise BridgeError("Test matrix requires 1 to 16 cases")
     result=[]
     total=0
     for i,case in enumerate(cases,1):
-        if not isinstance(case,dict) or set(case)-{"name","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms"}:
+        if not isinstance(case,dict) or set(case)-{"name","settings","seconds","warmup_ms","raw","rounds","effects_enabled","techniques","uniforms","telemetry"}:
             raise BridgeError("Invalid test matrix case")
         name=case.get("name",f"case-{i}")
         if not valid_control_name(name) or len(name.encode("utf-8"))>128:
@@ -486,8 +625,11 @@ def validate_job(obj, session, last):
         return obj
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
+    if op=="gpu_telemetry":
+        if set(obj)!={"session","id","op"}:raise BridgeError("Unexpected GPU telemetry fields")
+        return obj
     if op=="profile":
-        if set(obj)-{"session","id","op","target","seconds","warmup_ms","raw","config","close_after","effects_enabled","techniques","uniforms"}:
+        if set(obj)-{"session","id","op","target","seconds","warmup_ms","raw","config","close_after","effects_enabled","techniques","uniforms","telemetry"}:
             raise BridgeError("Unknown generic profile fields")
         target=obj.get("target")
         if not isinstance(target,dict) or set(target)!={"effect","technique"} or not all(valid_control_name(v) for v in target.values()):
@@ -511,7 +653,7 @@ def validate_job(obj, session, last):
         validate_job(proxy,session,last)
         return obj
     if op=="test_matrix":
-        if set(obj)-{"session","id","op","mode","cases","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","close_after","effects_enabled","techniques","uniforms","target"}:
+        if set(obj)-{"session","id","op","mode","cases","shader_commit","config","settings","seconds","warmup_ms","raw","rounds","close_after","effects_enabled","techniques","uniforms","target","telemetry"}:
             raise BridgeError("Unknown test matrix fields")
         if type(obj.get("close_after",False)) is not bool:
             raise BridgeError("Invalid close_after flag")
@@ -537,7 +679,7 @@ def validate_job(obj, session, last):
         return obj
     if op not in ("status", "test", "fps", "restore", "finish", "diagnostics", "logs", "reload", "compare", "colourspace_restart"):
         raise BridgeError("Unsupported operation")
-    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config", "close_after", "effects_enabled", "techniques", "uniforms"}:
+    if set(obj) - {"session", "id", "op", "shader_commit", "settings", "seconds", "warmup_ms", "raw", "rounds", "config", "close_after", "effects_enabled", "techniques", "uniforms", "telemetry"}:
         raise BridgeError("Unknown job fields")
     if op == "reload":
         if set(obj)-{"session","id","op","shader_commit"}:
@@ -583,6 +725,8 @@ def validate_job(obj, session, last):
         raise BridgeError("Invalid profile duration or warmup")
     if type(obj.get("raw", False)) is not bool:
         raise BridgeError("Invalid raw flag")
+    if type(obj.get("telemetry",False)) is not bool:
+        raise BridgeError("Invalid telemetry flag")
     return obj
 
 # All executable paths are chosen locally, never by a mailbox job.
@@ -1146,7 +1290,16 @@ def comparison_report(windows):
                      "max_saving_ms":max(vals),"max_baseline_drift_ms":max(drift),
                      "all_pairs_improved":all(v>0 for v in vals),
                      "saving_exceeds_max_baseline_drift":statistics.median(vals)>max(drift)}
-    return {"pairs":pairs,"aggregate":result}
+    clocks=[]
+    for i in range(1,len(windows)-1,2):
+        medians=[w.get("gpu_telemetry",{}).get("metrics",{}).get("graphics_clock_mhz",{}).get("median") for w in windows[i-1:i+2]]
+        if all(v is not None and v>0 for v in medians):
+            a,b,z=medians;base=(a+z)/2
+            clocks.append({"candidate_window":i+1,"baseline_clock_mhz":base,"candidate_clock_mhz":b,
+                           "difference_percent":100*(b-base)/base,"baseline_clock_drift_percent":100*abs(a-z)/base})
+    return {"pairs":pairs,"aggregate":result,"clock_comparison":{"pairs":clocks,
+            "warning":any(abs(c["difference_percent"])>3 or c["baseline_clock_drift_percent"]>3 for c in clocks),
+            "heuristic_threshold_percent":3,"adapter_match_verified":False}}
 
 def percentile(values, p):
     s=sorted(values)
@@ -1210,7 +1363,17 @@ def profile_report(folder, root):
     stop_reason=re.search(r"^Stop reason: (.+)$",meta,re.M)
     settings_changed=bool(valid and any(any(r.get(k,"")!=valid[0].get(k,"") for k in REPORT_SETTINGS) for r in valid))
     elapsed=[float(r["elapsed_ms"]) for r in valid if r.get("elapsed_ms")]
-    report={"capture_quality":{"missing_technique_submissions":int(missing.group(1)) if missing else None,
+    technique=[float(r["technique_ms"]) for r in valid if r.get("technique_ms")]
+    stability={}
+    for key,values in (("technique_ms",technique),("present_interval_ms",intervals)):
+        if len(values)>=4:
+            m=statistics.median(values);mid=len(values)//2
+            first=statistics.median(values[:mid]);last=statistics.median(values[mid:])
+            stability[key]={"median_absolute_deviation_ms":statistics.median(abs(v-m) for v in values),
+                            "first_half_median_ms":first,"second_half_median_ms":last,
+                            "half_drift_percent":100*(last-first)/m if m>0 else None}
+    report={"measurement_stability":stability,"fps_metric_source":"ReShade present callback intervals; not guaranteed rendered or display FPS",
+            "capture_quality":{"missing_technique_submissions":int(missing.group(1)) if missing else None,
                                "stop_reason":stop_reason.group(1) if stop_reason else None,
                                "recorded_settings_changed":settings_changed,
                                "last_sample_elapsed_ms":max(elapsed) if elapsed else None},
@@ -1770,7 +1933,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":18,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":19,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1929,6 +2092,18 @@ class Session:
         atomic_write(self.candidate,isolated)
         return original,candidate,isolated,resources
 
+    def profile_local(self,command,seconds,warm,enabled,timeout,on_armed=None):
+        sampler=TelemetryWindow(enabled,warm)
+        def armed():
+            on_armed()
+            sampler.start()
+        if on_armed is None:sampler.start()
+        try:
+            folder=Path(self.local(command,timeout=timeout,on_armed=armed if on_armed is not None else None))
+        finally:
+            telemetry=sampler.finish()
+        return folder,telemetry
+
     def compare(self,job,prepared=None,matrix=None):
         # The canonical shader stays untouched throughout the pair.
         self.check_stop()
@@ -1983,12 +2158,12 @@ class Session:
                     setup_ms=(time.monotonic()-setup_start)*1000
                     print(f"Scene reset confirmed: {label}; warmup {warm} ms; setup {setup_ms:.1f} ms",flush=True)
                 if combined_window:
-                    folder=Path(self.local(f"pair_window {label} {seconds} {warm} {int(bool(scene_hwnd))}",
-                                           timeout=seconds+45,on_armed=reset_window if scene_hwnd else None))
+                    folder,telemetry=self.profile_local(f"pair_window {label} {seconds} {warm} {int(bool(scene_hwnd))}",seconds,warm,case_job.get("telemetry",False),
+                                           timeout=seconds+45,on_armed=reset_window if scene_hwnd else None)
                 else:
                     self.local("pair_select "+label,timeout=15)
                     if scene_hwnd:reset_window()
-                    folder=Path(self.local(f"profile {seconds} {warm}",timeout=seconds+35))
+                    folder,telemetry=self.profile_local(f"profile {seconds} {warm}",seconds,warm,case_job.get("telemetry",False),timeout=seconds+35)
                 report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
                 if scene_hwnd:
                     if workload()!=scene_workload:
@@ -1996,6 +2171,7 @@ class Session:
                     report["scene_reset"]=True
                     report["switch_to_reset_ms"]=setup_ms
                 report["combined_window"]=combined_window
+                report["gpu_telemetry"]=telemetry
                 # ReShade's raw metadata identifies the actual captured effect.
                 meta=raw["session.txt"].decode("utf-8-sig")
                 expected=SHADER if label=="A" else CANDIDATE
@@ -2318,6 +2494,15 @@ class Session:
 
     def execute(self,job):
         self.check_stop()
+        if job["op"]=="gpu_telemetry":
+            if self.benchmark is None or self.colourspace is not None:raise BridgeError("GPU telemetry requires locally authorized benchmark mode")
+            sampler=TelemetryWindow(True)
+            sampler.start()
+            try:
+                self.stop_event.wait(1.2)
+                self.check_stop()
+            finally:report=sampler.finish()
+            return {"status":"ok","gpu_telemetry":report}
         if job["op"]=="test_plan":return self.test_plan(job)
         if job["op"]=="capture":return self.capture_frame(job)
         if job["op"]=="test_matrix":return self.test_matrix(job)
@@ -2758,9 +2943,10 @@ class Session:
             if generic_profile:
                 target=job["target"]
                 profile_cmd=f"profile_target {encode_control_name(target['effect'])} {encode_control_name(target['technique'])} {seconds} {warm}"
-            folder=Path(self.local(profile_cmd,timeout=seconds+35))
+            folder,telemetry=self.profile_local(profile_cmd,seconds,warm,job.get("telemetry",False),timeout=seconds+35)
             tech_status=self.local("status",timeout=10)
             report,compact,raw=profile_report(folder,Path(os.environ["LOCALAPPDATA"])/"X36Profiler")
+            report["gpu_telemetry"]=telemetry
             if report["valid_without_overlay"]==0:
                 raise BridgeError("No valid gameplay timing samples")
             validate_capture_quality(report,seconds,scene_workload,fps_only=fps_mode)
@@ -2856,7 +3042,7 @@ class Session:
                     result["error_code"]="RESTORATION_FAILED" if isinstance(e,RestorationError) else "OPERATION_FAILED"
                     if isinstance(e,RestorationError):result["requires_local_inspection"]=True
                     print("Job failed:",result["message"],flush=True)
-                if job["op"] not in ("status","diagnostics","logs","benchmark_capabilities","finish"):
+                if job["op"] not in ("status","diagnostics","logs","benchmark_capabilities","gpu_telemetry","finish"):
                     try:result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
                     except (BridgeError,OSError,ValueError):
                         result["job_diagnostics"]={"available":False,"message":"Job diagnostics could not be collected"}
@@ -2935,6 +3121,19 @@ class Session:
 def self_test():
     from types import SimpleNamespace
     sid="a"*32
+    assert validate_job({"session":sid,"id":1,"op":"gpu_telemetry"},sid,0)
+    tjob={"session":sid,"id":1,"op":"test","telemetry":True}
+    assert validate_job(tjob,sid,0)==tjob
+    assert matrix_jobs(tjob|{"op":"test_matrix","cases":[{},{"telemetry":False}]})[1][1]["telemetry"] is False
+    try:validate_job(tjob|{"telemetry":1},sid,0)
+    except BridgeError:pass
+    else:raise AssertionError("Invalid telemetry flag accepted")
+    ts=telemetry_summary([{"graphics_clock_mhz":v,"clock_event_mask":m} for v,m in [(2500,0),(2500,8),(2200,32)]])
+    assert ts["metrics"]["graphics_clock_mhz"]["median"]==2500 and ts["clock_event_mask_union"]==40 and len(ts["warnings"])==3
+    assert TelemetryWindow(False).finish()=={"requested":False}
+    absent=TelemetryWindow(True,reader_factory=lambda:SimpleNamespace(name=None,reason="unavailable",close=lambda:None))
+    absent.start();absent.worker.join(2)
+    assert absent.finish()["reason"]=="unavailable"
     plan={"session":sid,"id":1,"op":"test_plan","steps":[
         {"name":"DLAA","config":{"dlss":"dlaa"},"job":{"op":"fps","seconds":5}},
         {"name":"night","config":{"lighting":"night"},"job":{"op":"test_matrix","cases":[{},{}]}},
