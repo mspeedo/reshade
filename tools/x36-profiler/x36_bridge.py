@@ -2964,8 +2964,6 @@ class Session:
             state=benchmark_read_state(hwnd)
             if state.get("inspection_zoom") or state.get("gpu_profile") or state.get("hdr_stats"):
                 raise BridgeError("Disable benchmark diagnostics and inspection zoom before capture")
-            if "effects_enabled" not in self.local("status",timeout=10).split():
-                raise BridgeError("Benchmark capture requires globally enabled ReShade effects; disable individual techniques for bypass")
             if job.get("reset",True):self.reset_benchmark_scene(hwnd)
             deadline=time.monotonic()+warm/1000
             while time.monotonic()<deadline:
@@ -3004,8 +3002,11 @@ class Session:
                     raise RestorationError("Capture settings restoration not verified; session requires recovery") from exc
         meta=capture_metadata(folder,self.benchmark_capture_root)
         if meta["mode"]!=stage:raise BridgeError("Capture stage mismatch")
+        marker=folder/"bypass.txt"
+        bypass=marker.is_file()
+        if bypass and bounded_read(check_local(marker),16)!=b"1":raise BridgeError("Invalid bypass capture marker")
         result={"status":"ok","metadata":meta,"scene_reset":job.get("reset",True),"warmup_ms":warm,
-                "same_frame":stage==3,"benchmark_pid":self.child.pid,"capture_provider":"benchmark_addon_v1","captures":{}}
+                "same_frame":stage==3,"benchmark_pid":self.child.pid,"capture_provider":"benchmark_addon_v1","bypass":bypass,"captures":{}}
         base=Session.result_root(self,job)
         for bit,name in ((1,"before"),(2,"after")):
             if not stage&bit:continue
@@ -3028,6 +3029,8 @@ class Session:
             elif transfer=="raw":
                 entry["native"]=upload_capture_payload(self.box,base+name+(".hdrraw" if hdr is not None else ".raw"),hdr if hdr is not None else data,True)
             result["captures"][name]=entry
+        if bypass and stage==3 and result["captures"]["before"]["raw_sha256"]!=result["captures"]["after"]["raw_sha256"]:
+            raise BridgeError("Bypass capture stages differ")
         return result
 
     def test_matrix(self,job):
