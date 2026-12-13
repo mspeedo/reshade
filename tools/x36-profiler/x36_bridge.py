@@ -449,7 +449,7 @@ def validate_job(obj, session, last):
     return obj
 
 # All executable paths are chosen locally, never by a mailbox job.
-BENCH_OPS = {"benchmark_status","benchmark_start","benchmark_close","benchmark_restart",
+BENCH_OPS = {"benchmark_capabilities","benchmark_status","benchmark_start","benchmark_close","benchmark_restart",
              "benchmark_reset","benchmark_set"}
 # Existing host IPC enum encoding, not launch-time validation.
 BENCH_LIVE_ENUMS = {"camera": ("pan","static"), "lighting": ("sunset","daylight","night")}
@@ -553,6 +553,72 @@ def benchmark_argv(config):
     if not config.get("artifact_stress",False):result.append("--no-artifact-stress")
     if config.get("extra_args"):result.extend(config["extra_args"])
     return result
+
+BENCH_CAPABILITIES_MARKER=b"QDOLED_BENCH_CAPABILITIES_V1"
+BENCH_CAPABILITIES_LIMIT=128*1024
+
+def benchmark_supports_manifest(path):
+    # Older hosts ignore unknown arguments and start rendering. Never probe
+    # them by launching --capabilities without the embedded opt-in marker.
+    with check_local(path).open("rb") as f:
+        overlap=b""
+        while True:
+            block=f.read(1024*1024)
+            if not block:return False
+            data=overlap+block
+            if BENCH_CAPABILITIES_MARKER in data:return True
+            overlap=data[-(len(BENCH_CAPABILITIES_MARKER)-1):]
+
+def parse_benchmark_manifest(data):
+    if len(data)>BENCH_CAPABILITIES_LIMIT:
+        raise BridgeError("Benchmark capability manifest exceeds transport limit")
+    try:
+        manifest=json.loads(data)
+        if not isinstance(manifest,dict) or manifest.get("schema")!=1 or manifest.get("protocol")!=BENCH_CAPABILITIES_MARKER.decode() or manifest.get("application")!="QDOLEDShaderBenchHost":
+            raise ValueError()
+        options=manifest.get("options")
+        if not isinstance(options,list) or not options or len(options)>512:
+            raise ValueError()
+        seen=set()
+        for option in options:
+            if not isinstance(option,dict):raise ValueError()
+            flag=option.get("flag")
+            if not isinstance(flag,str) or not re.fullmatch(r"--[A-Za-z][A-Za-z0-9_-]*",flag) or flag in seen:
+                raise ValueError()
+            seen.add(flag)
+            if type(option.get("available_in_build")) is not bool:raise ValueError()
+        if "--capabilities" not in seen:raise ValueError()
+        # This is static executable metadata, not permission to run arbitrary
+        # operations or proof that GPU features are active.
+        return manifest
+    except (ValueError,TypeError,UnicodeError):
+        raise BridgeError("Invalid benchmark capability manifest") from None
+
+def query_benchmark_manifest(exe):
+    exe=check_local(exe)
+    if not benchmark_supports_manifest(exe):
+        return {"available":False,"reason":"Installed benchmark predates capability discovery"}
+    import tempfile
+    import ctypes
+    env={k:v for k,v in os.environ.items() if k.upper()!="X36_BRIDGE_TOKEN"}
+    kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+    set_dir=kernel.SetDllDirectoryW
+    set_dir.argtypes=[ctypes.c_wchar_p];set_dir.restype=ctypes.c_int
+    frozen=getattr(sys,"frozen",False)
+    with tempfile.TemporaryFile() as output:
+        if frozen and not set_dir(None):raise BridgeError("Cannot reset child DLL search path")
+        try:
+            proc=subprocess.run([str(exe),"--capabilities"],cwd=str(exe.parent),env=env,
+                                stdin=subprocess.DEVNULL,stdout=output,stderr=subprocess.DEVNULL,
+                                shell=False,timeout=8,creationflags=subprocess.CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            raise BridgeError("Benchmark capability query timed out") from None
+        finally:
+            if frozen:set_dir(sys._MEIPASS)
+        if proc.returncode!=0:raise BridgeError("Benchmark capability query failed")
+        output.seek(0)
+        data=output.read(BENCH_CAPABILITIES_LIMIT+1)
+    return {"available":True,"manifest":parse_benchmark_manifest(data)}
 
 def benchmark_window(pid):
     import ctypes as c
@@ -997,6 +1063,8 @@ class Session:
         if shader is not None and not self.log_directories:self.log_directories.extend(list(shader.parents)[:5])
         if log_path is not None and log_path.parent not in self.log_directories:self.log_directories.append(log_path.parent)
         self.benchmark=benchmark
+        self.benchmark_manifest_cache=None
+        self.benchmark_manifest_signature=None
         self.benchmark_launch_generation=0
         self.benchmark_last_exit=None
         self.last_job_diagnostics=None
@@ -1098,10 +1166,24 @@ class Session:
             self.stop_event.wait(.05)
         raise BridgeError("Scene reset was not consumed by render loop")
 
+    def benchmark_capabilities(self):
+        if self.benchmark is None:raise BridgeError("Benchmark mode was not authorized locally")
+        path=check_local(self.benchmark)
+        st=path.stat()
+        signature=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
+        if signature!=self.benchmark_manifest_signature:
+            self.benchmark_manifest_cache=query_benchmark_manifest(path)
+            self.benchmark_manifest_signature=signature
+        return {"status":"ok",**self.benchmark_manifest_cache}
+
     def benchmark_execute(self,job,staged=False):
         if self.benchmark is None:
             raise BridgeError("Benchmark mode was not authorized locally")
         op=job["op"]
+        if op=="benchmark_capabilities":
+            result=self.benchmark_capabilities()
+            self.box.put("benchmark-capabilities.json",json_bytes({"session":self.session,**result}))
+            return result
         config=job.get("config",{})
         if op=="benchmark_close":
             self.close_benchmark_and_restore()
@@ -1274,6 +1356,12 @@ class Session:
         self.heartbeat_thread=threading.Thread(target=self.heartbeat,daemon=True);self.heartbeat_thread.start()
         # The mailbox is usable even if no effect runtime or compiled shader exists.
         self.publish("ready",0,addon_connected=False)
+        if self.benchmark is not None:
+            try:
+                manifest=self.benchmark_capabilities()
+                self.box.put("benchmark-capabilities.json",json_bytes({"session":self.session,**manifest}))
+            except (BridgeError,OSError):
+                self.box.put("benchmark-capabilities.json",json_bytes({"session":self.session,"available":False,"reason":"Benchmark capability query failed"}))
         self.diagnostics()
         print("Session:",self.session,flush=True)
         print("Tell ChatGPT the mailbox repository and session ID.",flush=True)
@@ -1370,7 +1458,7 @@ class Session:
         self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
                          "shader_sha256":self.current_hash,
-                         "bridge_protocol":12,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
+                         "bridge_protocol":13,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
                          "flexible_benchmark_config":True,"control_only":self.control_only,
                           "colourspace_measurement":self.colourspace is not None,
@@ -1378,6 +1466,7 @@ class Session:
                           "colourspace_restart_enabled":bool(self.colourspace and self.colourspace.get("auto_restart")),
                           "colourspace_connected":bool(self.colourspace_client and self.colourspace_client.sock is not None),
                          "benchmark_control":self.benchmark is not None,
+                         "benchmark_capabilities_path":PREFIX+"/benchmark-capabilities.json" if self.benchmark is not None else None,
                          "benchmark_phase_sync":False,
                          "benchmark_scene_reset":self.benchmark is not None,
                          "benchmark_auto_close":False,
@@ -2215,7 +2304,7 @@ class Session:
                     # Report only controlled error messages; never expose local filesystem paths.
                     result={"status":"error","message":str(e) if isinstance(e,BridgeError) else type(e).__name__,**self.diagnostics()}
                     print("Job failed:",result["message"],flush=True)
-                if job["op"] not in ("status","diagnostics","logs","finish"):
+                if job["op"] not in ("status","diagnostics","logs","benchmark_capabilities","finish"):
                     try:result["job_diagnostics"]=self.job_diagnostics(job,checkpoint)
                     except (BridgeError,OSError,ValueError):
                         result["job_diagnostics"]={"available":False,"message":"Job diagnostics could not be collected"}
@@ -2411,6 +2500,19 @@ def self_test():
         payload,counts,preview,truncated=diagnostic_payload(records)
         assert counts=={"error":0,"warning":1,"info":0} and not truncated and preview[0]["level"]=="warning"
     assert validate_job({"session":sid,"id":2,"op":"logs"},sid,1)
+    cap_job={"session":sid,"id":2,"op":"benchmark_capabilities"}
+    assert validate_job(cap_job,sid,1)==cap_job
+    manifest={"schema":1,"protocol":"QDOLED_BENCH_CAPABILITIES_V1","application":"QDOLEDShaderBenchHost","options":[{"flag":"--capabilities","available_in_build":True},{"flag":"--future-feature","available_in_build":True}]}
+    assert parse_benchmark_manifest(json_bytes(manifest))==manifest
+    for bad in (manifest|{"schema":999},manifest|{"options":[]},manifest|{"options":manifest["options"]*2}):
+        try:parse_benchmark_manifest(json_bytes(bad))
+        except BridgeError:pass
+        else:raise AssertionError("Invalid manifest accepted")
+    with tempfile.TemporaryDirectory() as td:
+        exe=Path(td)/"BenchmarkHost12.exe";exe.write_bytes(b"old executable")
+        assert not benchmark_supports_manifest(exe)
+        exe.write_bytes(b"x"*(1024*1024-5)+BENCH_CAPABILITIES_MARKER)
+        assert benchmark_supports_manifest(exe)
     assert validate_job({"session":sid,"id":2,"op":"reload","shader_commit":"b"*40},sid,1)
     assert validate_job({"session":sid,"id":2,"op":"diagnostics"},sid,1)
     sample='"Game.exe","42","Console","1","1 K"\n"game.EXE","43","Console","1","1 K"\n"OtherGame.exe","99","Console","1","1 K"\n"Game.exe","invalid"'
