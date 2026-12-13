@@ -1018,3 +1018,51 @@ persistent config/preset mutation, recursive plans or automatic continuation
 after a failed capture. Cancellation through local stop still applies.
 This increment does not implement a persistent upload outbox or remote
 cancellation; failed network publication can still require manual recovery.
+
+
+## GPU telemetry and measurement stability (protocol 19)
+
+GPU monitoring is optional. Add `"telemetry":true` to a test, fps, profile,
+compare or test_matrix request. A matrix-level flag is inherited by each
+case, with optional per-case override. Test plans use the same nested fields.
+The default is false: the original profiler timing path runs without NVML
+sampling. To request an independent device snapshot in benchmark mode:
+
+```json
+{"session":"SESSION","id":41,"op":"gpu_telemetry"}
+```
+
+The Python bridge loads read-only NVML functions from the locally installed
+NVIDIA driver in standard Windows driver directories. No new driver, Python
+dependency, GPU clock setting, privileged operation or remote DLL selection
+is required. Telemetry is best effort; missing NVML or unsupported counters
+do not cause an otherwise valid measurement to fail. The implementation
+selects a device only if exactly one GPU is visible to NVML. It does not yet
+match the active ReShade/DXGI adapter by LUID, so adapter identity is explicitly
+marked unverified. Device-wide measurements include other GPU activity.
+
+With telemetry enabled, a low-frequency worker samples approximately once
+per second after the requested warmup; for combined pair windows its origin
+is the acknowledged scene reset. The observation interval is approximate
+rather than GPU-frame-synchronized. Each report includes available raw
+samples and summary statistics for graphics/SM/memory clock, temperature,
+power, P-state, GPU and memory utilization, VRAM and clock event masks.
+Raw device identifiers and process lists are not uploaded. No telemetry
+network requests occur during a capture.
+
+Clock range above 5%, thermal/power/slowdown events, and A/B clock median
+differences or baseline drift above 3% are advisory warnings, not automatic
+measurement rejection. A/B aggregates include the clock comparison for
+each candidate and adjacent baselines when samples are available. These
+heuristics are not significance tests or clock normalization. In addition,
+all profiling results (even with NVML disabled) include first/second-half
+median drift and median absolute deviation for valid technique timings and
+ReShade callback intervals where sufficient samples exist. Keep telemetry
+mode identical for all variants; use telemetry-disabled confirmation runs
+when evaluating very small performance changes.
+
+The legacy FPS statistics are explicitly labeled as ReShade present callback
+interval statistics. They are not guaranteed to be actual rendered or
+display-presented FPS under DLSS/FG. Native rendered/display FPS counters,
+continuous FG state monitoring, multi-GPU adapter matching and adaptive
+precision-driven comparison rounds are not included in this increment.
