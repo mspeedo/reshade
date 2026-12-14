@@ -2389,12 +2389,14 @@ class Session:
     def reload_benchmark(self):
         # Only the owned host may be restarted. Keep staged bytes and the
         # exact launch arguments, and never retry cancellation or scope errors.
-        if "benchmark_reload_v2" not in self.local("status",timeout=10).split():
-            return self.local("reload")
+        has_v2="benchmark_reload_v2" in self.local("status",timeout=10).split()
         try:
-            return self.local("reload_benchmark",timeout=70)
+            return self.local("reload_benchmark" if has_v2 else "reload",timeout=70)
         except BridgeError as exc:
-            if str(exc) not in {"reload_benchmark: "+r for r in self.RELOAD_FAILURES}:raise
+            allowed=({"reload_benchmark: "+r for r in self.RELOAD_FAILURES} if has_v2
+                     else {"reload: Reload finished but target missing or disabled; inspect compiler diagnostics",
+                           "reload: Local operation timed out"})
+            if str(exc) not in allowed:raise
             reason=str(exc)
         self.check_stop()
         if sha(bounded_read(self.shader,MAX_SHADER))!=self.current_hash:raise BridgeError("Shader changed outside bridge")
@@ -3736,6 +3738,13 @@ def self_test():
         except BridgeError:pass
         else:raise AssertionError("Unsafe automatic retry")
         assert len(restarted)==2
+        def legacy_reload_stub(cmd,timeout):
+            if cmd=="status":return "technique_found effects_enabled technique_enabled"
+            assert cmd=="reload"
+            raise BridgeError("reload: Reload finished but target missing or disabled; inspect compiler diagnostics")
+        host.local=legacy_reload_stub
+        assert "recovered" in Session.reload_benchmark(host)
+        assert len(restarted)==4
     events.clear();fake.benchmark_config=dict(BENCH_DEFAULTS)
     def failing_plan(job):
         if job["op"]=="test_matrix":raise BridgeError("mock failed capture")

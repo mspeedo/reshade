@@ -1185,6 +1185,8 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             c.deadline=now+std::chrono::seconds(c.profileSeconds+30);return;
         }
         if(c.action=="shutdown_reload") {
+            const int state=bridgeConfig?bridgeConfig(rt,3,nullptr,nullptr,nullptr):1;
+            if(state==4){c.warmup=now+std::chrono::seconds(3);c.renderSeen=false;return;}
             if(c.reloadSeen&&(c.renderSeen||now>=c.warmup)) {
                 auto tech=rt->find_technique(TargetEffect,TargetTechnique);
                 const bool ok=tech.handle&&restoreSettings(rt,c);
@@ -1242,19 +1244,21 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
             respond(c,false,c.action=="reload"?(c.reloadSeen?"Reload render unconfirmed":"Reload completion timeout"):"Local operation timed out");return;
         }
         if(c.action=="measurement_reload_idle") {
+            const int state=bridgeConfig?bridgeConfig(rt,3,nullptr,nullptr,nullptr):1;
+            if(state==4)return;
             if(c.reloadSeen&&restoreMeasurementIdle(rt,c)){
                 respond(c,true,"Target reloaded with all techniques disabled");return;
             }
             return;
         }
         if(c.action=="reload") {
-            if(c.reloadSeen&&c.renderSeen){
+            if(!c.reloadSeen)return;
+            const int state=bridgeConfig?bridgeConfig(rt,3,nullptr,nullptr,nullptr):1;
+            if(state==4){c.warmup=now+std::chrono::seconds(3);c.renderSeen=false;return;}
+            if(c.renderSeen){
                 respond(c,true,c.cleanRetry?"Target rendered after clean retry":
                     c.attemptedEnable?"Target rendered after reactivation":"Target reloaded and rendered");return;
             }
-            if(!c.reloadSeen)return;
-            const int state=bridgeConfig?bridgeConfig(rt,3,nullptr,nullptr,nullptr):1;
-            if(state==4)return;
             const auto tech=rt->find_technique(TargetEffect,TargetTechnique);
             if(!rt->get_effects_state()){respond(c,false,"Reload global effects disabled");return;}
             if(c.benchmarkReload&&tech.handle&&state==1&&!rt->get_technique_state(tech)&&!c.attemptedEnable){
@@ -1270,6 +1274,7 @@ static void controlTick(effect_runtime* rt,State& s,Clock::time_point now) {
                 if(retry==6){respond(c,false,"Save or discard unsaved preset changes first");return;}
                 if(retry==2||retry==7){
                     c.cleanRetry=true;c.reloadSeen=false;c.renderSeen=false;c.attemptedEnable=false;
+                    c.warmup=now+std::chrono::seconds(3);c.deadline=now+std::chrono::seconds(60);
                     return;
                 }
             }
@@ -1719,7 +1724,8 @@ static void reload(effect_runtime* rt) {
     if(s->control.pair&&!s->control.pairPreparing)s->control.pairInvalid=true;
     if(s->control.action=="reload"||s->control.action=="shutdown_reload"||s->control.action=="pair_load"||s->control.action=="measurement_reload_idle"){
         s->control.reloadSeen=true;
-        s->control.warmup=Clock::now()+std::chrono::seconds(3);
+        s->control.renderSeen=false;
+        s->control.warmup=Clock::now()+std::chrono::seconds(bridgeConfig?3:15);
     }
 }
 static bool overlay(effect_runtime* rt,bool open,input_source) {
