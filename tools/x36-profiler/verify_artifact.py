@@ -11,6 +11,11 @@ def main():
     url='https://api.github.com/repos/mspeedo/reshade/actions/'
     def api(path):
         return json.loads(deploy.read_url(url+path,token,8*2**20,lambda:None))
+    import bridge_update
+    run,lookup=bridge_update.latest(token,lambda:None)
+    exe=bridge_update.fetch(run,lookup,token,lambda:None)
+    assert exe.startswith(b'MZ')
+    print('Verified controller from trusted workflow run',run['id'])
     runs=api('runs?branch=feat%2Fbridge-deploy&status=success&event=push&per_page=5')
     for run in runs['workflow_runs']:
         for a in api('runs/%d/artifacts'%run['id'])['artifacts']:

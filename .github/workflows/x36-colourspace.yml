@@ -25,7 +25,7 @@ jobs:
         run: |
           python -m py_compile x36_bridge.py colourspace_measure.py test_colourspace_measure.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m unittest -v test_colourspace_measure test_deploy
+          python -m unittest -v test_colourspace_measure test_deploy test_update
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python x36_bridge.py --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -57,13 +57,16 @@ jobs:
         run: |
           python -m pip install pyinstaller==6.11.1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "RUN = $env:GITHUB_RUN_NUMBER`nREVISION = '$env:GITHUB_SHA'" | Set-Content -Encoding ascii tools/x36-profiler/bridge_build.py
           python -m PyInstaller --onefile --name X36Bridge --distpath dist tools/x36-profiler/x36_bridge.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dist/X36Bridge.exe --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item tools/x36-profiler/COLOURSPACE.md dist/README-COLOURSPACE.md
           Copy-Item tools/x36-profiler/BRIDGE.md dist/README-BRIDGE.md
-          Copy-Item tools/x36-profiler/deploy.py,tools/x36-profiler/warp_report.py,tools/x36-profiler/Start-BenchmarkDeploy.bat dist/
+          python tools/x36-profiler/check_bridge_update.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item tools/x36-profiler/bridge_update.py,tools/x36-profiler/bridge_build.py,tools/x36-profiler/deploy.py,tools/x36-profiler/warp_report.py,tools/x36-profiler/Start-BenchmarkDeploy.bat dist/
           Copy-Item tools/x36-profiler/x36_bridge.py,tools/x36-profiler/colourspace_measure.py,tools/x36-profiler/test_colourspace_measure.py,tools/x36-profiler/analyze_profile.py,tools/x36-profiler/Start-X36Bridge.bat dist/
           if (Test-Path tools/x36-profiler/bridge_agent.py) {
             Copy-Item tools/x36-profiler/bridge_agent.py dist/

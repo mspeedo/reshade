@@ -2,6 +2,20 @@
 
 Launch a temporary session only when needed. Normal sessions control ReShade and X36. Benchmark sessions control the locally chosen host. Only explicit deployment mode can install persistent updates. There is no shell or remote directory browser.
 
+## Controller self-update (protocol 25)
+
+Start Start-BenchmarkDeploy.bat beside X36Bridge.exe and EOTF_Boost_X36.fx. The BAT creates X36Launcher.exe from the first installed controller. This stable local supervisor stays open while the controller restarts. Allow Actions read access in mspeedo/reshade. Direct X36Bridge.exe launches retain the previous behavior with self-update off.
+
+Check bridge_update_enabled, bridge_build and bridge_run in status. With the normal session and id fields, submit
+
+    {"op":"bridge_update"}
+
+An optional commit field pins the expected latest successful SHA. The channel is fixed to owner pushes on mspeedo/reshade, branch feat/bridge-deploy, workflow x36-colourspace.yml, artifact X36-Deploy-Bridge-win64. A matching or older run returns already_current. The ordinary deploy operation cannot replace the controller. No background polling or changes to the benchmark binaries are involved.
+
+An update first verifies the GitHub archive digest. Wait for the staged result, then rediscover status and protocol with the new session ID. Do not queue more work in the previous session. Confirm bridge_update_result.state is updated and bridge_build matches the staged commit. The controller exits after cleanup, and the launcher verifies the installed build identity and self-test. A bridge-managed benchmark that was running restarts with its saved launch configuration. Temporary shader overrides and live scene progress do not carry across. Session expiry is unchanged.
+
+If startup fails before readiness, the launcher restores X36Bridge.previous and tries the previous controller once (rolled_back). If the machine loses power during activation, run the BAT again to recover. If startup hangs, stop the launcher and bridge before restarting the BAT. The launcher never overwrites an unrelated local change during recovery. Use the private mailbox only with trusted operators.
+
 ## Deployment and Frame Warp (protocol 24)
 
 For an existing benchmark installation with the X36 profiler and bridge DLL, put X36Bridge.exe and Start-BenchmarkDeploy.bat beside the active EOTF_Boost_X36.fx. Close the benchmark. Run the BAT there or pass the absolute BenchmarkHost12.exe path as the first argument. It checks the parent and grandparent directories. The default proxy is dxgi.dll. For other installations use the usual benchmark command below with --deploy and --proxy d3d12.dll or --proxy ReShade64.dll. Stop with Q or Ctrl+C.

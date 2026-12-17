@@ -11,10 +11,10 @@ if not defined X36_BRIDGE_TOKEN if not defined MAIL if exist token.txt set "MAIL
 set "READ="
 if exist actions-token.txt set "READ=--actions-token-file actions-token.txt"
 echo Only use with your private mailbox. Allows installation of trusted benchmark builds.
-if not defined MAIL if not defined X36_BRIDGE_TOKEN goto prompt
-X36Bridge.exe --repo mspeedo/x36-bridge-mailbox --benchmark "%HOST%" --deploy --minutes 60 %MAIL% %READ% --yes
-goto done
-:prompt
-X36Bridge.exe --repo mspeedo/x36-bridge-mailbox --benchmark "%HOST%" --deploy --minutes 60 %READ%
-:done
+echo Remote bridge updates enabled from mspeedo/reshade feat/bridge-deploy.
+if not exist X36Launcher.exe (
+    copy /b X36Bridge.exe X36Launcher.exe >nul
+    if errorlevel 1 exit /b 1
+)
+X36Launcher.exe --supervise --repo mspeedo/x36-bridge-mailbox --benchmark "%HOST%" --deploy --minutes 60 %MAIL% %READ% --yes
 if errorlevel 1 pause

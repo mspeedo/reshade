@@ -24,7 +24,7 @@ import threading
 import urllib.error
 import urllib.request
 import colourspace_measure
-import deploy, warp_report, zipfile
+import deploy, warp_report, zipfile, bridge_update
 
 SOURCE = "mspeedo/QD-OLED-APL-FIXER"
 SHADER = "EOTF_Boost_X36.fx"
@@ -643,7 +643,7 @@ def plan_steps(job):
         result.append((name,config,preprocessor,sub))
     return result
 
-BRIDGE_PROTOCOL=24
+BRIDGE_PROTOCOL=25
 
 def operation_manifest():
     """JSON Schema describes job shape; the native validators remain authoritative."""
@@ -688,6 +688,7 @@ def operation_manifest():
         "finish":"Close the locally authorized session.","protocol_discover":"Discover bridge operation schemas.",
         "reshade_capabilities":"Discover connected runtime capabilities and native benchmark capture readiness."
     }.items():add(op,desc,scope="session")
+    add("bridge_update","Update X36Bridge from the latest successful trusted bridge build. Optional commit is a pin.",{"commit":commit},scope="benchmark",persistent=True)
     add("deploy","Install verified GitHub build or pinned shader files.",{"repo":enum(deploy.REPOS),"artifact":integer(1,2**63-1),"commit":commit,"files":array(name,24,1)},("repo","commit","files"),scope="benchmark",persistent=True)
     add("deploy_rollback","Restore previous deployment.",scope="benchmark",persistent=True)
     add("framewarp_test","Measure in-band camera timing.",{"config":config,"seconds":integer(1,30),"warmup_ms":integer(0,10000),"enabled":boolean,"advance":integer(10,100),"cap_ms":integer(0,17),"raw":boolean},scope="benchmark")
@@ -778,6 +779,11 @@ def validate_job(obj, session, last):
         return obj
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
+    if op=="bridge_update":
+        if set(obj)-{"session","id","op","commit"} or ("commit" in obj and
+              (type(obj["commit"]) is not str or not re.fullmatch("[0-9a-f]{40}",obj["commit"]))):
+            raise BridgeError("Only an optional full commit SHA can be supplied for bridge updates")
+        return obj
     if op in ("deploy","deploy_rollback"):
         deploy.validate(obj)
         return obj
@@ -1828,6 +1834,10 @@ def diagnostic_payload(records,local_paths=(),secrets_to_hide=()):
 
 class Session:
     def __init__(self,box,shader,pid,minutes,log_path,recover_original=False,benchmark=None,log_explicit=False):
+        self.update_root=None
+        self.update_info=None
+        self.update_after_close=False
+        self.cleanup_ok=False
         self.installer=None
         self.box,self.shader,self.pid=box,shader,pid
         self.control_only=shader is None
@@ -2150,9 +2160,10 @@ class Session:
         self.box.outbox=ResultOutbox(self.root/"outbox"/scope)
         self.flush_results()
         # The mailbox is usable even if no effect runtime or compiled shader exists.
-        self.publish("ready",0,addon_connected=False)
+        if not self.update_info:self.publish("ready",0,addon_connected=False)
         try:self.box.put("protocol.json",json_bytes(operation_manifest()|{"session":self.session}))
-        except (BridgeError,OSError):pass
+        except (BridgeError,OSError):
+            if self.update_info:raise
         if self.benchmark is not None:
             try:
                 manifest=self.benchmark_capabilities()
@@ -2161,6 +2172,17 @@ class Session:
                 try:self.box.put("benchmark-capabilities.json",json_bytes({"session":self.session,"available":False,"reason":"Benchmark capability query failed"}))
                 except BridgeError:pass
         self.diagnostics()
+        if self.update_info:
+            config=self.update_info.pop("config")
+            if config is not None:
+                validate_benchmark_config(config)
+                self.benchmark_config=config
+                self.benchmark_execute({"op":"benchmark_start"},staged=True)
+                self.verify_launch()
+            self.check_stop()
+            if not self.publish("ready",0,addon_connected=self.benchmark_running()):
+                raise BridgeError("Cannot confirm bridge online")
+            atomic_write(self.update_root/"ready",self.session.encode())
         print("Session:",self.session,flush=True)
         print("Tell ChatGPT the mailbox repository and session ID.",flush=True)
         if self.benchmark is not None:print("Benchmark control enabled; the benchmark may be stopped.",flush=True)
@@ -2293,6 +2315,9 @@ class Session:
     def publish(self,state,jid,**extra):
         try:self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
+                         "bridge_update_enabled":getattr(self,"update_root",None) is not None,
+                         "bridge_build":bridge_update.REVISION,"bridge_run":bridge_update.RUN,
+                         "bridge_update_result":getattr(self,"update_info",None),
                          "deployment_enabled":bool(getattr(self,"installer",None)),
                          "shader_sha256":self.current_hash,
                          "bridge_protocol":BRIDGE_PROTOCOL,"protocol_manifest":PREFIX+"/protocol.json","queued_jobs":True,"remote_benchmark_cancellation":True,"durable_result_outbox":True,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"capture_provider":"benchmark_addon_v1","transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
@@ -2314,6 +2339,8 @@ class Session:
                          "benchmark_candidate_prelaunch":self.benchmark is not None,**extra})
         except (BridgeError,OSError):
             print("Mailbox status publication deferred.",flush=True)
+            return False
+        return True
     # Only known, static profiler reasons may leave the machine; never
     # forward arbitrary response text, paths or environment data.
     LOCAL_ERRORS = ("Clear temporary preprocessor definitions before configuration changes","Matching runtime compile/preset ABI required","Restore temporary ReShade overrides before compile or preset operations","Invalid compile/preset request","Invalid compile/preset response","Current preset unavailable","Compile/preset catalog too large","Clear temporary preprocessor definitions before preset changes","Clear temporary preprocessor definitions before comparison","Compilation failed; previous saved state restored","Compilation failed; restoration not verified","Saved definitions restored but compilation failed","Compile/preset reload or restoration timed out","Profile state snapshot unavailable","Invalid generic profile request","Requested technique must be loaded and enabled","Profile target changed during capture","Capture timed out or overlay opened","Runtime capture could not be armed","Runtime frame capture failed or unsupported format","Runtime frame capture write failed","Runtime frame capture unavailable","Job scope changed unexpectedly","Cannot begin job scope","Job scope restoration not verified","Cancelled by scope cleanup","Matching generic runtime configuration ABI required","Configuration outside authorized runtime scope","Matching runtime cache cleanup ABI required","Matching runtime configuration ABI required","Restore temporary ReShade overrides before configuration changes","ReShade runtime is busy","Save or discard unsaved preset changes first","Unsupported ReShade configuration setting or value","ReShade config saved but effect compilation failed","ReShade config saved but reload timed out","ReShade control unavailable during comparison or measurement","Invalid ReShade control request","ReShade technique not found","ReShade uniform not found or not editable","ReShade uniform type or shape mismatch","ReShade control readback mismatch","ReShade catalog response too large","Local lease ended","Cancelled by local shutdown","Pair restoration not confirmed; restart game or reload ReShade","Some original settings could not be restored","Cancelled by pair cleanup","Baseline restoration not verified","Pair preparation/switch timed out; inspect diagnostics and effect loading settings","Pair requires matching scalar uniform schemas, synchronized settings and only X36 enabled","Baseline reactivation failed","Pair verification failed","Pair changed or reloaded unexpectedly","Original file restored; reload/render or settings could not be verified","Shutdown reload timed out","Local operation timed out","Reload finished but target missing or disabled; inspect compiler diagnostics","Target effect not ready","Comparison invalidated by reload or settings change","Profiler did not save valid logs","Profiler is busy","Disable Performance Mode and SkipLoadingDisabledEffects, enable only X36 and use equal effective preprocessor definitions","Pair invalid or technique switch failed","Pair invalidated","Original settings not fully restored","Job settings not fully restored","Job settings already active","Missing numeric value","Setting not allowed","Setting missing","No settings","Setting readback mismatch","Invalid capture duration or warmup","Enable X36 effect first; comparison must remain valid","Unknown operation")
@@ -3022,6 +3049,13 @@ class Session:
 
     def execute(self,job):
         self.check_stop()
+        if job["op"]=="bridge_update":
+            if self.benchmark is None or not self.installer or not self.update_root:
+                raise BridgeError("Start the benchmark deployment launcher to enable bridge updates")
+            try:return bridge_update.stage(self,job,atomic_write)
+            except (StopRequested,JobCancelled):raise
+            except Exception as e:
+                raise BridgeError(str(e) if type(e)==ValueError else "Bridge update check failed. Current session unchanged") from None
         if job["op"] in ("deploy","deploy_rollback"):return self.install_build(job)
         if job["op"] in ("framewarp_test","framewarp_compare"):return self.framewarp(job)
         if job["op"]=="protocol_discover":return {"status":"ok","manifest":operation_manifest()}
@@ -3649,6 +3683,12 @@ class Session:
                 pending=self.flush_results()
                 upload_pending=bool(pending)
                 if self.outbox_upload_failed and self.benchmark_running():self.close_benchmark_and_restore()
+                if job["op"]=="bridge_update" and result.get("update")=="staged":
+                    if not pending:
+                        self.check_stop()
+                        self.update_after_close=True
+                        break
+                    print("Result pending. Retry update after mailbox recovery.",flush=True)
                 if job["op"]=="finish" or result.get("requires_local_inspection"):break
                 self.publish("upload_pending" if pending else "ready",last,result="results/"+self.session+"/"+str(last)+"/result.json",pending_result_files=pending,
                              addon_connected=(self.dir/"ready.txt").exists() and
@@ -3700,6 +3740,7 @@ class Session:
                 if restored and runtime_restored is not False:
                     self.backup.unlink(missing_ok=True)
                     self.journal.unlink(missing_ok=True)
+                    self.cleanup_ok=True
         except Exception:
             print("Automatic restore could not be fully confirmed. Original backup retained.",flush=True)
         finally:
@@ -3726,7 +3767,7 @@ def self_test():
     import tempfile
     sid="a"*32
     manifest=operation_manifest()
-    assert set(manifest["operations"])==CONTROL_OPS|BENCH_OPS|{"deploy","deploy_rollback","framewarp_test","framewarp_compare","status","diagnostics","logs","restore","finish","protocol_discover","reshade_capabilities","reload","test","fps","profile","compare","test_matrix","test_plan","capture","gpu_telemetry","measure","colourspace_restart"}
+    assert set(manifest["operations"])==CONTROL_OPS|BENCH_OPS|{"bridge_update","deploy","deploy_rollback","framewarp_test","framewarp_compare","status","diagnostics","logs","restore","finish","protocol_discover","reshade_capabilities","reload","test","fps","profile","compare","test_matrix","test_plan","capture","gpu_telemetry","measure","colourspace_restart"}
     assert len(json_bytes(manifest))<400000
     assert validate_job({"session":sid,"id":1,"op":"protocol_discover"},sid,0)
     # Runtime discovery must report live benchmark capture readiness, not a
@@ -4414,6 +4455,12 @@ def find_game(name, wait_seconds):
         time.sleep(min(2,max(0,deadline-time.monotonic())))
 
 def main():
+    if sys.argv[1:]==["--bridge-build"]:
+        print(json.dumps({"run":bridge_update.RUN,"commit":bridge_update.REVISION,"handoff":1}))
+        return
+    if sys.argv[1:2]==["--supervise"]:
+        if os.name!="nt" or not getattr(sys,"frozen",False):raise BridgeError("Use the packaged Windows launcher")
+        return bridge_update.supervise(sys.argv[2:],atomic_write,check_local,SessionGuard)
     parser=argparse.ArgumentParser(description="Manual ReShade runtime control and X36 profiling bridge")
     parser.add_argument("--self-test",action="store_true")
     parser.add_argument("--describe-protocol",action="store_true",help="Print machine-readable job schemas and exit")
@@ -4535,6 +4582,19 @@ def main():
     if args.deploy:
         session.installer=deploy.Installer(benchmark,shader,args.proxy,check_local,atomic_write)
         session.actions_token=bounded_read(args.actions_token_file.expanduser().absolute(),8192).decode("utf-8-sig").strip() if args.actions_token_file else os.environ.get("X36_ACTIONS_TOKEN","").strip() or token
+    update_dir=os.environ.pop("X36_UPDATE_ROOT","")
+    handoff=os.environ.pop("X36_HANDOFF","")
+    if args.deploy and args.yes and update_dir and getattr(sys,"frozen",False):
+        session.update_root=check_local(Path(update_dir).absolute())
+        if handoff:
+            previous=json.loads(handoff)
+            if previous["state"]=="updated" and (previous["run"]!=bridge_update.RUN or previous["commit"]!=bridge_update.REVISION):
+                raise BridgeError("Bridge version mismatch")
+            if previous["end"] is not None:
+                session.end=min(session.end,previous["end"])
+                session.expiry=previous["expiry"]
+                session.check_stop()
+            session.update_info={k:previous[k] for k in ("state","previous_session","config")}
     if args.colourspace:
         session.colourspace={"port":args.colourspace_port,"max_patch_nits":args.colourspace_max_patch_nits,
                              "max_bg_nits":args.colourspace_max_bg_nits,"max_area":args.colourspace_max_area,
@@ -4554,6 +4614,7 @@ def main():
     except (KeyboardInterrupt,StopRequested):
         print("\nStop requested.",flush=True)
     finally:
+        proceed=session.update_after_close and not session.stop_event.is_set()
         try:session.close()
         finally:
             if preconnected:preconnected.close()
@@ -4561,14 +4622,17 @@ def main():
             keys.join(timeout=1)
             for sig,handler in old_handlers.items():signal.signal(sig,handler)
 
+    if proceed and session.cleanup_ok and not session.benchmark_running() and time.monotonic()<session.end:
+        return bridge_update.EXIT_UPDATE
+
 if __name__=="__main__":
     exit_code=0
-    try: main()
+    try: exit_code=main() or 0
     except Exception as e:
         print("Bridge error:",str(e))
         exit_code=1
     except KeyboardInterrupt:
         exit_code=130
-    if getattr(sys,"frozen",False) and "--self-test" not in sys.argv and "--yes" not in sys.argv:
+    if getattr(sys,"frozen",False) and "--self-test" not in sys.argv and "--bridge-build" not in sys.argv and "--yes" not in sys.argv:
         input("Press Enter to close.")
     raise SystemExit(exit_code)
