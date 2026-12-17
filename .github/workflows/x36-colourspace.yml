@@ -1,7 +1,7 @@
-name: Build X36 ColourSpace bridge
+name: Build X36 benchmark bridge
 on:
   push:
-    branches: [test/x36-colourspace-bridge, test/reshade-universal-bridge]
+    branches: [test/x36-colourspace-bridge, test/reshade-universal-bridge, feat/bridge-deploy]
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,7 +23,7 @@ jobs:
         run: |
           python -m py_compile x36_bridge.py colourspace_measure.py test_colourspace_measure.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m unittest -v test_colourspace_measure
+          python -m unittest -v test_colourspace_measure test_deploy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python x36_bridge.py --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -55,6 +55,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item tools/x36-profiler/COLOURSPACE.md dist/README-COLOURSPACE.md
           Copy-Item tools/x36-profiler/BRIDGE.md dist/README-BRIDGE.md
+          Copy-Item tools/x36-profiler/deploy.py,tools/x36-profiler/warp_report.py,tools/x36-profiler/Start-BenchmarkDeploy.bat dist/
           Copy-Item tools/x36-profiler/x36_bridge.py,tools/x36-profiler/colourspace_measure.py,tools/x36-profiler/test_colourspace_measure.py,tools/x36-profiler/analyze_profile.py,tools/x36-profiler/Start-X36Bridge.bat dist/
           if (Test-Path tools/x36-profiler/bridge_agent.py) {
             Copy-Item tools/x36-profiler/bridge_agent.py dist/
@@ -64,6 +65,6 @@ jobs:
           Remove-Item dist/*.exp,dist/*.lib -ErrorAction SilentlyContinue
       - uses: actions/upload-artifact@v4
         with:
-          name: X36-ColourSpace-Bridge-win64
+          name: X36-Deploy-Bridge-win64
           path: dist/
-          retention-days: 30
+          retention-days: 7

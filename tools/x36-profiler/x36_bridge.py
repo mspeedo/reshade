@@ -24,6 +24,7 @@ import threading
 import urllib.error
 import urllib.request
 import colourspace_measure
+import deploy, warp_report, zipfile
 
 SOURCE = "mspeedo/QD-OLED-APL-FIXER"
 SHADER = "EOTF_Boost_X36.fx"
@@ -642,7 +643,7 @@ def plan_steps(job):
         result.append((name,config,preprocessor,sub))
     return result
 
-BRIDGE_PROTOCOL=23
+BRIDGE_PROTOCOL=24
 
 def operation_manifest():
     """JSON Schema describes job shape; the native validators remain authoritative."""
@@ -687,6 +688,10 @@ def operation_manifest():
         "finish":"Close the locally authorized session.","protocol_discover":"Discover bridge operation schemas.",
         "reshade_capabilities":"Discover connected runtime capabilities and native benchmark capture readiness."
     }.items():add(op,desc,scope="session")
+    add("deploy","Install verified GitHub build or pinned shader files.",{"repo":enum(deploy.REPOS),"artifact":integer(1,2**63-1),"commit":commit,"files":array(name,24,1)},("repo","commit","files"),scope="benchmark",persistent=True)
+    add("deploy_rollback","Restore previous deployment.",scope="benchmark",persistent=True)
+    add("framewarp_test","Measure in-band camera timing.",{"config":config,"seconds":integer(1,30),"warmup_ms":integer(0,10000),"enabled":boolean,"advance":integer(10,100),"cap_ms":integer(0,17),"raw":boolean},scope="benchmark")
+    add("framewarp_compare","Compare matched PQ poses with FG off.",{"config":config},scope="benchmark")
     add("techniques","List loaded techniques (paginated).",{"offset":index})
     add("uniforms","List editable uniforms for an effect (paginated).",{"effect":name,"offset":index},("effect",))
     add("technique_set","Temporarily enable or disable a technique.",{"effect":name,"technique":name,"enabled":boolean},("effect","technique","enabled"))
@@ -773,6 +778,27 @@ def validate_job(obj, session, last):
         return obj
     if isinstance(op, str) and op in CONTROL_OPS:
         return validate_controls(obj)
+    if op in ("deploy","deploy_rollback"):
+        deploy.validate(obj)
+        return obj
+    if op in ("framewarp_test","framewarp_compare"):
+        props=operation_manifest()["operations"][op]["inputSchema"]["properties"]
+        if set(obj)-{"session","id","op"}-set(props):raise BridgeError("Unknown Frame Warp field")
+        for key in set(props)&set(obj)-{"config"}:
+            prop=props[key]
+            if prop.get("type")=="boolean":
+                if type(obj[key]) is not bool:raise BridgeError("Boolean required")
+            elif type(obj[key]) is not int or not prop["minimum"]<=obj[key]<=prop["maximum"]:raise BridgeError("Out of range")
+        cfg=obj.get("config",{})
+        validate_benchmark_config(cfg)
+        if set(cfg)-{"camera","width","height","fps","mode","dlss","framegen","mfg_unlocker","lighting","rt","peak_nits","fullscreen","ao","bloom","balloons","artifact_stress"} or any(v is None for v in cfg.values()):
+            raise BridgeError("Unsupported Frame Warp launch arguments")
+        if type(cfg.get("framegen",1)) is not int or not 1<=cfg.get("framegen",1)<=6 or cfg.get("dlss","quality")=="off":
+            raise BridgeError("Frame Warp requires DLSS and 1-6x")
+        if op=="framewarp_compare" and ("camera" in cfg or cfg.get("mode","pq")!="pq" or cfg.get("framegen",1)!=1):
+            raise BridgeError("Comparison owns the camera and requires PQ without FG")
+        if cfg.get("camera","warp-spin") not in warp_report.CAMERAS:raise BridgeError("Choose a warp camera")
+        return obj
     if op=="protocol_discover":
         if set(obj)!={"session","id","op"}:raise BridgeError("Unexpected protocol discovery fields")
         return obj
@@ -1048,7 +1074,7 @@ def query_benchmark_manifest(exe):
         return {"available":False,"reason":"Installed benchmark predates capability discovery"}
     import tempfile
     import ctypes
-    env={k:v for k,v in os.environ.items() if k.upper()!="X36_BRIDGE_TOKEN"}
+    env={k:v for k,v in os.environ.items() if k.upper() not in ("X36_BRIDGE_TOKEN","X36_ACTIONS_TOKEN","GH_TOKEN","GITHUB_TOKEN")}
     kernel=ctypes.WinDLL("kernel32",use_last_error=True)
     set_dir=kernel.SetDllDirectoryW
     set_dir.argtypes=[ctypes.c_wchar_p];set_dir.restype=ctypes.c_int
@@ -1171,7 +1197,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 QUEUE_LIMIT=32
 OUTBOX_LIMIT=512*1024*1024
 OUTBOX_FILE_LIMIT=8192
-CANCELLABLE_JOBS={"test","fps","profile","compare","test_matrix","test_plan","capture"}
+CANCELLABLE_JOBS={"deploy","framewarp_compare","framewarp_test","test","fps","profile","compare","test_matrix","test_plan","capture"}
 
 def queue_requests(legacy,queue,session,last):
     candidates=[legacy]
@@ -1802,6 +1828,7 @@ def diagnostic_payload(records,local_paths=(),secrets_to_hide=()):
 
 class Session:
     def __init__(self,box,shader,pid,minutes,log_path,recover_original=False,benchmark=None,log_explicit=False):
+        self.installer=None
         self.box,self.shader,self.pid=box,shader,pid
         self.control_only=shader is None
         self.log_path=log_path
@@ -1957,7 +1984,7 @@ class Session:
             self.benchmark_clear_ipc()
             self.check_stop()
             # No shell, no remote paths, and no mailbox credentials in child env.
-            env={k:v for k,v in os.environ.items() if k.upper()!="X36_BRIDGE_TOKEN"}
+            env={k:v for k,v in os.environ.items() if k.upper() not in ("X36_BRIDGE_TOKEN","X36_ACTIONS_TOKEN","GH_TOKEN","GITHUB_TOKEN")}
             exe=check_local(self.benchmark)
             # Capture locally; only filtered and redacted diagnostic records leave the machine.
             launch_log=check_local(self.dir/"benchmark-launch.log")
@@ -1965,6 +1992,8 @@ class Session:
             self.benchmark_capture_root=check_local(self.dir/("benchmark-capture-"+str(self.benchmark_launch_generation)))
             self.benchmark_capture_root.mkdir()
             self.benchmark_capture_seq=0
+            env.pop("X36_FW_SETTINGS",None)
+            if getattr(self,"warp_flags",None):env["X36_FW_SETTINGS"]=self.warp_flags
             env["X36_BENCH_CAPTURE_DIR"]=str(self.benchmark_capture_root)
             env.pop("X36_BENCH_CAPTURE_REQUEST",None)
             self.benchmark_last_exit=None
@@ -2083,6 +2112,16 @@ class Session:
         self.owns_lock=True
         with os.fdopen(fd,"w") as f:
             f.write("v2 "+self.session)
+        if self.benchmark:
+            guard=check_local(self.benchmark.parent/".x36-deploy"/"pending.json")
+            if guard.exists():
+                if not self.installer:raise BridgeError("Restart with --deploy to recover interrupted installation")
+                recovering=self.installer.history(guard)
+                if any(n.lower()==SHADER.lower() for n in recovering):
+                    baseline=next(b for n,b in recovering.items() if n.lower()==SHADER.lower())
+                    atomic_write(check_local(self.backup),baseline)
+                    atomic_write(check_local(self.journal),json_bytes({"schema":1,"original_sha256":sha(baseline),"allowed_current":[sha(baseline)],"touched":True}))
+                self.installer.recover()
         if not self.control_only:
             self.remove_candidate()
             data=bounded_read(self.shader,MAX_SHADER)
@@ -2254,6 +2293,7 @@ class Session:
     def publish(self,state,jid,**extra):
         try:self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
+                         "deployment_enabled":bool(getattr(self,"installer",None)),
                          "shader_sha256":self.current_hash,
                          "bridge_protocol":BRIDGE_PROTOCOL,"protocol_manifest":PREFIX+"/protocol.json","queued_jobs":True,"remote_benchmark_cancellation":True,"durable_result_outbox":True,"gpu_telemetry_optional":self.benchmark is not None,"test_plan_supported":self.benchmark is not None,"compile_preset_controls":True,"generic_profile":True,"uniform_metadata":True,"frame_capture":self.benchmark is not None,"capture_provider":"benchmark_addon_v1","transactional_test_settings":True,"benchmark_capability_query":self.benchmark is not None,"log_diagnostics_v2":True,"test_matrix_supported":self.benchmark is not None,"comparison_mode":"precompiled_pair_v1",
                          "universal_controls":True,"effects_control":True,"fps_profiling":True,
@@ -2843,8 +2883,143 @@ class Session:
     def result_root(self,job):
         return getattr(self,"plan_step_root",None) or ("results/"+self.session+"/"+str(job["id"])+"/")
 
+    def install_build(self,job):
+        if self.benchmark is None or not getattr(self,'installer',None):
+            raise BridgeError("Deployment needs local benchmark mode with --deploy")
+        d=self.installer
+        try:
+            deploy.validate(job)
+            rollback=job['op']=='deploy_rollback'
+            changes=None if rollback else deploy.download(job,self.actions_token,self.check_stop)
+        except (ValueError,KeyError,TypeError,RuntimeError,zipfile.BadZipFile,EOFError,zlib.error) as e:
+            raise BridgeError(str(e) if type(e)==ValueError and str(e).isascii() and len(str(e))<110 else 'Bad deployment metadata or archive') from None
+        self.check_stop()
+        running=self.benchmark_running()
+        self.close_benchmark_and_restore()
+        self.benchmark_manifest_cache=self.benchmark_manifest_signature=None
+        if d.pending.exists():raise RestorationError("Previous deployment incomplete. Restart in deployment mode")
+        before=self.original
+        try:
+            if rollback:
+                if not d.last.is_file():raise BridgeError("No previous installation to roll back")
+                changes=d.history(d.last)
+            if bounded_read(self.shader,MAX_SHADER)!=before:raise BridgeError("Shader changed outside bridge")
+            files=d.begin(changes)
+            self.original=bounded_read(self.shader,MAX_SHADER)
+            self.current_hash=sha(self.original)
+            self.check_stop()
+            # Verify a rendered frame and profiler handshake before committing.
+            if not rollback:
+                self.benchmark_execute({'op':'benchmark_start'},staged=True)
+                self.verify_launch()
+                if not running:self.benchmark_stop()
+            self.check_stop()
+            atomic_write(self.backup,self.original)
+            self.write_journal([self.current_hash])
+            d.commit()
+        except BaseException as ex:
+            try:
+                self.benchmark_stop(cleanup=True)
+                d.recover()
+                self.original=before
+                self.current_hash=sha(before)
+                atomic_write(self.backup,before)
+                self.write_journal([self.current_hash])
+            except Exception:
+                raise RestorationError("Recovery incomplete. Inspect .x36-deploy before continuing") from None
+            if isinstance(ex,(JobCancelled,StopRequested,KeyboardInterrupt)):raise
+            raise BridgeError("Installation aborted. Original files retained. "+(str(ex) if isinstance(ex,(BridgeError,ValueError)) else type(ex).__name__)) from None
+        if rollback and running:
+            self.benchmark_execute({'op':'benchmark_start'},staged=True)
+        return {'status':'ok','files_sha256':files,'rollback':rollback,'running':self.benchmark_running(),
+                'commit':job.get('commit'),'artifact':job.get('artifact')}
+
+    def verify_launch(self):
+        deadline=time.monotonic()+15
+        while self.benchmark_running() and time.monotonic()<deadline:
+            self.check_stop()
+            state=self.benchmark_state()
+            if state['addon_connected'] and state.get('runtime',{}).get('rendered_frame'):
+                return state['runtime']
+            self.stop_event.wait(.2)
+        raise BridgeError("Host render or profiler handshake failed")
+
+    def framewarp(self,job):
+        if self.benchmark is None or self.benchmark.name.lower()!='benchmarkhost12.exe':
+            raise BridgeError("Frame Warp requires the D3D12 benchmark")
+        previous=self.benchmark_config.copy()
+        config=BENCH_DEFAULTS|{'dlss':'quality','fps':60}|job.get('config',{})
+        quality=job['op']=='framewarp_compare'
+        enabled=job.get('enabled',True)
+        if quality:config.update(mode='pq',framegen=1)
+        elif 'camera' not in job.get('config',{}):config['camera']='warp-spin'
+        self.close_benchmark_and_restore()
+        self.warp_flags='%d,%d,%d'%(enabled,job.get('advance',100),job.get('cap_ms',0))
+        pairs=[]
+        try:
+            for camera in (['warp-probe','warp-reference'] if quality else [config['camera']]):
+                self.benchmark_config=dict(BENCH_DEFAULTS)
+                self.benchmark_execute({'op':'benchmark_start','config':config|{'camera':camera}})
+                state=self.verify_launch()
+                root=self.benchmark_capture_root
+                if quality:
+                    path=check_local(root/'pair.bin')
+                    deadline=time.monotonic()+60
+                    while not path.is_file():
+                        self.check_stop()
+                        if not self.benchmark_running() or time.monotonic()>deadline:
+                            raise BridgeError("Missing frame 120 PQ pair. Check add-on, DLSS and NVIDIA Latewarp runtime")
+                        self.stop_event.wait(.1)
+                else:
+                    self.stop_event.wait(job.get('warmup_ms',2000)/1000)
+                    self.check_stop()
+                    hwnd=benchmark_window(self.child.pid)
+                    start=benchmark_message(hwnd,22)
+                    deadline=time.monotonic()+job.get('seconds',8)
+                    while time.monotonic()<deadline:
+                        self.check_stop()
+                        if not self.benchmark_running():raise BridgeError("Host exited during measurement")
+                        self.stop_event.wait(.05)
+                    end=benchmark_message(hwnd,22)
+                    if end<=start:raise BridgeError("Install FrameWarp benchmark with frame counter")
+                    # Drain buffered timing batches and per-slot GPU readbacks.
+                    deadline=time.monotonic()+6
+                    while benchmark_message(hwnd,22)<end+48 and time.monotonic()<deadline:
+                        self.check_stop()
+                        self.stop_event.wait(.1)
+                state=self.verify_launch()
+                if not state.get('dlss_enabled') or (config['framegen']>1 and
+                    (not state.get('fg_active') or state.get('fg_multiplier')!=config['framegen'])):
+                    raise BridgeError("Requested DLSS or frame generation state not confirmed")
+                self.close_benchmark_and_restore()
+                if quality:
+                    pairs.append(bounded_read(path,135000000))
+                else:
+                    events=root/'warp.csv'
+                    if not (root/'host.csv').is_file():raise BridgeError("Missing benchmark timing log")
+                    raw=bounded_read(events,32*1024**2) if events.exists() else b''
+                    data=bounded_read(root/'host.csv',16*1024**2)
+                    metrics=warp_report.timing(data,raw,start,end,enabled,config['framegen'],camera,state['output_resolution'][1],summarize)
+                    report={'status':'ok','config':config,'enabled':enabled,'advance':job.get('advance',100),
+                            'cap_ms':job.get('cap_ms',0),'metrics':metrics,'runtime':state}
+                    if job.get('raw'):
+                        base=self.result_root(job)
+                        report['host_files']=self.box.upload(base+'host.csv',data)
+                        if raw:report['warp_files']=self.box.upload(base+'warp.csv',raw)
+                    return report
+            return {'status':'ok','config':config|{'camera':['warp-probe','warp-reference']},
+                    'yaw_deg':1,'frame':120,'pq_rgb10':warp_report.compare(*pairs,self.check_stop)}
+        except (ValueError,struct.error,IndexError,TypeError) as e:
+            raise BridgeError('Invalid Frame Warp sample. '+(str(e) if type(e)==ValueError and str(e).startswith(('No ','Invalid ','Missing ','Unmatched ','Warp ','Unexpected ','Host ')) else type(e).__name__)) from None
+        finally:
+            self.warp_flags=None
+            self.benchmark_config=previous
+            self.close_benchmark_and_restore()
+
     def execute(self,job):
         self.check_stop()
+        if job["op"] in ("deploy","deploy_rollback"):return self.install_build(job)
+        if job["op"] in ("framewarp_test","framewarp_compare"):return self.framewarp(job)
         if job["op"]=="protocol_discover":return {"status":"ok","manifest":operation_manifest()}
         if job["op"]=="gpu_telemetry":
             if self.benchmark is None or self.colourspace is not None:raise BridgeError("GPU telemetry requires locally authorized benchmark mode")
@@ -3547,7 +3722,7 @@ def self_test():
     import tempfile
     sid="a"*32
     manifest=operation_manifest()
-    assert set(manifest["operations"])==CONTROL_OPS|BENCH_OPS|{"status","diagnostics","logs","restore","finish","protocol_discover","reshade_capabilities","reload","test","fps","profile","compare","test_matrix","test_plan","capture","gpu_telemetry","measure","colourspace_restart"}
+    assert set(manifest["operations"])==CONTROL_OPS|BENCH_OPS|{"deploy","deploy_rollback","framewarp_test","framewarp_compare","status","diagnostics","logs","restore","finish","protocol_discover","reshade_capabilities","reload","test","fps","profile","compare","test_matrix","test_plan","capture","gpu_telemetry","measure","colourspace_restart"}
     assert len(json_bytes(manifest))<400000
     assert validate_job({"session":sid,"id":1,"op":"protocol_discover"},sid,0)
     # Runtime discovery must report live benchmark capture readiness, not a
@@ -4258,6 +4433,9 @@ def main():
     parser.add_argument("--wait-game",type=int,default=0,metavar="SECONDS",help="Wait up to this many seconds for --game (0-300)")
     parser.add_argument("--minutes",type=int,help="Session duration, 1-60 minutes, or 0 for no overall expiry (default 20)")
     parser.add_argument("--log",type=Path,help="Local ReShade log path; auto-detected if omitted")
+    parser.add_argument("--deploy",action="store_true",help="Allow verified mspeedo builds in benchmark mode")
+    parser.add_argument("--proxy",choices=["dxgi.dll","d3d12.dll","ReShade64.dll"],default="dxgi.dll")
+    parser.add_argument("--actions-token-file",type=Path,help="Local token with Actions read on build repositories")
     parser.add_argument("--token-file",type=Path,help="Local file containing mailbox-only GitHub token; otherwise X36_BRIDGE_TOKEN or prompt")
     parser.add_argument("--yes",action="store_true",help="Authorize this manually launched session without interactive prompts")
     parser.add_argument("--recover-original",action="store_true",help="Explicitly restore a previous unverified original backup before starting")
@@ -4296,6 +4474,9 @@ def main():
     if not args.control_only:print("X36 profiling mode also permits controlled replacement of the canonical X36 shader.")
     if benchmark:print("Benchmark mode: mailbox can launch, configure and close only the locally selected benchmark.")
     print("Private mailbox receives requested ReShade control metadata, profile timing data and compiler diagnostics. No screen captures, arbitrary files or shell access.")
+    if args.deploy:
+        if not benchmark:raise BridgeError("--deploy requires benchmark mode")
+        print("Deployment authorized: verified mspeedo artifacts can replace the selected host, proxy, add-ons and shaders and run in the benchmark.")
     repo=args.repo
     if not repo:
         if args.yes:raise BridgeError("--yes requires --repo")
@@ -4347,6 +4528,9 @@ def main():
         return
     box=Mailbox(repo,token)
     session=Session(box,shader,pid,minutes,log,args.recover_original,benchmark,log_explicit)
+    if args.deploy:
+        session.installer=deploy.Installer(benchmark,shader,args.proxy,check_local,atomic_write)
+        session.actions_token=bounded_read(args.actions_token_file.expanduser().absolute(),8192).decode("utf-8-sig").strip() if args.actions_token_file else os.environ.get("X36_ACTIONS_TOKEN","").strip() or token
     if args.colourspace:
         session.colourspace={"port":args.colourspace_port,"max_patch_nits":args.colourspace_max_patch_nits,
                              "max_bg_nits":args.colourspace_max_bg_nits,"max_area":args.colourspace_max_area,

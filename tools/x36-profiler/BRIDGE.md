@@ -1,12 +1,33 @@
 # ReShade Universal Control / X36 Live Bridge (experimental)
 
-Run only while you want a profiling session. It is not a remote desktop agent:
-it has no listener, shell, arbitrary commands, directory browsing, screenshot
-upload, executable download or general PC access. It can discover, enable, disable
-and configure loaded techniques and editable uniforms in the selected game's
-ReShade runtime. Shader replacement is still limited to the canonical X36 shader.
-An optional locally authorized benchmark mode additionally controls only the selected
-installed BenchmarkHost executable; normal game sessions cannot launch or close processes.
+Launch a temporary session only when needed. Normal sessions control ReShade and X36. Benchmark sessions control the locally chosen host. Only explicit deployment mode can install persistent updates. There is no shell or remote directory browser.
+
+## Deployment and Frame Warp (protocol 24)
+
+For an existing benchmark installation with the X36 profiler and bridge DLL, put X36Bridge.exe and Start-BenchmarkDeploy.bat beside the active EOTF_Boost_X36.fx. Close the benchmark. Run the BAT there or pass the absolute BenchmarkHost12.exe path as the first argument. It checks the parent and grandparent directories. The default proxy is dxgi.dll. For other installations use the usual benchmark command below with --deploy and --proxy d3d12.dll or --proxy ReShade64.dll. Stop with Q or Ctrl+C.
+
+Use the existing private mailbox credential. Builds require GitHub Actions read access to the three build repos. If needed, supply a separate fine-grained Actions read token in X36_ACTIONS_TOKEN or a local actions-token.txt next to the BAT (CLI --actions-token-file). Keep tokens private and out of Git. The bridge never sends the bearer token to the artifact storage redirect. A local executable runs with your user privileges. Use a dedicated benchmark directory and review build sources. Do not use this mode with games.
+
+### For agents
+
+Read deployment_enabled in status. Add current session and increasing id to each example. Wait for successful build, pin the exact SHA and artifact ID and use only filenames present in that archive. The GitHub archive digest, owner, event, successful run and head commit must match. Only mspeedo push or manual builds in the three repositories qualify. The package should contain x64 builds. Deployment verifies host rendering and profiler IPC, not every shader or add-on. Keep the benchmark stopped for the first update. Restarting while it runs preserves its launch config. A failed installation restores the previous bytes and leaves the host stopped. A deploy_rollback job swaps the last successful transaction back. A pending journal is recovered on the next launch with the same deployment options. Local edits block rollback. Backups are in .x36-deploy under the host folder.
+
+    {"op":"deploy","repo":"QD-OLED-APL-FIXER","artifact":17130533488,"commit":"974852380f65232d0eb977cf9b0cd9de322f8068","files":["BenchmarkHost12.exe","ShaderBench.addon64"]}
+    {"op":"deploy","repo":"workbench","artifact":17132355057,"commit":"c111948dc2c2f7764c6c5304e48dcd50e071b870","files":["reflex2warp.addon64","reflex2warp_input.exe"]}
+    {"op":"deploy_rollback"}
+
+These IDs expire. Resolve replacements from successful runs. The reshade repository supports ReShade64.dll (mapped to the configured proxy) and X36Profiler.addon64. Other *.addon64 files go beside the benchmark. *.fx and *.fxh go beside X36. Omit artifact for pinned public files in QD-OLED-APL-FIXER/Shaders. Files persist after session end. Existing shader_commit requests remain temporary.
+
+### Measurement
+
+Install NVIDIA nvngx_latewarp.dll separately beside nvngx_dlss.dll. Use the instrumented workbench build alone. Close overlays and keep the benchmark in the foreground. Timing jobs launch a fresh D3D12 host and close it afterwards. Run the same job with enabled false for host baseline and true to measure. Compare 30/45/60/90 base FPS and framegen 1/2/4 separately. Use the existing mfg_unlocker option only when configured. The camera choices are warp-spin, warp-snap, warp-reverse, warp-walk and interactive warp-mouse.
+
+    {"op":"framewarp_test","config":{"camera":"warp-spin","dlss":"quality","fps":60,"framegen":2},"seconds":8,"advance":100,"cap_ms":0,"enabled":true}
+    {"op":"framewarp_compare","config":{"dlss":"quality","width":3440,"height":1440}}
+
+Times are milliseconds. GPU timestamps cover in-game warp preparation through composite. CPU record time includes command submission. Submission gaps are diagnostic only. The angular estimate compares the submitted real-picture yaw to a scripted target at the estimated horizon. Late matrix writes, queueing and FG scheduling can change the displayed result. Pixel error uses the center focal length and vertical FOV of one radian. No hardware click-to-photon or display drop measurement is implied.
+
+Raw timing option uploads host.csv (host index, QPC ms, interval ms, FG active) and warp.csv (sequence, host index, camera id, generated, warped, QPC ms, CPU ms, GPU ms, lead ms, submitted yaw degrees, signed submission error degrees, comparable, scene time seconds). Rows may include warmup and drain. No image upload is required for comparison. Probe and reference use frame 120 at zero scene time with identical jitter schedules. A fixed +1 degree rotation compares pre/post warp against a separate render in RGB10 PQ code values. Large error means mean absolute channel error of at least 32 codes. Inspect the edge and center metrics separately. This isolates a single pose and includes reconstruction differences from DLSS and downstream effects.
 
 ## One-time setup
 
@@ -368,9 +389,7 @@ manually once, while the benchmark is stopped, using a local absolute path:
     X36Bridge.exe --repo mspeedo/x36-bridge-mailbox --benchmark "D:\Benchmark\BenchmarkHost12.exe" --minutes 60 --token-file tkn.txt --yes
 
 The mailbox stays ready with no benchmark process running. It never adopts or
-kills a process it did not launch. No remote file paths, executable names,
-raw command-line arguments, shell, image uploads or arbitrary keyboard events
-are accepted. Session expiry, Q, Ctrl+C and finish close the bridge-owned
+kills a process it did not launch. Only the chosen host can be launched. See the later protocols for capture and launch options. Session expiry, Q, Ctrl+C and finish close the bridge-owned
 benchmark after attempting shader/settings restoration. Close gracefully first;
 terminate only the bridge-owned process if it does not exit. The bridge removes
 old IPC commands and ready markers before relaunch and binds the local lease
@@ -896,8 +915,7 @@ profiling does not accept the legacy X36-specific `settings` or
 This is single-technique GPU profiling, not simultaneous whole-chain timing.
 For multiple techniques, measure separate targets with matched workload; do
 not assume separately measured times sum to the full-chain wall time.
-Generic package deployment, preset/preprocessor controls and whole-chain
-instrumentation are separate future work.
+For build installation see protocol 24 above.
 
 
 ## Compile-time definitions and preset control (protocol 17)
