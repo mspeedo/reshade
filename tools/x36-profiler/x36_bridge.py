@@ -2994,12 +2994,16 @@ class Session:
                 self.close_benchmark_and_restore()
                 if quality:
                     pairs.append(bounded_read(path,135000000))
+                    path.unlink()
                 else:
                     events=root/'warp.csv'
                     if not (root/'host.csv').is_file():raise BridgeError("Missing benchmark timing log")
                     raw=bounded_read(events,32*1024**2) if events.exists() else b''
                     data=bounded_read(root/'host.csv',16*1024**2)
                     metrics=warp_report.timing(data,raw,start,end,enabled,config['framegen'],camera,state['output_resolution'][1],summarize)
+                    (root/'host.csv').unlink()
+                    events.unlink(missing_ok=True)
+                    state['camera']=camera
                     report={'status':'ok','config':config,'enabled':enabled,'advance':job.get('advance',100),
                             'cap_ms':job.get('cap_ms',0),'metrics':metrics,'runtime':state}
                     if job.get('raw'):

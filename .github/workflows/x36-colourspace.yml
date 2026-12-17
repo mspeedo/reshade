@@ -5,12 +5,14 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           submodules: true
       - uses: actions/setup-python@v5
         with:
@@ -27,6 +29,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python x36_bridge.py --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify previous artifact download, install and rollback
+        if: github.ref == 'refs/heads/feat/bridge-deploy'
+        working-directory: tools/x36-profiler
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python verify_artifact.py
       - name: Agent protocol and MCP adapter tests
         if: ${{ hashFiles('tools/x36-profiler/bridge_agent.py') != '' }}
         working-directory: tools/x36-profiler
