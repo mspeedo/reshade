@@ -4633,6 +4633,6 @@ if __name__=="__main__":
         exit_code=1
     except KeyboardInterrupt:
         exit_code=130
-    if getattr(sys,"frozen",False) and "--self-test" not in sys.argv and "--bridge-build" not in sys.argv and "--yes" not in sys.argv:
+    if getattr(sys,"frozen",False) and "--self-test" not in sys.argv and "--bridge-build" not in sys.argv and "--describe-protocol" not in sys.argv and "--yes" not in sys.argv:
         input("Press Enter to close.")
     raise SystemExit(exit_code)
