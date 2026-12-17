@@ -1904,7 +1904,8 @@ class Session:
         except (BridgeError,OSError,ValueError):return False
 
     def benchmark_running(self):
-        return self.child is not None and self.child.poll() is None
+        child=self.child
+        return child is not None and child.poll() is None
 
     def benchmark_clear_ipc(self):
         # A newly started add-on begins at sequence zero. Never replay a
@@ -2098,7 +2099,7 @@ class Session:
                 next_display=now+15
                 try:
                     import ctypes
-                    self.display_refresh_ok=bool(ctypes.windll.kernel32.SetThreadExecutionState(3))
+                    self.display_refresh_ok=bool(ctypes.windll.kernel32.SetThreadExecutionState(0x1 | 0x2))  # ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
                 except (OSError,AttributeError):
                     self.display_refresh_ok=False
             try:self.lease()
