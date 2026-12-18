@@ -1892,8 +1892,6 @@ class Session:
         self.seq=0
         self.owns_lock=False
         self.ready=False
-        self.keep_display_until=0.
-        self.display_refresh_ok=None
         self.heartbeat_stop=threading.Event()
         self.heartbeat_thread=None
         self.lease_lock=threading.Lock()
@@ -1939,7 +1937,6 @@ class Session:
                 self.child.wait(timeout=8)
         self.benchmark_last_exit={"pid":self.child.pid,"exit_code":self.child.poll(),"exited_before_bridge_close":already_exited,"terminated_by_bridge":forced}
         self.child=None
-        if not cleanup:self.keep_display_until=time.monotonic()+120
         self.pid=0
         self.benchmark_clear_ipc()
         self.lease(cleanup)
@@ -1987,14 +1984,12 @@ class Session:
         config=job.get("config",{})
         if op=="benchmark_close":
             self.close_benchmark_and_restore()
-            self.keep_display_until=0.
         elif op in ("benchmark_start","benchmark_restart"):
             validate_benchmark_config(config)
             if op=="benchmark_start" and self.benchmark_running():
                 raise BridgeError("Benchmark already running; use benchmark_restart")
             desired=merge_benchmark_config(self.benchmark_config,config)
             argv=benchmark_argv(desired)
-            self.keep_display_until=time.monotonic()+120
             if staged:self.benchmark_stop()
             else:self.close_benchmark_and_restore()
             self.benchmark_clear_ipc()
@@ -2086,22 +2081,8 @@ class Session:
         with self.lease_lock:
             pid=self.pid if self.benchmark is None or self.benchmark_running() else 0
             atomic_write(self.root/"lease.txt",f"{self.session} {pid} {expiry}\n".encode())
-    def display_needed(self,now):
-        return self.benchmark is not None and (now<self.keep_display_until or self.benchmark_running())
-
     def heartbeat(self):
-        # Bridge restart gaps between automated benchmark runs. A one-shot
-        # idle reset never leaves an unlimited session holding a power lease.
-        next_display=0.
         while not self.heartbeat_stop.wait(3):
-            now=time.monotonic()
-            if os.name=="nt" and now>=next_display and self.display_needed(now):
-                next_display=now+15
-                try:
-                    import ctypes
-                    self.display_refresh_ok=bool(ctypes.windll.kernel32.SetThreadExecutionState(0x1 | 0x2))  # ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
-                except (OSError,AttributeError):
-                    self.display_refresh_ok=False
             try:self.lease()
             except Exception:return
     def check_stop(self):
@@ -2335,7 +2316,6 @@ class Session:
     def publish(self,state,jid,**extra):
         try:self.box.status({"schema":1,"session":self.session,"state":state,"last_job":jid,
                          "expires_unix":self.expiry,"unlimited_session":self.expiry is None,
-                         "benchmark_display_refresh_ok":getattr(self,"display_refresh_ok",None),
                          "bridge_update_enabled":getattr(self,"update_root",None) is not None,
                          "bridge_build":bridge_update.REVISION,"bridge_run":bridge_update.RUN,
                          "bridge_update_result":getattr(self,"update_info",None),
@@ -3784,15 +3764,6 @@ class Session:
         print("Session closed. No more remote operations.",flush=True)
 
 def self_test():
-    guard=Session.__new__(Session)
-    guard.benchmark=None
-    guard.keep_display_until=120
-    guard.child=None
-    assert not guard.display_needed(0)
-    guard.benchmark=True
-    assert guard.display_needed(119) and not guard.display_needed(120)
-    guard.benchmark_running=lambda:True
-    assert guard.display_needed(999)
     from types import SimpleNamespace
     import tempfile
     sid="a"*32
